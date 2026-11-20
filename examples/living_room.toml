@@ -1,0 +1,53 @@
+# Build with:  uv run shapeforge build examples/living_room.toml --render out/living_room.png
+# Bare numbers are meters (change with `units`); strings may carry any unit: "80cm", "6ft", "1200mm".
+
+[scene]
+name = "Living room"
+units = "m"
+ground = true
+
+[[object]]
+type = "room"
+name = "Living room"
+width = "6m"
+depth = "4.5m"
+height = "2.7m"
+wall_thickness = "20cm"
+openings = [
+    { kind = "door", wall = "south", offset = "80cm" },
+    { kind = "window", wall = "south", offset = "3.2m", width = "1.8m" },
+    { kind = "window", wall = "east", width = "1.2m", height = "1.4m", sill = "80cm" },
+    { kind = "door", wall = "north", width = "1.6m", height = "2.2m", glass = true },  # centered patio door
+]
+
+[[object]]
+type = "dining_set"
+position = ["1.2m", "0.6m", 0]
+table_width = "1.8m"
+chairs_per_side = 3
+chairs_at_ends = true
+
+[[object]]
+type = "shelf"
+name = "Bookcase"
+position = ["-2.6m", "1.4m", 0]
+rotation = 90                      # degrees around Z; front now faces +X
+width = "1.2m"
+height = "2.1m"
+shelves = 5
+material = "walnut"
+
+[[object]]
+type = "cylinder"
+name = "Plant pot"
+position = ["2.6m", "-1.8m", 0]
+diameter = "40cm"
+height = "45cm"
+material = { color = "#b5653a", roughness = 0.8 }
+
+[[object]]
+type = "sphere"
+name = "Plant"
+position = ["2.6m", "-1.8m", "0.4m"]
+diameter = "70cm"
+material = "grass"

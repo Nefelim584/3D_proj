@@ -1,0 +1,28 @@
+[project]
+name = "shapeforge"
+version = "0.1.0"
+description = "AI Photo-to-3D Studio and parametric 3D scene generation"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.0",
+]
+
+[project.scripts]
+shapeforge = "shapeforge.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shapeforge", "src/photo_to_3d"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
