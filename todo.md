@@ -19,11 +19,11 @@
 
 ### Phase 2: Headless Blender Execution Engine (CPU)
 *Isolated execution of Blender processes without GUI, with output stream capturing.*
-- [ ] 2.1. Implement automated detection and validation of the Blender executable on host systems.
-- [ ] 2.2. Build a headless execution runner (`blender -b --python-expr / -P`) with process timeout controls.
-- [ ] 2.3. Implement a parameter exchange mechanism between the host Python environment and the Blender script (CLI/IPC).
-- [ ] 2.4. Develop a parser for `stdout` and `stderr` streams with error classification and status tracking.
-- [ ] 2.5. Write integration tests for headless process invocation, timeout handling, and error capture.
+- [x] 2.1. Implement automated detection and validation of the Blender executable on host systems.
+- [x] 2.2. Build a headless execution runner (`blender -b --python-expr / -P`) with process timeout controls.
+- [x] 2.3. Implement a parameter exchange mechanism between the host Python environment and the Blender script (CLI/IPC).
+- [x] 2.4. Develop a parser for `stdout` and `stderr` streams with error classification and status tracking.
+- [x] 2.5. Write integration tests for headless process invocation, timeout handling, and error capture.
 
 ---
 
