@@ -119,11 +119,11 @@
 
 ### Phase 12: Code Execution Sandbox & Self-Healing Runtime
 *Safe script execution and automated runtime error correction.*
-- [ ] 12.1. Implement isolated script execution in isolated temporary directories with automatic cleanup.
-- [ ] 12.2. Capture runtime Python and Blender stack traces during script execution.
-- [ ] 12.3. Build a repair agent prompt passing faulty code and error traces to generate corrected scripts.
-- [ ] 12.4. Implement an automatic retry mechanism (up to 2 retries) upon execution failures.
-- [ ] 12.5. Write tests simulating runtime execution failures and verifying automated self-healing.
+- [x] 12.1. Implement isolated script execution in isolated temporary directories with automatic cleanup.
+- [x] 12.2. Capture runtime Python and Blender stack traces during script execution.
+- [x] 12.3. Build a repair agent prompt passing faulty code and error traces to generate corrected scripts.
+- [x] 12.4. Implement an automatic retry mechanism (up to 2 retries) upon execution failures.
+- [x] 12.5. Write tests simulating runtime execution failures and verifying automated self-healing.
 
 ---
 

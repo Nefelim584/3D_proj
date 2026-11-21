@@ -84,12 +84,29 @@ class CoderAgent:
         if "load_job_input" not in code_str:
             code_str = runner_imports + code_str
 
-        # If code defines build_scene, append standard epilogue
+        main_block_index = SCRIPT_EPILOGUE.find('if __name__ == "__main__":')
+        main_block = SCRIPT_EPILOGUE[main_block_index:]
+
+        # If code defines build_scene, ensure return builder and append main block
         if "def build_scene" in code_str:
-            code_str = code_str.rstrip() + SCRIPT_EPILOGUE
+            if "return " in code_str:
+                code_str = code_str.rstrip() + "\n\n" + main_block
+            else:
+                code_str = code_str.rstrip() + SCRIPT_EPILOGUE
         else:
-            # Wrap standalone body in main
-            code_str = code_str.rstrip() + "\n" + SCRIPT_EPILOGUE
+            # Wrap standalone statements inside def build_scene()
+            module_lines: list[str] = []
+            func_lines: list[str] = []
+            for line in code_str.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("import ") or stripped.startswith("from "):
+                    module_lines.append(line)
+                else:
+                    func_lines.append("    " + line if stripped else "")
+
+            mod_header = "\n".join(module_lines) + "\n\n" if module_lines else ""
+            body = "\n".join(func_lines)
+            code_str = mod_header + "def build_scene():\n" + body + SCRIPT_EPILOGUE
 
         return code_str
 
