@@ -89,11 +89,11 @@
 
 ### Phase 9: Gatekeeper Agent & Object Feasibility Filter
 *Pre-generation screening: validating object type suitability and viewpoint sufficiency.*
-- [ ] 9.1. Design classification prompts to detect unsupported shapes (organic bodies, human faces, fluid forms).
-- [ ] 9.2. Implement viewpoint sufficiency assessment (determining whether angles provide enough geometric cues).
-- [ ] 9.3. Generate actionable user feedback when images are insufficient (specifying which angles to retake).
-- [ ] 9.4. Implement graceful pipeline early-exit logic with clear user status messages.
-- [ ] 9.5. Write tests for the gatekeeper classifier using curated sets of supported and unsupported images.
+- [x] 9.1. Design classification prompts to detect unsupported shapes (organic bodies, human faces, fluid forms).
+- [x] 9.2. Implement viewpoint sufficiency assessment (determining whether angles provide enough geometric cues).
+- [x] 9.3. Generate actionable user feedback when images are insufficient (specifying which angles to retake).
+- [x] 9.4. Implement graceful pipeline early-exit logic with clear user status messages.
+- [x] 9.5. Write tests for the gatekeeper classifier using curated sets of supported and unsupported images.
 
 ---
 
