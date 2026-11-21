@@ -1,6 +1,8 @@
 """Pydantic data models and schemas for the Photo-to-3D pipeline."""
 
 from photo_to_3d.models.common import (
+    BackgroundStyle,
+    CameraProjection,
     PipelineStatus,
     PrimitiveShape,
     RenderEngine,
@@ -25,6 +27,8 @@ from photo_to_3d.models.output import (
 __all__ = [
     "PrimitiveShape",
     "RenderEngine",
+    "CameraProjection",
+    "BackgroundStyle",
     "ViewType",
     "PipelineStatus",
     "ImageInput",

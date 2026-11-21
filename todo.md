@@ -29,11 +29,11 @@
 
 ### Phase 3: Multi-View Camera Rig & Automated Rendering
 *Automated studio lighting, camera positioning, and projection capture.*
-- [ ] 3.1. Implement center-of-mass calculation and automated camera framing (auto-framing).
-- [ ] 3.2. Configure a standardized neutral studio lighting setup for the CPU Workbench/Eevee engine.
-- [ ] 3.3. Create a multi-angle camera rig capturing fixed views (front, side, top, isometric 3/4).
-- [ ] 3.4. Implement 360-degree turntable sequence generation (frame sequence / GIF / MP4).
-- [ ] 3.5. Write tests verifying render execution and validating generated image artifacts.
+- [x] 3.1. Implement center-of-mass calculation and automated camera framing (auto-framing).
+- [x] 3.2. Configure a standardized neutral studio lighting setup for the CPU Workbench/Eevee engine.
+- [x] 3.3. Create a multi-angle camera rig capturing fixed views (front, side, top, isometric 3/4).
+- [x] 3.4. Implement 360-degree turntable sequence generation (frame sequence / GIF / MP4).
+- [x] 3.5. Write tests verifying render execution and validating generated image artifacts.
 
 ---
 

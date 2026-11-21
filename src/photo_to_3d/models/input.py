@@ -6,7 +6,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
 
-from photo_to_3d.models.common import RenderEngine, ViewType
+from photo_to_3d.models.common import (
+    BackgroundStyle,
+    CameraProjection,
+    RenderEngine,
+    ViewType,
+)
 
 VALID_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
@@ -34,10 +39,15 @@ class RenderSettings(BaseModel):
 
     resolution: tuple[int, int] = (1024, 1024)
     engine: RenderEngine = RenderEngine.WORKBENCH
+    camera_projection: CameraProjection = CameraProjection.PERSPECTIVE
+    background_style: BackgroundStyle = BackgroundStyle.STUDIO
+    focal_length_mm: float = Field(default=50.0, gt=1.0, le=200.0)
+    margin_factor: float = Field(default=1.3, ge=1.0, le=3.0)
     samples: int = Field(default=16, ge=1, le=128)
     generate_turntable: bool = True
     turntable_frames: int = Field(default=24, ge=4, le=120)
-    transparent_background: bool = True
+    turntable_fps: int = Field(default=12, ge=1, le=60)
+    transparent_background: bool = False
 
 
 class PipelineInput(BaseModel):

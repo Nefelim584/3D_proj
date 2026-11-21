@@ -17,6 +17,16 @@ class RenderEngine(str, Enum):
     CYCLES = "CYCLES"
 
 
+class CameraProjection(str, Enum):
+    PERSPECTIVE = "perspective"
+    ORTHOGRAPHIC = "orthographic"
+
+
+class BackgroundStyle(str, Enum):
+    STUDIO = "studio"
+    TRANSPARENT = "transparent"
+
+
 class ViewType(str, Enum):
     FRONT = "front"
     BACK = "back"
