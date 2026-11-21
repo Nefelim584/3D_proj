@@ -109,11 +109,11 @@
 
 ### Phase 11: Coder Agent & DSL Script Generator
 *Translating parametric specifications into executable Python DSL scripts.*
-- [ ] 11.1. Design coder prompts containing `SceneBuilder` documentation, constraints, and import rules.
-- [ ] 11.2. Generate clean Python scripts directly from decomposition schemas without external dependencies.
-- [ ] 11.3. Implement static code validation using Python AST to detect illegal calls or syntax errors.
-- [ ] 11.4. Ensure mandatory pipeline calls exist in generated code (export invocation and render commands).
-- [ ] 11.5. Write tests for code generation across reference benchmark objects (table, chair, shelving unit).
+- [x] 11.1. Design coder prompts containing `SceneBuilder` documentation, constraints, and import rules.
+- [x] 11.2. Generate clean Python scripts directly from decomposition schemas without external dependencies.
+- [x] 11.3. Implement static code validation using Python AST to detect illegal calls or syntax errors.
+- [x] 11.4. Ensure mandatory pipeline calls exist in generated code (export invocation and render commands).
+- [x] 11.5. Write tests for code generation across reference benchmark objects (table, chair, shelving unit).
 
 ---
 
