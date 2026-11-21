@@ -79,11 +79,11 @@
 
 ### Phase 8: Model Gateway for Local LLMs & Cloud APIs
 *Unified client adapter supporting Ollama, llama.cpp, and external AI providers.*
-- [ ] 8.1. Define an abstract model provider interface supporting text and multimodal (Vision) payloads.
-- [ ] 8.2. Implement an adapter for local models via Ollama / llama.cpp API (Qwen2-VL, Qwen2.5-Coder).
-- [ ] 8.3. Implement adapters for cloud providers (OpenAI, Gemini, Anthropic) with model fallback support.
-- [ ] 8.4. Build a strict JSON extractor capable of extracting valid schemas from conversational markdown responses.
-- [ ] 8.5. Write unit tests with mocked API responses and malformed payload recovery.
+- [x] 8.1. Define an abstract model provider interface supporting text and multimodal (Vision) payloads.
+- [x] 8.2. Implement an adapter for local models via Ollama / llama.cpp API (Qwen2-VL, Qwen2.5-Coder).
+- [x] 8.3. Implement adapters for cloud providers (OpenAI, Gemini, Anthropic) with model fallback support.
+- [x] 8.4. Build a strict JSON extractor capable of extracting valid schemas from conversational markdown responses.
+- [x] 8.5. Write unit tests with mocked API responses and malformed payload recovery.
 
 ---
 
