@@ -99,11 +99,11 @@
 
 ### Phase 10: Vision Geometry Analyzer & Object Decomposition
 *Deconstructing image sets into structured parametric representations.*
-- [ ] 10.1. Develop VLM prompts for extracting object bounding boxes and overall aspect ratios.
-- [ ] 10.2. Decompose objects into structural components (parts list, shape types, positions, orientations).
-- [ ] 10.3. Extract dominant color codes and surface finishes for each decomposed component.
-- [ ] 10.4. Validate structural semantic graphs (checking coordinate consistency and preventing impossible overlaps).
-- [ ] 10.5. Write tests validating decomposition schemas against benchmark JSON responses.
+- [x] 10.1. Develop VLM prompts for extracting object bounding boxes and overall aspect ratios.
+- [x] 10.2. Decompose objects into structural components (parts list, shape types, positions, orientations).
+- [x] 10.3. Extract dominant color codes and surface finishes for each decomposed component.
+- [x] 10.4. Validate structural semantic graphs (checking coordinate consistency and preventing impossible overlaps).
+- [x] 10.5. Write tests validating decomposition schemas against benchmark JSON responses.
 
 ---
 

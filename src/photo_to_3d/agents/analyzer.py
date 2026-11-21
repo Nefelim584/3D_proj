@@ -1,0 +1,203 @@
+"""Vision Analyzer Agent deconstructing photographs into structured 3D decompositions."""
+
+from pathlib import Path
+from typing import Any, Optional
+
+from photo_to_3d.agents.analyzer_prompts import (
+    DecompositionGranularity,
+    build_analyzer_prompt,
+)
+from photo_to_3d.gateway.base import BaseModelProvider
+from photo_to_3d.gateway.json_extractor import JSONExtractor
+from photo_to_3d.gateway.protocol import ChatMessage, ModelRequest
+from photo_to_3d.models.common import PrimitiveShape
+from photo_to_3d.models.decomposition import (
+    BoundingBox,
+    ColorSpec,
+    ComponentSpec,
+    ObjectDecomposition,
+)
+
+
+class VisionAnalyzerAgent:
+    """Agent executing spatial reasoning and constructive decomposition from image sets."""
+
+    def __init__(
+        self,
+        provider: BaseModelProvider,
+        vision_model: str = "qwen2-vl:7b",
+        granularity: DecompositionGranularity = DecompositionGranularity.MACRO,
+        timeout_seconds: float = 60.0,
+    ) -> None:
+        self.provider = provider
+        self.vision_model = vision_model
+        self.granularity = granularity
+        self.timeout_seconds = timeout_seconds
+
+    @classmethod
+    def normalize_to_unit_scale(cls, raw_data: dict[str, Any]) -> dict[str, Any]:
+        """Normalizes bounding box and all component measurements so max dimension is 1.0."""
+        bbox_data = raw_data.get("bounding_box", {})
+        w = float(bbox_data.get("width", 1.0))
+        d = float(bbox_data.get("depth", 1.0))
+        h = float(bbox_data.get("height", 1.0))
+
+        max_dim = max(w, d, h)
+        if max_dim <= 0.0:
+            max_dim = 1.0
+
+        scale_factor = 1.0 / max_dim
+
+        raw_data["bounding_box"] = {
+            "width": round(w * scale_factor, 4),
+            "depth": round(d * scale_factor, 4),
+            "height": round(h * scale_factor, 4),
+        }
+
+        components = raw_data.get("components", [])
+        for comp in components:
+            # Scale dimensions
+            dims = comp.get("dimensions", [0.1, 0.1, 0.1])
+            comp["dimensions"] = [round(float(v) * scale_factor, 4) for v in dims]
+
+            # Scale positions
+            pos = comp.get("position", [0.0, 0.0, 0.0])
+            comp["position"] = [round(float(v) * scale_factor, 4) for v in pos]
+
+            # Scale bevel radius if present
+            if comp.get("bevel_radius") is not None:
+                comp["bevel_radius"] = round(float(comp["bevel_radius"]) * scale_factor, 4)
+
+        return raw_data
+
+    @classmethod
+    def sanitize_components(cls, raw_components: list[dict[str, Any]]) -> list[ComponentSpec]:
+        """Validates component names, resolves duplicates, and enforces primitive shape types."""
+        sanitized: list[ComponentSpec] = []
+        seen_names: set[str] = set()
+
+        for idx, item in enumerate(raw_components):
+            raw_name = str(item.get("name", f"part_{idx + 1}")).strip().lower()
+            clean_name = raw_name.replace(" ", "_").replace("-", "_")
+            if not clean_name:
+                clean_name = f"part_{idx + 1}"
+
+            # Ensure unique name
+            unique_name = clean_name
+            counter = 1
+            while unique_name in seen_names:
+                unique_name = f"{clean_name}_{counter}"
+                counter += 1
+            seen_names.add(unique_name)
+
+            # Validate shape
+            shape_val = str(item.get("shape", "box")).lower().strip()
+            try:
+                shape_enum = PrimitiveShape(shape_val)
+            except ValueError:
+                shape_enum = PrimitiveShape.BOX
+
+            # Validate dimensions (strictly positive)
+            dims = item.get("dimensions", [0.1, 0.1, 0.1])
+            if len(dims) != 3 or any(d <= 0 for d in dims):
+                dims = [max(0.01, float(d)) for d in (dims + [0.1, 0.1, 0.1])[:3]]
+
+            # Validate position
+            pos = item.get("position", [0.0, 0.0, 0.0])
+            if len(pos) != 3:
+                pos = (pos + [0.0, 0.0, 0.0])[:3]
+
+            # Validate rotation
+            rot = item.get("rotation", [0.0, 0.0, 0.0])
+            if len(rot) != 3:
+                rot = (rot + [0.0, 0.0, 0.0])[:3]
+
+            # Validate color
+            raw_color = item.get("color", {})
+            if isinstance(raw_color, str):
+                color_spec = ColorSpec(hex_color=raw_color)
+            elif isinstance(raw_color, dict):
+                color_spec = ColorSpec(
+                    hex_color=raw_color.get("hex_color", "#808080"),
+                    roughness=float(raw_color.get("roughness", 0.5)),
+                    metallic=float(raw_color.get("metallic", 0.0)),
+                )
+            else:
+                color_spec = ColorSpec()
+
+            sanitized.append(
+                ComponentSpec(
+                    name=unique_name,
+                    shape=shape_enum,
+                    dimensions=(float(dims[0]), float(dims[1]), float(dims[2])),
+                    position=(float(pos[0]), float(pos[1]), float(pos[2])),
+                    rotation=(float(rot[0]), float(rot[1]), float(rot[2])),
+                    color=color_spec,
+                    bevel_radius=item.get("bevel_radius"),
+                    parent=item.get("parent"),
+                )
+            )
+
+        return sanitized
+
+    async def analyze(
+        self,
+        contact_sheet_path: Path,
+        primary_image_path: Optional[Path] = None,
+        object_hint: Optional[str] = None,
+    ) -> ObjectDecomposition:
+        """Deconstructs the object into structured parametric 3D components."""
+        prompt = build_analyzer_prompt(
+            granularity=self.granularity,
+            user_hint=object_hint or "",
+        )
+
+        # Image input payload: Contact sheet + primary frontal photo (Option C)
+        images = [contact_sheet_path]
+        if primary_image_path and primary_image_path.is_file():
+            images.append(primary_image_path)
+
+        req = ModelRequest(
+            messages=[ChatMessage(role="user", content=prompt, images=images)],
+            model=self.vision_model,
+            temperature=0.2,
+            json_mode=True,
+            timeout_seconds=self.timeout_seconds,
+        )
+
+        res = await self.provider.generate(req)
+        raw_data = JSONExtractor.extract(res.content)
+        if isinstance(raw_data, list):
+            raw_data = raw_data[0] if raw_data else {}
+
+        # 1. Normalize all measurements to unit scale (Option B)
+        scaled_data = self.normalize_to_unit_scale(raw_data)
+
+        # 2. Sanitize and validate components
+        raw_components = scaled_data.get("components", [])
+        if not raw_components:
+            # Fallback single box if model returned empty components
+            raw_components = [{
+                "name": "body",
+                "shape": "box",
+                "dimensions": [1.0, 1.0, 1.0],
+                "position": [0.0, 0.0, 0.5],
+            }]
+
+        components = self.sanitize_components(raw_components)
+
+        bbox_data = scaled_data["bounding_box"]
+        bounding_box = BoundingBox(
+            width=bbox_data["width"],
+            depth=bbox_data["depth"],
+            height=bbox_data["height"],
+        )
+
+        return ObjectDecomposition(
+            category=str(scaled_data.get("category", "unclassified/prop")),
+            description=str(scaled_data.get("description", "Procedural 3D model")),
+            bounding_box=bounding_box,
+            components=components,
+            estimated_symmetry=scaled_data.get("estimated_symmetry"),
+            notes=list(scaled_data.get("notes", [])),
+        )
