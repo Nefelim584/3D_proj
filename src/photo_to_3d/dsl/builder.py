@@ -2,6 +2,7 @@
 
 import copy
 import math
+from pathlib import Path
 from typing import Any, Optional, Union
 
 from photo_to_3d.blender.camera_rig import BoundingBox3D
@@ -19,6 +20,9 @@ from photo_to_3d.dsl.errors import (
     InvalidGeometryError,
     ObjectNotFoundError,
 )
+from photo_to_3d.materials.color import ColorConverter
+from photo_to_3d.materials.exporter import ExportFormat, SceneExporter
+from photo_to_3d.materials.pbr import PBRMaterial
 from photo_to_3d.models.common import PrimitiveShape
 
 try:
@@ -247,6 +251,29 @@ class SceneBuilder:
         else:
             top_height = top.size[2] * top.scale[2]
             top.position = (tx, ty, target_z + top_height / 2.0)
+
+    def set_material(
+        self,
+        name: str,
+        color_hex: str,
+        roughness: float = 0.5,
+        metallic: float = 0.0,
+        transmission: float = 0.0,
+    ) -> PBRMaterial:
+        """Assigns explicit physical PBR material values to an object."""
+        node = self.get_object(name)
+        mat = PBRMaterial(
+            name=f"{name}_material",
+            base_color_hex=color_hex,
+            roughness=roughness,
+            metallic=metallic,
+            transmission=transmission,
+        )
+        node.color = mat.base_color_hex
+        node.roughness = mat.roughness
+        node.metallic = mat.metallic
+        node.metadata["transmission"] = mat.transmission
+        return mat
 
     # ==========================================================================
     # Phase 5: Modifiers, Booleans & Parametric Replication
@@ -589,7 +616,28 @@ class SceneBuilder:
                     if b_spec.cutter_name in blender_objs:
                         del blender_objs[b_spec.cutter_name]
 
-        # 4. Establish hierarchy parenting
+        # 4. Apply PBR Materials with Linear RGB conversion
+        for name, node in self._objects.items():
+            if node.color and name in blender_objs:
+                obj = blender_objs[name]
+                mat = bpy.data.materials.new(name=f"{name}_mat")
+                mat.use_nodes = True
+                nodes = mat.node_tree.nodes
+                bsdf = nodes.get("Principled BSDF")
+                if bsdf:
+                    linear_rgba = ColorConverter.hex_to_linear_rgba(node.color)
+                    bsdf.inputs["Base Color"].default_value = linear_rgba
+                    bsdf.inputs["Roughness"].default_value = node.roughness
+                    bsdf.inputs["Metallic"].default_value = node.metallic
+                    trans = node.metadata.get("transmission", 0.0)
+                    if trans > 0.0:
+                        if "Transmission Weight" in bsdf.inputs:
+                            bsdf.inputs["Transmission Weight"].default_value = trans
+                        elif "Transmission" in bsdf.inputs:
+                            bsdf.inputs["Transmission"].default_value = trans
+                obj.data.materials.append(mat)
+
+        # 5. Establish hierarchy parenting
         for name, node in self._objects.items():
             if node.parent and node.parent in blender_objs:
                 child_obj = blender_objs[name]
@@ -597,3 +645,17 @@ class SceneBuilder:
                 child_obj.parent = parent_obj
 
         return blender_objs
+
+    def export_asset(
+        self,
+        output_path: Union[str, Path],
+        format_type: ExportFormat = ExportFormat.GLB,
+        apply_modifiers: bool = True,
+    ) -> Path:
+        """Packages and exports the active Blender scene to a verified 3D asset file."""
+        return SceneExporter.export(
+            output_path=Path(output_path),
+            format_type=format_type,
+            apply_modifiers=apply_modifiers,
+            export_materials=True,
+        )

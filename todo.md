@@ -59,11 +59,11 @@
 
 ### Phase 6: PBR Materials & Color Palette Management
 *Standardized materials, base colors, and scene export.*
-- [ ] 6.1. Establish a registry of standard PBR materials (matte plastic, wood, brushed metal, acrylic/glass).
-- [ ] 6.2. Implement color assignment via HEX/RGB codes with adjustable roughness and metallic values.
-- [ ] 6.3. Implement scene packaging and export to standard `.glb` / `.gltf` format.
-- [ ] 6.4. Build automated verification for exported GLB files (validating file header, buffers, and nodes).
-- [ ] 6.5. Write tests for material assignments and structural validity of exported GLB files.
+- [x] 6.1. Establish a registry of standard PBR materials (matte plastic, wood, brushed metal, acrylic/glass).
+- [x] 6.2. Implement color assignment via HEX/RGB codes with adjustable roughness and metallic values.
+- [x] 6.3. Implement scene packaging and export to standard `.glb` / `.gltf` format.
+- [x] 6.4. Build automated verification for exported GLB files (validating file header, buffers, and nodes).
+- [x] 6.5. Write tests for material assignments and structural validity of exported GLB files.
 
 ---
 
