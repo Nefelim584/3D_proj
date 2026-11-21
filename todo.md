@@ -69,11 +69,11 @@
 
 ### Phase 7: Input Image Preprocessing & Normalization
 *Preparing casual smartphone photos for optimal consumption by Vision models.*
-- [ ] 7.1. Implement image loading, format validation (JPEG, PNG, WEBP), and EXIF rotation correction.
-- [ ] 7.2. Normalize image resolutions, aspect ratios, and contrast across input sets.
-- [ ] 7.3. Construct a unified multi-view contact sheet (collage/grid) for single-pass multi-image prompting.
-- [ ] 7.4. Implement local background masking (rembg or color thresholding) to isolate object silhouettes.
-- [ ] 7.5. Write tests handling corrupted, rotated, and mismatched image inputs.
+- [x] 7.1. Implement image loading, format validation (JPEG, PNG, WEBP), and EXIF rotation correction.
+- [x] 7.2. Normalize image resolutions, aspect ratios, and contrast across input sets.
+- [x] 7.3. Construct a unified multi-view contact sheet (collage/grid) for single-pass multi-image prompting.
+- [x] 7.4. Implement local background masking (rembg or color thresholding) to isolate object silhouettes.
+- [x] 7.5. Write tests handling corrupted, rotated, and mismatched image inputs.
 
 ---
 
