@@ -1,11 +1,19 @@
 """High-level procedural SceneBuilder DSL for parametric 3D modeling."""
 
+import copy
 import math
 from typing import Any, Optional, Union
 
 from photo_to_3d.blender.camera_rig import BoundingBox3D
-from photo_to_3d.dsl.elements import GeometryNode, OriginMode
+from photo_to_3d.dsl.elements import (
+    BevelModifierSpec,
+    BooleanModifierSpec,
+    BooleanOperationType,
+    GeometryNode,
+    OriginMode,
+)
 from photo_to_3d.dsl.errors import (
+    DSLError,
     DuplicateNameError,
     HierarchyCycleError,
     InvalidGeometryError,
@@ -29,9 +37,10 @@ class SceneBuilder:
     def __init__(self, scene_name: str = "Scene") -> None:
         self.scene_name = scene_name
         self._objects: dict[str, GeometryNode] = {}
+        self._cutters: dict[str, GeometryNode] = {}
 
     def _ensure_unique_name(self, name: str) -> None:
-        if name in self._objects:
+        if name in self._objects or name in self._cutters:
             raise DuplicateNameError(f"Object with name '{name}' already exists in scene.")
 
     def _resolve_origin(self, origin: Union[str, OriginMode]) -> OriginMode:
@@ -179,12 +188,14 @@ class SceneBuilder:
 
     def get_object(self, name: str) -> GeometryNode:
         """Retrieves a node by name or raises ObjectNotFoundError."""
-        if name not in self._objects:
-            raise ObjectNotFoundError(f"Object '{name}' not found in scene.")
-        return self._objects[name]
+        if name in self._objects:
+            return self._objects[name]
+        if name in self._cutters:
+            return self._cutters[name]
+        raise ObjectNotFoundError(f"Object '{name}' not found in scene.")
 
     def list_objects(self) -> list[GeometryNode]:
-        """Returns all geometric nodes in the scene."""
+        """Returns all visible geometric nodes in the scene."""
         return list(self._objects.values())
 
     def set_parent(self, child_name: str, parent_name: str) -> None:
@@ -237,6 +248,203 @@ class SceneBuilder:
             top_height = top.size[2] * top.scale[2]
             top.position = (tx, ty, target_z + top_height / 2.0)
 
+    # ==========================================================================
+    # Phase 5: Modifiers, Booleans & Parametric Replication
+    # ==========================================================================
+
+    def apply_bevel(
+        self,
+        name: str,
+        radius: float,
+        segments: int = 3,
+    ) -> BevelModifierSpec:
+        """Applies a safe chamfer/bevel to the object with automated overlap clamping."""
+        node = self.get_object(name)
+        if radius <= 0:
+            raise InvalidGeometryError(f"Bevel radius must be positive, got {radius}")
+
+        spec = BevelModifierSpec.create_safe(
+            requested_radius=radius,
+            dimensions=node.size,
+            segments=segments,
+        )
+        node.bevel = spec
+        return spec
+
+    def boolean_cut(
+        self,
+        target_name: str,
+        cutter_name: str,
+        operation: Union[str, BooleanOperationType] = BooleanOperationType.DIFFERENCE,
+        delete_cutter: bool = True,
+    ) -> BooleanModifierSpec:
+        """Applies a Constructive Solid Geometry operation (cutout, union, or intersect).
+
+        When delete_cutter=True, the cutter object is removed from top-level scene rendering.
+        """
+        if target_name == cutter_name:
+            raise DSLError("Cannot perform boolean operation between an object and itself.")
+
+        target = self.get_object(target_name)
+        cutter = self.get_object(cutter_name)
+
+        if isinstance(operation, str):
+            op_enum = BooleanOperationType(operation.lower())
+        else:
+            op_enum = operation
+
+        spec = BooleanModifierSpec(
+            operation=op_enum,
+            cutter_name=cutter_name,
+            delete_cutter=delete_cutter,
+        )
+        target.booleans.append(spec)
+
+        if delete_cutter:
+            cutter.is_cutter = True
+            # Move from active objects to cutters pool
+            if cutter_name in self._objects:
+                del self._objects[cutter_name]
+            self._cutters[cutter_name] = cutter
+
+        return spec
+
+    def boolean_union(
+        self,
+        target_name: str,
+        second_name: str,
+        delete_second: bool = True,
+    ) -> BooleanModifierSpec:
+        """Convenience helper joining two bodies into one composite mesh."""
+        return self.boolean_cut(
+            target_name=target_name,
+            cutter_name=second_name,
+            operation=BooleanOperationType.UNION,
+            delete_cutter=delete_second,
+        )
+
+    def replicate_mirror(
+        self,
+        name: str,
+        axis: str = "x",
+        new_name: Optional[str] = None,
+    ) -> GeometryNode:
+        """Clones an object and reflects its position across the specified axis ('x', 'y', or 'z')."""
+        src = self.get_object(name)
+        axis_lower = axis.lower()
+        if axis_lower not in {"x", "y", "z"}:
+            raise ValueError(f"Invalid mirror axis '{axis}'. Must be 'x', 'y', or 'z'.")
+
+        target_name = new_name or f"{name}_mirror_{axis_lower}"
+        self._ensure_unique_name(target_name)
+
+        cloned = copy.deepcopy(src)
+        cloned.name = target_name
+        cloned.children = []
+
+        px, py, pz = cloned.position
+        rx, ry, rz = cloned.rotation
+
+        if axis_lower == "x":
+            cloned.position = (-px, py, pz)
+            cloned.rotation = (rx, -ry, -rz)
+        elif axis_lower == "y":
+            cloned.position = (px, -py, pz)
+            cloned.rotation = (-rx, ry, -rz)
+        elif axis_lower == "z":
+            cloned.position = (px, py, -pz)
+            cloned.rotation = (-rx, -ry, rz)
+
+        self._objects[target_name] = cloned
+        return cloned
+
+    def replicate_quad(
+        self,
+        template_name: str,
+        offsets: tuple[float, float],
+        base_name: str = "leg",
+    ) -> list[GeometryNode]:
+        """Generates 4 symmetrical copies around the origin (e.g., 4 legs for tables/chairs).
+
+        Positions generated: (+dx, -dy), (-dx, -dy), (-dx, +dy), (+dx, +dy)
+        """
+        src = self.get_object(template_name)
+        dx, dy = abs(offsets[0]), abs(offsets[1])
+        _, _, pz = src.position
+
+        quad_positions = [
+            (f"{base_name}_front_right", (dx, -dy, pz)),
+            (f"{base_name}_front_left", (-dx, -dy, pz)),
+            (f"{base_name}_back_left", (-dx, dy, pz)),
+            (f"{base_name}_back_right", (dx, dy, pz)),
+        ]
+
+        created: list[GeometryNode] = []
+        for name, pos in quad_positions:
+            self._ensure_unique_name(name)
+            node = copy.deepcopy(src)
+            node.name = name
+            node.position = pos
+            node.children = []
+            self._objects[name] = node
+            created.append(node)
+
+        return created
+
+    def replicate_linear(
+        self,
+        template_name: str,
+        count: int,
+        step: tuple[float, float, float],
+        base_name: str,
+    ) -> list[GeometryNode]:
+        """Replicates an object linearly in an array (e.g., shelves, ladder steps, slats)."""
+        if count < 1:
+            raise ValueError(f"Replication count must be >= 1, got {count}")
+
+        src = self.get_object(template_name)
+        created: list[GeometryNode] = []
+        px, py, pz = src.position
+        dx, dy, dz = step
+
+        for i in range(count):
+            name = f"{base_name}_{i + 1}"
+            self._ensure_unique_name(name)
+            node = copy.deepcopy(src)
+            node.name = name
+            node.position = (px + dx * i, py + dy * i, pz + dz * i)
+            node.children = []
+            self._objects[name] = node
+            created.append(node)
+
+        return created
+
+    def validate_mesh_sanity(self, name: Optional[str] = None) -> tuple[bool, list[str]]:
+        """Verifies geometric validity, non-empty dimensions, and safe bevel constraints."""
+        targets = [self.get_object(name)] if name else list(self._objects.values())
+        warnings: list[str] = []
+
+        for node in targets:
+            # Check dimensions
+            if any(d <= 0 for d in node.size):
+                warnings.append(f"Node '{node.name}' has non-positive dimension: {node.size}")
+
+            # Check bevel clamping
+            if node.bevel and node.bevel.clamped:
+                warnings.append(
+                    f"Node '{node.name}' bevel radius was clamped from {node.bevel.requested_radius}m "
+                    f"to safe maximum {node.bevel.effective_radius:.4f}m."
+                )
+
+            # Check booleans
+            for b_spec in node.booleans:
+                cutter = self._cutters.get(b_spec.cutter_name) or self._objects.get(b_spec.cutter_name)
+                if not cutter:
+                    warnings.append(f"Node '{node.name}' references non-existent cutter '{b_spec.cutter_name}'.")
+
+        is_sane = len(warnings) == 0
+        return is_sane, warnings
+
     def get_bounding_box(self) -> BoundingBox3D:
         """Computes aggregate bounding box of all geometric elements in the scene."""
         if not self._objects:
@@ -267,6 +475,68 @@ class SceneBuilder:
     # Dual-Mode: Materialization in Blender (bpy backend)
     # ==========================================================================
 
+    def _create_blender_mesh(self, scene: Any, node: GeometryNode) -> Any:
+        """Constructs an individual mesh object using bmesh inside Blender."""
+        mesh = bpy.data.meshes.new(f"{node.name}_mesh")
+        bm = bmesh.new()
+
+        if node.shape == PrimitiveShape.BOX:
+            sx, sy, sz = node.size
+            bmesh.ops.create_cube(bm, size=1.0)
+            bmesh.ops.scale(bm, vec=mathutils.Vector((sx, sy, sz)), verts=bm.verts)
+
+        elif node.shape == PrimitiveShape.CYLINDER:
+            r = node.metadata.get("radius", node.size[0] / 2.0)
+            h = node.metadata.get("height", node.size[2])
+            bmesh.ops.create_cone(
+                bm,
+                cap_ends=True,
+                cap_tris=False,
+                segments=32,
+                radius1=r,
+                radius2=r,
+                depth=h,
+            )
+
+        elif node.shape == PrimitiveShape.SPHERE:
+            r = node.metadata.get("radius", node.size[0] / 2.0)
+            bmesh.ops.create_icosphere(bm, subdivisions=3, radius=r)
+
+        elif node.shape == PrimitiveShape.CONE:
+            r = node.metadata.get("radius", node.size[0] / 2.0)
+            h = node.metadata.get("height", node.size[2])
+            bmesh.ops.create_cone(
+                bm,
+                cap_ends=True,
+                cap_tris=False,
+                segments=32,
+                radius1=r,
+                radius2=0.0,
+                depth=h,
+            )
+
+        # Adjust local origin if OriginMode.BOTTOM
+        if node.origin == OriginMode.BOTTOM:
+            offset_z = node.size[2] / 2.0
+            bmesh.ops.translate(bm, vec=mathutils.Vector((0.0, 0.0, offset_z)), verts=bm.verts)
+
+        bm.to_mesh(mesh)
+        bm.free()
+
+        obj = bpy.data.objects.new(node.name, mesh)
+        obj.location = mathutils.Vector(node.position)
+        obj.rotation_euler = mathutils.Euler(
+            (
+                math.radians(node.rotation[0]),
+                math.radians(node.rotation[1]),
+                math.radians(node.rotation[2]),
+            ),
+            "XYZ",
+        )
+        obj.scale = mathutils.Vector(node.scale)
+        scene.collection.objects.link(obj)
+        return obj
+
     def materialize_in_blender(self, clear_scene: bool = True) -> dict[str, Any]:
         """Creates actual Blender mesh objects from in-memory scene nodes.
 
@@ -284,73 +554,42 @@ class SceneBuilder:
                     bpy.data.objects.remove(obj, do_unlink=True)
 
         blender_objs: dict[str, Any] = {}
+        all_nodes = {**self._objects, **self._cutters}
 
-        # 1. Create meshes and objects
+        # 1. Create meshes and objects for all nodes (including cutters)
+        for name, node in all_nodes.items():
+            blender_objs[name] = self._create_blender_mesh(scene, node)
+
+        # 2. Apply Bevel modifiers
         for name, node in self._objects.items():
-            mesh = bpy.data.meshes.new(f"{name}_mesh")
-            bm = bmesh.new()
+            if node.bevel:
+                obj = blender_objs[name]
+                mod = obj.modifiers.new(name="Bevel", type="BEVEL")
+                mod.width = node.bevel.effective_radius
+                mod.segments = node.bevel.segments
+                mod.limit_method = "ANGLE"
 
-            # Construct geometry inside bmesh
-            if node.shape == PrimitiveShape.BOX:
-                sx, sy, sz = node.size
-                bmesh.ops.create_cube(bm, size=1.0)
-                # Scale from unit cube to desired size
-                bmesh.ops.scale(bm, vec=mathutils.Vector((sx, sy, sz)), verts=bm.verts)
+        # 3. Apply Boolean modifiers
+        for name, node in self._objects.items():
+            for b_spec in node.booleans:
+                target_obj = blender_objs[name]
+                cutter_obj = blender_objs.get(b_spec.cutter_name)
+                if not cutter_obj:
+                    continue
 
-            elif node.shape == PrimitiveShape.CYLINDER:
-                r = node.metadata.get("radius", node.size[0] / 2.0)
-                h = node.metadata.get("height", node.size[2])
-                bmesh.ops.create_cone(
-                    bm,
-                    cap_ends=True,
-                    cap_tris=False,
-                    segments=32,
-                    radius1=r,
-                    radius2=r,
-                    depth=h,
-                )
+                mod = target_obj.modifiers.new(name=f"Bool_{b_spec.cutter_name}", type="BOOLEAN")
+                mod.operation = b_spec.operation.value.upper()
+                mod.object = cutter_obj
 
-            elif node.shape == PrimitiveShape.SPHERE:
-                r = node.metadata.get("radius", node.size[0] / 2.0)
-                bmesh.ops.create_icosphere(bm, subdivisions=3, radius=r)
+                if b_spec.delete_cutter:
+                    # Apply modifier immediately and delete cutter mesh from scene
+                    bpy.context.view_layer.objects.active = target_obj
+                    bpy.ops.object.modifier_apply(modifier=mod.name)
+                    bpy.data.objects.remove(cutter_obj, do_unlink=True)
+                    if b_spec.cutter_name in blender_objs:
+                        del blender_objs[b_spec.cutter_name]
 
-            elif node.shape == PrimitiveShape.CONE:
-                r = node.metadata.get("radius", node.size[0] / 2.0)
-                h = node.metadata.get("height", node.size[2])
-                bmesh.ops.create_cone(
-                    bm,
-                    cap_ends=True,
-                    cap_tris=False,
-                    segments=32,
-                    radius1=r,
-                    radius2=0.0,
-                    depth=h,
-                )
-
-            # Adjust local origin if OriginMode.BOTTOM
-            if node.origin == OriginMode.BOTTOM:
-                offset_z = node.size[2] / 2.0
-                bmesh.ops.translate(bm, vec=mathutils.Vector((0.0, 0.0, offset_z)), verts=bm.verts)
-
-            bm.to_mesh(mesh)
-            bm.free()
-
-            obj = bpy.data.objects.new(name, mesh)
-            obj.location = mathutils.Vector(node.position)
-            obj.rotation_euler = mathutils.Euler(
-                (
-                    math.radians(node.rotation[0]),
-                    math.radians(node.rotation[1]),
-                    math.radians(node.rotation[2]),
-                ),
-                "XYZ",
-            )
-            obj.scale = mathutils.Vector(node.scale)
-
-            scene.collection.objects.link(obj)
-            blender_objs[name] = obj
-
-        # 2. Establish hierarchy parenting
+        # 4. Establish hierarchy parenting
         for name, node in self._objects.items():
             if node.parent and node.parent in blender_objs:
                 child_obj = blender_objs[name]

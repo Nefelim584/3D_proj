@@ -28,6 +28,16 @@ The final output is a clean, optimized 3D asset in `.glb` / `.blend` format, alo
 
 ---
 
+## 🛡️ Robust Geometry & Modeling Guardrails
+
+To prevent common AI coding pitfalls when generating parametric 3D scenes, the system enforces automated geometric safeguards:
+
+* **Automatic Bevel Clamping:** When an AI agent specifies a bevel radius that exceeds part thickness (for instance, a 10 cm bevel on a 5 cm board), the DSL automatically calculates the maximum safe geometric limit (`radius <= min(dimensions) / 2 * 0.95`) and clamps it. This prevents mesh self-intersection, overlapping geometry, and inverted normals.
+* **Automated Boolean Cutter Lifecycle:** Constructive Solid Geometry (CSG) operations manage cutter bodies automatically. Once an aperture, slot, or notch is carved out (`boolean_cut`), the cutter body is applied and unlinked from the scene, eliminating phantom mesh artifacts in final renders and exported GLB assets.
+* **Explicit Parametric Replication:** Symmetrical features (table legs, shelves, arrayed slats) are managed through declarative DSL replicators (`replicate_mirror`, `replicate_quad`, `replicate_linear`), ensuring all parts exist with exact world bounds in the Python scene graph.
+
+---
+
 ## 🔄 High-Level Workflow
 
 1. **Input:** Ingestion of 3–4 casual photos from arbitrary angles.

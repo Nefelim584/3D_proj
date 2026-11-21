@@ -15,6 +15,48 @@ class OriginMode(str, Enum):
     BOTTOM = "bottom"
 
 
+class BooleanOperationType(str, Enum):
+    """Supported Constructive Solid Geometry (CSG) operations."""
+    DIFFERENCE = "difference"
+    UNION = "union"
+    INTERSECT = "intersect"
+
+
+class BevelModifierSpec(BaseModel):
+    """Specification for chamfering/filleting edges safely."""
+
+    requested_radius: float = Field(gt=0.0)
+    effective_radius: float = Field(gt=0.0)
+    segments: int = Field(default=3, ge=1, le=16)
+    clamped: bool = False
+
+    @classmethod
+    def create_safe(
+        cls, requested_radius: float, dimensions: tuple[float, float, float], segments: int = 3
+    ) -> "BevelModifierSpec":
+        """Calculates safe bevel radius to prevent mesh self-intersection and inverted normals."""
+        # Maximum radius is 95% of half the minimum dimension
+        min_dim = min(dimensions)
+        max_safe_radius = max(0.0001, (min_dim / 2.0) * 0.95)
+
+        clamped = requested_radius > max_safe_radius
+        effective_r = min(requested_radius, max_safe_radius)
+        return cls(
+            requested_radius=requested_radius,
+            effective_radius=effective_r,
+            segments=segments,
+            clamped=clamped,
+        )
+
+
+class BooleanModifierSpec(BaseModel):
+    """Specification for boolean cutout or union operations."""
+
+    operation: BooleanOperationType = BooleanOperationType.DIFFERENCE
+    cutter_name: str
+    delete_cutter: bool = True
+
+
 class GeometryNode(BaseModel):
     """In-memory representation of a single geometric element in the scene."""
 
@@ -27,6 +69,9 @@ class GeometryNode(BaseModel):
     origin: OriginMode = OriginMode.CENTER
     parent: Optional[str] = None
     children: list[str] = Field(default_factory=list)
+    bevel: Optional[BevelModifierSpec] = None
+    booleans: list[BooleanModifierSpec] = Field(default_factory=list)
+    is_cutter: bool = False
     color: Optional[str] = None
     roughness: float = 0.5
     metallic: float = 0.0

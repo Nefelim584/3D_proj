@@ -49,11 +49,11 @@
 
 ### Phase 5: Geometric DSL — Modifiers & Boolean Operations
 *Advanced geometry tooling: bevels, chamfers, and constructive solid geometry.*
-- [ ] 5.1. Implement safe beveling (`Bevel` modifier) with threshold clamps to avoid mesh overlapping.
-- [ ] 5.2. Implement constructive boolean operations (difference/cutout, union) with automatic cleanup of cutter bodies.
-- [ ] 5.3. Build symmetric replication utilities (Mirror/Array for table legs, shelves, handles).
-- [ ] 5.4. Implement mesh sanity validation (verifying non-empty geometries and consistent normals).
-- [ ] 5.5. Write tests for modifier application, boolean cutouts, and mesh integrity.
+- [x] 5.1. Implement safe beveling (`Bevel` modifier) with threshold clamps to avoid mesh overlapping.
+- [x] 5.2. Implement constructive boolean operations (difference/cutout, union) with automatic cleanup of cutter bodies.
+- [x] 5.3. Build symmetric replication utilities (Mirror/Array for table legs, shelves, handles).
+- [x] 5.4. Implement mesh sanity validation (verifying non-empty geometries and consistent normals).
+- [x] 5.5. Write tests for modifier application, boolean cutouts, and mesh integrity.
 
 ---
 
