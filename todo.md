@@ -39,11 +39,11 @@
 
 ### Phase 4: Geometric DSL — Primitives & Spatial Placement
 *High-level procedural builder library for constructing parametric 3D bodies.*
-- [ ] 4.1. Implement the `SceneBuilder` class to manage active scene state and scene lifecycle.
-- [ ] 4.2. Implement methods for creating parametric primitives (box, cylinder, sphere, cone).
-- [ ] 4.3. Implement spatial alignment and snapping logic (absolute/relative coordinates, ground plane alignment).
-- [ ] 4.4. Build grouping and hierarchical parent-child relationship management.
-- [ ] 4.5. Write tests validating primitive creation, dimensions, and spatial coordinates.
+- [x] 4.1. Implement the `SceneBuilder` class to manage active scene state and scene lifecycle.
+- [x] 4.2. Implement methods for creating parametric primitives (box, cylinder, sphere, cone).
+- [x] 4.3. Implement spatial alignment and snapping logic (absolute/relative coordinates, ground plane alignment).
+- [x] 4.4. Build grouping and hierarchical parent-child relationship management.
+- [x] 4.5. Write tests validating primitive creation, dimensions, and spatial coordinates.
 
 ---
 
