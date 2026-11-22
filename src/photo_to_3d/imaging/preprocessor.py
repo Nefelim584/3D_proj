@@ -29,6 +29,7 @@ class NormalizedImage(BaseModel):
     view_hint: ViewType = ViewType.UNKNOWN
     color_reference_path: Optional[Path] = None
     contrast_applied: bool = False
+    silhouette_path: Optional[Path] = None
     was_resized: bool = False
     was_reoriented: bool = False
 

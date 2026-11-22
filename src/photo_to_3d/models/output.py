@@ -38,6 +38,8 @@ class SessionManifest(BaseModel):
     scale_source: ScaleSource = ScaleSource.PROPORTION_ONLY
     meters_per_unit: Optional[float] = None
     scale_evidence: Optional[str] = None
+    silhouette_iou: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    silhouette_iou_by_view: dict[str, float] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -57,6 +59,8 @@ class PipelineOutput(BaseModel):
     degradations: list[str] = Field(default_factory=list)
     scale_source: ScaleSource = ScaleSource.PROPORTION_ONLY
     meters_per_unit: Optional[float] = None
+    silhouette_iou: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    silhouette_iou_by_view: dict[str, float] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @property

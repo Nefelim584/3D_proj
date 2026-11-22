@@ -89,3 +89,17 @@ class VisualCriticEvaluation(BaseModel):
         le=1.0,
         description="Lowest confidence among source-photo/render pairings used for this evaluation",
     )
+    silhouette_iou: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Objective mean silhouette IoU across paired views.",
+    )
+    silhouette_iou_by_view: dict[str, float] = Field(
+        default_factory=dict,
+        description="Objective silhouette IoU keyed by paired view name.",
+    )
+    view_azimuth_by_view: dict[str, float] = Field(
+        default_factory=dict,
+        description="Approximate relative camera azimuth in degrees per paired view.",
+    )

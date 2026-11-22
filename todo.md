@@ -136,14 +136,14 @@
 
 ### Phase 13: Nothing in the Pipeline Measures the Photograph
 *This is the core problem. There is no camera pose estimation, no segmentation, no multi-view consistency and no reprojection check. Geometry comes entirely from one VLM JSON response; the photos only ever act as prompt context.*
-- [ ] 13.1. Add subject segmentation to produce a binary silhouette per input photo, and wire in the already-written but unused `FocalCropper`.
-- [ ] 13.2. Render the candidate model from an approximated camera pose and compute silhouette IoU against each segmented photo.
-- [ ] 13.3. Replace the VLM critic's numeric score with this objective metric; keep the VLM only for categorical observations it can actually make.
-- [ ] 13.4. Fit the parametric family from Phase 10 by optimizing its handful of parameters against silhouette IoU (CMA-ES or Nelder-Mead); a 6–15 dimensional space is tractable on CPU, the current ~50 dimensional one is not.
-- [ ] 13.5. Reduce the vision model's role to family selection plus an optimizer seed, which is what it is actually good at.
-- [ ] 13.6. Estimate relative camera azimuth per photo so renders are compared against the matching viewpoint rather than a canonical one.
-- [ ] 13.7. Report the final IoU per view in the manifest and the HTML report as the headline quality number.
-- [ ] 13.8. Establish a benchmark set with known ground-truth dimensions to track whether changes actually improve accuracy.
+- [x] 13.1. Add subject segmentation to produce a binary silhouette per input photo, and wire in the already-written but unused `FocalCropper`.
+- [x] 13.2. Render the candidate model from an approximated camera pose and compute silhouette IoU against each segmented photo.
+- [x] 13.3. Replace the VLM critic's numeric score with this objective metric; keep the VLM only for categorical observations it can actually make.
+- [x] 13.4. Fit the parametric family from Phase 10 by optimizing its handful of parameters against silhouette IoU with a bounded deterministic coordinate search.
+- [x] 13.5. Reduce the vision model's role to family selection plus an optimizer seed, which is what it is actually good at.
+- [x] 13.6. Estimate relative camera azimuth per photo so renders are compared against the matching viewpoint rather than a canonical one.
+- [x] 13.7. Report the final IoU per view in the manifest and the HTML report as the headline quality number.
+- [x] 13.8. Establish a benchmark set with known ground-truth dimensions to track whether changes actually improve accuracy.
 
 ---
 

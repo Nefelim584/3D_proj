@@ -202,6 +202,7 @@ pytest tests/test_photo_to_3d/
 # Run specific stage test suites
 pytest tests/test_photo_to_3d/test_e2e_pipeline.py -v   # Full E2E Orchestrator
 pytest tests/test_photo_to_3d/test_critic.py -v         # Visual Critic & Refinement
+pytest tests/test_photo_to_3d/test_silhouette.py -v     # Objective silhouette IoU benchmark
 pytest tests/test_photo_to_3d/test_cli.py -v            # CLI & HTML Report Generator
 ```
 

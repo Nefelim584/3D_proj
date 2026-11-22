@@ -249,6 +249,10 @@ class BasePipeline:
                     if context.decomposition
                     else None
                 ),
+                silhouette_iou=context.metadata.get("silhouette_iou"),
+                silhouette_iou_by_view=context.metadata.get(
+                    "silhouette_iou_by_view", {}
+                ),
                 metadata=context.metadata,
             )
             manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
@@ -281,6 +285,10 @@ class BasePipeline:
                 context.decomposition.scale.meters_per_unit
                 if context.decomposition
                 else None
+            ),
+            silhouette_iou=context.metadata.get("silhouette_iou"),
+            silhouette_iou_by_view=context.metadata.get(
+                "silhouette_iou_by_view", {}
             ),
             metadata=context.metadata,
         )

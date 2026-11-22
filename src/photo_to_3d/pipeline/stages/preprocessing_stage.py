@@ -9,6 +9,7 @@ from photo_to_3d.imaging.preprocessor import (
     ImageNormalizationConfig,
     ImagePreprocessor,
 )
+from photo_to_3d.imaging.silhouette import SilhouetteMetrics
 from photo_to_3d.models.common import PipelineStatus
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
 
@@ -43,6 +44,14 @@ class PreprocessingStage(PipelineStage):
                 output_dir=context.paths.inputs_dir,
                 config=self.config,
             )
+
+            silhouette_dir = context.paths.artifacts_dir / "silhouettes"
+            for normalized in normalized_list:
+                source_for_mask = normalized.color_reference_path or normalized.normalized_path
+                mask_path = silhouette_dir / f"{normalized.normalized_path.stem}_mask.png"
+                normalized.silhouette_path = SilhouetteMetrics.segment(
+                    source_for_mask, mask_path
+                )
 
             context.metadata["normalized_images"] = [
                 n.model_dump() for n in normalized_list

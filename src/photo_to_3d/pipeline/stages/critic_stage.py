@@ -10,6 +10,7 @@ from photo_to_3d.coding.compiler import DecompositionCompiler
 from photo_to_3d.gateway.factory import ModelGatewayFactory
 from photo_to_3d.imaging.critic_pairing import ViewPairer
 from photo_to_3d.imaging.preprocessor import NormalizedImage
+from photo_to_3d.imaging.silhouette import SilhouetteMetrics
 from photo_to_3d.models.common import PipelineStatus
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
 from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
@@ -78,13 +79,59 @@ class CriticStage(PipelineStage):
         if not pairs:
             return context
 
-        # 3. Perform Visual Critique
+        # 3. Compute objective silhouette metrics before asking the VLM for
+        # categorical observations. The VLM cannot override this numeric score.
+        silhouette_scores: dict[str, float] = {}
+        view_azimuths: dict[str, float] = {}
+        silhouette_by_source = {
+            str(item.get("normalized_path")): Path(item["silhouette_path"])
+            for item in (norm_images_meta or [])
+            if item.get("normalized_path") and item.get("silhouette_path")
+        }
+        for pair in pairs:
+            mask_path = silhouette_by_source.get(str(pair.source_photo_path))
+            if norm_images_meta and (not mask_path or not mask_path.is_file()):
+                mask_path = critic_dir / f"mask_{pair.source_photo_path.stem}.png"
+                try:
+                    SilhouetteMetrics.segment(pair.source_photo_path, mask_path)
+                except (OSError, ValueError):
+                    continue
+            if not mask_path or not mask_path.is_file():
+                continue
+            try:
+                silhouette_scores[pair.view_name.value] = SilhouetteMetrics.iou(
+                    mask_path, pair.render_image_path
+                )
+                view_azimuths[pair.view_name.value] = SilhouetteMetrics.estimate_azimuth(
+                    pair.view_name
+                )
+            except (OSError, ValueError):
+                continue
+
+        objective_score = (
+            sum(silhouette_scores.values()) / len(silhouette_scores)
+            if silhouette_scores
+            else None
+        )
+        context.metadata["silhouette_iou_by_view"] = silhouette_scores
+        context.metadata["view_azimuth_by_view"] = view_azimuths
+        if objective_score is not None:
+            context.metadata["silhouette_iou"] = round(objective_score, 6)
+
+        # 4. Perform categorical Visual Critique
         evaluation = await critic_agent.critique(
             pairs=pairs,
             decomposition=context.decomposition,
         )
         pairing_confidence = min((pair.similarity_score for pair in pairs), default=0.0)
         evaluation.pairing_confidence = pairing_confidence
+        evaluation.silhouette_iou = objective_score
+        evaluation.silhouette_iou_by_view = silhouette_scores
+        evaluation.view_azimuth_by_view = view_azimuths
+        if objective_score is not None:
+            evaluation.overall_score = round(objective_score, 6)
+            evaluation.proportions_score = round(objective_score, 6)
+            evaluation.needs_refinement = objective_score < self.min_acceptable_score
 
         # Save critique artifact
         critique_file = context.paths.artifacts_dir / "critic_evaluation.json"
@@ -110,7 +157,7 @@ class CriticStage(PipelineStage):
             context.metadata["refinement_applied"] = False
             return context
 
-        # 4. Check whether refinement is required
+        # 5. Check whether refinement is required
         if not evaluation.needs_refinement or evaluation.overall_score >= self.min_acceptable_score:
             context.metadata["refinement_applied"] = False
             return context
@@ -119,7 +166,7 @@ class CriticStage(PipelineStage):
             context.metadata["refinement_applied"] = False
             return context
 
-        # 5. Execute Single-Turn Refinement Cycle (14.4)
+        # 6. Execute Single-Turn Refinement Cycle
         updated_decomp = DecompositionCompiler.apply_critic_updates(
             context.decomposition, evaluation
         )

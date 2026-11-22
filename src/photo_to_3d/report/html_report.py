@@ -37,6 +37,8 @@ class HtmlReportGenerator:
         metadata = manifest_data.get("metadata", {})
         degradations = manifest_data.get("degradations", [])
         artifacts = manifest_data.get("artifacts", {})
+        silhouette_iou = manifest_data.get("silhouette_iou")
+        silhouette_iou_by_view = manifest_data.get("silhouette_iou_by_view", {})
 
         # Status badge color
         badge_class = "badge-success"
@@ -287,6 +289,7 @@ class HtmlReportGenerator:
         # Top Key Metrics
         total_renders_count = len(render_images)
         critic_score_str = f"{critic_eval.get('overall_score', 0.0):.2f}" if critic_eval else "N/A"
+        silhouette_iou_str = f"{silhouette_iou:.2f}" if silhouette_iou is not None else "N/A"
 
         html_content += f"""
         <div class="metrics-grid">
@@ -303,7 +306,11 @@ class HtmlReportGenerator:
                 <div class="metric-val">{total_renders_count}</div>
             </div>
             <div class="card">
-                <div class="metric-title">Visual Critic Score</div>
+                <div class="metric-title">Silhouette IoU</div>
+                <div class="metric-val">{silhouette_iou_str}</div>
+            </div>
+            <div class="card">
+                <div class="metric-title">Categorical Critic</div>
                 <div class="metric-val">{critic_score_str}</div>
             </div>
         </div>
@@ -382,6 +389,17 @@ class HtmlReportGenerator:
                     <span>Detail: <strong>{det_s:.2f}</strong></span>
                     <span>Refinement Applied: <strong>{'Yes' if ref_applied else 'No'}</strong></span>
                 </div>
+            </div>
+"""
+                if silhouette_iou_by_view:
+                    view_rows = "".join(
+                        f"<li>{html.escape(str(view))}: {score:.3f}</li>"
+                        for view, score in sorted(silhouette_iou_by_view.items())
+                    )
+                    html_content += f"""
+            <div style="font-size: 0.85rem; color: var(--text-secondary);">
+                <strong>Objective silhouette IoU by view:</strong>
+                <ul>{view_rows}</ul>
             </div>
 """
             # Comparisons gallery
