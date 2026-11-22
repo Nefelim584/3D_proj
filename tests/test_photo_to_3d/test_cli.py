@@ -1,0 +1,305 @@
+"""Unit and integration tests for CLI argument parsing, doctor diagnostics, and HTML reports (Phase 15)."""
+
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+import pytest
+from PIL import Image
+
+from photo_to_3d.cli.doctor import CheckStatus, DoctorReport, EnvironmentDoctor
+from photo_to_3d.cli.main import create_parser, main
+from photo_to_3d.config import AppConfig
+from photo_to_3d.models.common import PipelineStatus
+from photo_to_3d.models.output import PipelineOutput, RenderArtifact
+from photo_to_3d.report.html_report import HtmlReportGenerator
+
+
+# ---------------------------------------------------------------------------
+# 15.1. CLI Argument Parsing Tests
+# ---------------------------------------------------------------------------
+
+def test_cli_parser_build_args():
+    parser = create_parser()
+
+    args = parser.parse_args([
+        "build",
+        "photo1.jpg",
+        "photo2.png",
+        "-o", "custom/out",
+        "--prompt", "vintage coffee table",
+        "--engine", "EEVEE",
+        "--provider", "ollama",
+        "--vision-model", "qwen2-vl:7b",
+        "--coder-model", "qwen2.5-coder:7b",
+        "--enable-critic",
+        "--no-report",
+        "--json",
+    ])
+
+    assert args.command == "build"
+    assert [p.name for p in args.images] == ["photo1.jpg", "photo2.png"]
+    assert str(args.output_dir) == "custom/out"
+    assert args.prompt == "vintage coffee table"
+    assert args.engine == "EEVEE"
+    assert args.provider == "ollama"
+    assert args.vision_model == "qwen2-vl:7b"
+    assert args.coder_model == "qwen2.5-coder:7b"
+    assert args.enable_critic is True
+    assert args.no_report is True
+    assert args.json is True
+
+
+def test_cli_parser_inspect_args():
+    parser = create_parser()
+
+    args = parser.parse_args(["inspect", "out/sessions/session_123", "--open", "--json"])
+    assert args.command == "inspect"
+    assert str(args.session) == "out/sessions/session_123"
+    assert args.open is True
+    assert args.json is True
+
+
+def test_cli_parser_doctor_args():
+    parser = create_parser()
+
+    args = parser.parse_args(["doctor", "--json"])
+    assert args.command == "doctor"
+    assert args.json is True
+
+
+# ---------------------------------------------------------------------------
+# 15.4. Environment Diagnostics (Doctor) Tests
+# ---------------------------------------------------------------------------
+
+def test_doctor_diagnostics_execution():
+    report = EnvironmentDoctor.run_diagnostics()
+
+    assert isinstance(report, DoctorReport)
+    assert len(report.checks) >= 5
+
+    categories = {c.category for c in report.checks}
+    assert "Runtime" in categories
+    assert "Dependencies" in categories
+    assert "Engines" in categories
+    assert "Storage" in categories
+
+    # Python & dependencies checks should pass in test environment
+    py_check = next(c for c in report.checks if c.name == "Python Runtime")
+    assert py_check.status == CheckStatus.PASSED
+
+    dep_check = next(c for c in report.checks if c.name == "Core Dependencies")
+    assert dep_check.status == CheckStatus.PASSED
+
+    # Test terminal report formatting
+    formatted = EnvironmentDoctor.format_terminal(report, use_color=False)
+    assert "Photo-to-3D Studio Doctor Diagnostic" in formatted
+    assert "[✓] Python Runtime" in formatted
+    assert "OVERALL STATUS" in formatted
+
+
+def test_doctor_command_json_output(capsys):
+    ret = main(["doctor", "--json"])
+    assert ret in (0, 1)
+
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert "all_passed" in data
+    assert "checks" in data
+    assert isinstance(data["checks"], list)
+
+
+# ---------------------------------------------------------------------------
+# 15.3. HTML Inspection Report Generator Tests
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def mock_session_dir(tmp_path):
+    session_dir = tmp_path / "test_session_dir"
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Manifest
+    manifest = {
+        "session_id": "session_test_99",
+        "status": "success",
+        "start_time": 1000.0,
+        "end_time": 1005.5,
+        "execution_time_seconds": 5.5,
+        "stage_timings": {
+            "PreprocessingStage": 0.5,
+            "GatekeeperStage": 0.8,
+            "AnalyzerStage": 1.2,
+            "CoderStage": 0.7,
+            "SandboxStage": 2.3,
+        },
+        "stages_executed": [
+            "PreprocessingStage",
+            "GatekeeperStage",
+            "AnalyzerStage",
+            "CoderStage",
+            "SandboxStage",
+        ],
+        "metadata": {
+            "critic_evaluation": {
+                "overall_score": 0.89,
+                "summary": "High fidelity table",
+                "proportions_score": 0.90,
+                "color_fidelity_score": 0.88,
+                "detail_score": 0.90,
+            },
+            "refinement_applied": True,
+        },
+    }
+    (session_dir / "session_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # 2. GLB Model
+    (session_dir / "model.glb").write_bytes(b"GLB_DATA")
+
+    # 3. Renders
+    renders_dir = session_dir / "renders"
+    renders_dir.mkdir()
+    Image.new("RGB", (100, 100), color="blue").save(renders_dir / "render_front.png")
+    Image.new("RGB", (100, 100), color="green").save(renders_dir / "render_isometric.png")
+
+    # 4. Inputs
+    inputs_dir = session_dir / "inputs"
+    inputs_dir.mkdir()
+    Image.new("RGB", (100, 100), color="red").save(inputs_dir / "photo_front.png")
+
+    # 5. Script
+    artifacts_dir = session_dir / "artifacts"
+    artifacts_dir.mkdir()
+    (artifacts_dir / "scene.py").write_text("builder = SceneBuilder()\nbuilder.add_box('cube', (1, 1, 1))\n")
+
+    # 6. Logs
+    logs_dir = session_dir / "logs"
+    logs_dir.mkdir()
+    (logs_dir / "pipeline.log").write_text("[2026-11-22] Pipeline started\n[2026-11-22] Success\n")
+
+    return session_dir
+
+
+def test_html_report_generator_success_session(mock_session_dir):
+    report_file = HtmlReportGenerator.generate(mock_session_dir)
+
+    assert report_file.is_file()
+    assert report_file.name == "report.html"
+
+    content = report_file.read_text(encoding="utf-8")
+
+    # Verify structural components in HTML
+    assert "<!DOCTYPE html>" in content
+    assert "model-viewer" in content
+    assert "model.glb" in content
+    assert "session_test_99" in content
+    assert "SUCCESS" in content
+    assert "5.5s" in content
+    assert "render_front.png" in content
+    assert "photo_front.png" in content
+    assert "PreprocessingStage" in content
+    assert "SceneBuilder" in content
+    assert "Pipeline started" in content
+    assert "High fidelity table" in content
+
+
+def test_html_report_generator_rejected_session(tmp_path):
+    session_dir = tmp_path / "rejected_session"
+    session_dir.mkdir()
+
+    manifest = {
+        "session_id": "reject_42",
+        "status": "rejected",
+        "execution_time_seconds": 1.2,
+        "error_message": "[ERR_ORGANIC_SHAPE] Human body detected",
+        "stages_executed": ["PreprocessingStage", "GatekeeperStage"],
+        "stage_timings": {"PreprocessingStage": 0.4, "GatekeeperStage": 0.8},
+    }
+    (session_dir / "session_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    report_file = HtmlReportGenerator.generate(session_dir)
+    assert report_file.is_file()
+
+    content = report_file.read_text(encoding="utf-8")
+    assert "REJECTED" in content
+    assert "ERR_ORGANIC_SHAPE" in content
+    assert "Human body detected" in content
+
+
+# ---------------------------------------------------------------------------
+# 15.1 & 15.2. CLI Inspect & Build Command Execution Tests
+# ---------------------------------------------------------------------------
+
+def test_cli_inspect_command_json(mock_session_dir, capsys):
+    ret = main(["inspect", str(mock_session_dir), "--json"])
+    assert ret == 0
+
+    captured = capsys.readouterr()
+    data = json.loads(captured.out)
+    assert data["session_id"] == "session_test_99"
+    assert data["status"] == "success"
+
+
+def test_cli_inspect_command_terminal(mock_session_dir, capsys):
+    ret = main(["inspect", str(mock_session_dir)])
+    assert ret == 0
+
+    captured = capsys.readouterr()
+    assert "Session Inspection: test_session_dir" in captured.out
+    assert "SUCCESS" in captured.out
+    assert "report.html" in captured.out
+
+
+def test_cli_inspect_missing_session(tmp_path, capsys):
+    ret = main(["inspect", str(tmp_path / "non_existent")])
+    assert ret == 1
+
+    captured = capsys.readouterr()
+    assert "Error:" in captured.out
+
+
+def test_cli_build_missing_image_fails(tmp_path, capsys):
+    fake_img = tmp_path / "does_not_exist.png"
+    ret = main(["build", str(fake_img)])
+    assert ret == 1
+
+    captured = capsys.readouterr()
+    assert "does not exist" in captured.out
+
+
+def test_cli_build_command_mocked_execution(tmp_path, capsys):
+    # Create valid dummy image
+    test_img = tmp_path / "input.png"
+    Image.new("RGB", (200, 200), color="white").save(test_img)
+
+    session_dir = tmp_path / "cli_session_out"
+
+    # Mock PhotoTo3DPipeline.run_sync
+    mock_output = PipelineOutput(
+        session_id="mock_session_cli",
+        status=PipelineStatus.SUCCESS,
+        model_path=session_dir / "model.glb",
+        manifest_path=session_dir / "session_manifest.json",
+        execution_time_seconds=2.1,
+    )
+
+    # Pre-create manifest so report generation succeeds
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "session_manifest.json").write_text(
+        json.dumps({"session_id": "mock_session_cli", "status": "success", "execution_time_seconds": 2.1})
+    )
+
+    with patch("photo_to_3d.pipeline.orchestrator.PhotoTo3DPipeline.run_sync", return_value=mock_output):
+        ret = main([
+            "build",
+            str(test_img),
+            "-o", str(session_dir),
+            "--prompt", "white minimalist chair",
+            "--json",
+        ])
+
+        assert ret == 0
+        captured = capsys.readouterr()
+        result_json = json.loads(captured.out)
+        assert result_json["session_id"] == "mock_session_cli"
+        assert result_json["status"] == "success"
+        assert "report_path" in result_json
+        assert Path(result_json["report_path"]).is_file()

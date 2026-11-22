@@ -149,8 +149,8 @@
 
 ### Phase 15: Command Line Interface (CLI) & Inspection Reports
 *User-facing command line tooling and visual summary reports.*
-- [ ] 15.1. Build CLI commands (`build`, `inspect`, `doctor`) with flexible argument and flag parsing.
-- [ ] 15.2. Add terminal progress indicators and structured step-by-step logging.
-- [ ] 15.3. Implement an interactive HTML summary report viewer showcasing input photos, renders, and the 3D model.
-- [ ] 15.4. Build an environment diagnostics command (`doctor`) checking Blender, local model availability, and Python versions.
-- [ ] 15.5. Write tests for CLI argument parsing, execution paths, and HTML report generation.
+- [x] 15.1. Build CLI commands (`build`, `inspect`, `doctor`) with flexible argument and flag parsing.
+- [x] 15.2. Add terminal progress indicators and structured step-by-step logging.
+- [x] 15.3. Implement an interactive HTML summary report viewer showcasing input photos, renders, and the 3D model.
+- [x] 15.4. Build an environment diagnostics command (`doctor`) checking Blender, local model availability, and Python versions.
+- [x] 15.5. Write tests for CLI argument parsing, execution paths, and HTML report generation.

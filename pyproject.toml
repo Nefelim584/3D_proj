@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 shapeforge = "shapeforge.cli:main"
+photo-to-3d = "photo_to_3d.cli.main:main"
 
 [dependency-groups]
 dev = [
