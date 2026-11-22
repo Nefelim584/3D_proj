@@ -145,6 +145,21 @@ class TestSceneBuilderHierarchyAndAlignment:
         assert pytest.approx(tabletop.get_bounding_box().min_z) == 0.8
         assert pytest.approx(tabletop.get_bounding_box().max_z) == 0.85
 
+    def test_rotated_bounds_drive_grounding_and_alignment(self):
+        builder = SceneBuilder()
+        rotated = builder.add_box(
+            "rotated",
+            size=(2.0, 1.0, 1.0),
+            position=(0.0, 0.0, 3.0),
+            rotation=(0.0, 45.0, 0.0),
+        )
+        builder.snap_to_ground("rotated")
+        assert pytest.approx(rotated.get_bounding_box().min_z) == 0.0
+
+        support = builder.add_box("support", size=(1.0, 1.0, 1.0), origin="bottom")
+        builder.align_on_top_of("rotated", "support")
+        assert pytest.approx(rotated.get_bounding_box().min_z) == 1.0
+
     def test_scene_aggregate_bounding_box(self):
         builder = SceneBuilder()
         builder.add_box("leg1", size=(0.1, 0.1, 1.0), position=(-1.0, -1.0, 0.0), origin="bottom")

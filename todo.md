@@ -59,13 +59,13 @@
 
 ### Phase 6: Geometry and Camera Helpers Produce Wrong Results
 *Several DSL and rig helpers do something other than what their names and docstrings claim.*
-- [ ] 6.1. Fix `replicate_quad`: it creates four corner copies but leaves the template in `_objects`, yielding five objects. The coder prompt advertises "creates 4 legs".
-- [ ] 6.2. Fix auto-framing: `calculate_camera_distance` hardcodes `fov_degrees=39.6` while the camera is configured from `settings.focal_length_mm`. These agree only at the 50 mm default.
-- [ ] 6.3. Account for the render aspect ratio in framing; distance is derived from `max_extent` alone and will crop non-square outputs.
-- [ ] 6.4. Fix the "Standard 3-Point Light Rig": it deletes three light names but only creates key and fill. Add the rim light or correct the comment.
-- [ ] 6.5. Fix modifier stack ordering: bevels are added before booleans, then `modifier_apply` is called on the boolean, which Blender warns is not the first modifier.
-- [ ] 6.6. Make `snap_to_ground` and `align_on_top_of` account for rotation; they use the unrotated bounding box.
-- [ ] 6.7. Add geometric assertions for each helper rather than tests that only check object counts.
+- [x] 6.1. Fix `replicate_quad`: it creates four corner copies but leaves the template in `_objects`, yielding five objects. The coder prompt advertises "creates 4 legs".
+- [x] 6.2. Fix auto-framing: `calculate_camera_distance` hardcodes `fov_degrees=39.6` while the camera is configured from `settings.focal_length_mm`. These agree only at the 50 mm default.
+- [x] 6.3. Account for the render aspect ratio in framing; distance is derived from `max_extent` alone and will crop non-square outputs.
+- [x] 6.4. Fix the "Standard 3-Point Light Rig": it deletes three light names but only creates key and fill. Add the rim light or correct the comment.
+- [x] 6.5. Fix modifier stack ordering: bevels are added before booleans, then `modifier_apply` is called on the boolean, which Blender warns is not the first modifier.
+- [x] 6.6. Make `snap_to_ground` and `align_on_top_of` account for rotation; they use the unrotated bounding box.
+- [x] 6.7. Add geometric assertions for each helper rather than tests that only check object counts.
 
 ---
 

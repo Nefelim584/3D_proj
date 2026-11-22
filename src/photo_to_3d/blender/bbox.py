@@ -40,11 +40,27 @@ class BoundingBox3D:
         return max(self.dimensions)
 
     def calculate_camera_distance(
-        self, fov_degrees: float = 39.6, margin: float = 1.3
+        self,
+        fov_degrees: float | None = 39.6,
+        margin: float = 1.3,
+        *,
+        focal_length_mm: float | None = None,
+        aspect_ratio: float = 1.0,
     ) -> float:
-        """Calculates distance needed for perspective camera to encompass the bounding box."""
-        half_fov_rad = math.radians(max(5.0, min(170.0, fov_degrees)) / 2.0)
-        base_dist = (self.max_extent / 2.0) / math.tan(half_fov_rad)
+        """Calculates perspective distance while accounting for lens and frame aspect."""
+        if focal_length_mm is not None:
+            if focal_length_mm <= 0:
+                raise ValueError("focal_length_mm must be positive")
+            fov_degrees = math.degrees(2.0 * math.atan(36.0 / (2.0 * focal_length_mm)))
+        if fov_degrees is None:
+            raise ValueError("Either fov_degrees or focal_length_mm must be provided")
+        if aspect_ratio <= 0:
+            raise ValueError("aspect_ratio must be positive")
+
+        horizontal_fov = math.radians(max(5.0, min(170.0, fov_degrees)))
+        vertical_fov = 2.0 * math.atan(math.tan(horizontal_fov / 2.0) / aspect_ratio)
+        limiting_half_fov = min(horizontal_fov, vertical_fov) / 2.0
+        base_dist = (self.max_extent / 2.0) / math.tan(limiting_half_fov)
         return max(0.1, base_dist * margin)
 
     def calculate_ortho_scale(self, margin: float = 1.3) -> float:

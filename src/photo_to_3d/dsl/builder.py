@@ -245,12 +245,9 @@ class SceneBuilder:
         bottom_bbox = bottom.get_bounding_box()
         target_z = bottom_bbox.max_z
 
-        tx, ty, _ = top.position
-        if top.origin == OriginMode.BOTTOM:
-            top.position = (tx, ty, target_z)
-        else:
-            top_height = top.size[2] * top.scale[2]
-            top.position = (tx, ty, target_z + top_height / 2.0)
+        top_bbox = top.get_bounding_box()
+        tx, ty, tz = top.position
+        top.position = (tx, ty, tz + target_z - top_bbox.min_z)
 
     def set_material(
         self,
@@ -416,6 +413,7 @@ class SceneBuilder:
             self._objects[name] = node
             created.append(node)
 
+        del self._objects[template_name]
         return created
 
     def replicate_linear(
@@ -587,16 +585,7 @@ class SceneBuilder:
         for name, node in all_nodes.items():
             blender_objs[name] = self._create_blender_mesh(scene, node)
 
-        # 2. Apply Bevel modifiers
-        for name, node in self._objects.items():
-            if node.bevel:
-                obj = blender_objs[name]
-                mod = obj.modifiers.new(name="Bevel", type="BEVEL")
-                mod.width = node.bevel.effective_radius
-                mod.segments = node.bevel.segments
-                mod.limit_method = "ANGLE"
-
-        # 3. Apply Boolean modifiers
+        # 2. Apply Boolean modifiers before bevels so applied booleans are first in the stack.
         for name, node in self._objects.items():
             for b_spec in node.booleans:
                 target_obj = blender_objs[name]
@@ -615,6 +604,15 @@ class SceneBuilder:
                     bpy.data.objects.remove(cutter_obj, do_unlink=True)
                     if b_spec.cutter_name in blender_objs:
                         del blender_objs[b_spec.cutter_name]
+
+        # 3. Apply Bevel modifiers after booleans.
+        for name, node in self._objects.items():
+            if node.bevel and name in blender_objs:
+                obj = blender_objs[name]
+                mod = obj.modifiers.new(name="Bevel", type="BEVEL")
+                mod.width = node.bevel.effective_radius
+                mod.segments = node.bevel.segments
+                mod.limit_method = "ANGLE"
 
         # 4. Apply PBR Materials with Linear RGB conversion
         for name, node in self._objects.items():

@@ -135,6 +135,17 @@ def setup_studio_environment(
         )
         scene.collection.objects.link(fill_obj)
 
+        rim_data = bpy.data.lights.new(name="_studio_rim", type="AREA")
+        rim_data.energy = power_scale * 0.7
+        rim_data.size = bounds.max_extent * 1.25
+        rim_obj = bpy.data.objects.new("_studio_rim_light", rim_data)
+        rim_obj.location = (
+            bounds.center[0] - dist * 0.2,
+            bounds.center[1] + dist * 0.9,
+            bounds.center[2] + dist * 0.8,
+        )
+        scene.collection.objects.link(rim_obj)
+
 
 def get_or_create_camera(
     scene,
@@ -183,7 +194,9 @@ def render_canonical_views(
     setup_studio_environment(settings, bounds)
 
     dist = bounds.calculate_camera_distance(
-        fov_degrees=39.6, margin=settings.margin_factor
+        margin=settings.margin_factor,
+        focal_length_mm=settings.focal_length_mm,
+        aspect_ratio=settings.resolution[0] / settings.resolution[1],
     )
     ortho_scale = bounds.calculate_ortho_scale(margin=settings.margin_factor)
 
@@ -230,7 +243,9 @@ def render_turntable_sequence(
     setup_studio_environment(settings, bounds)
 
     dist = bounds.calculate_camera_distance(
-        fov_degrees=39.6, margin=settings.margin_factor
+        margin=settings.margin_factor,
+        focal_length_mm=settings.focal_length_mm,
+        aspect_ratio=settings.resolution[0] / settings.resolution[1],
     )
     ortho_scale = bounds.calculate_ortho_scale(margin=settings.margin_factor)
 

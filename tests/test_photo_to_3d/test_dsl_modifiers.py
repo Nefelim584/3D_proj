@@ -110,6 +110,9 @@ class TestReplicationUtilities:
         assert "table_leg_front_left" in leg_names
         assert "table_leg_back_left" in leg_names
         assert "table_leg_back_right" in leg_names
+        assert len(builder.list_objects()) == 4
+        with pytest.raises(ObjectNotFoundError):
+            builder.get_object("template_leg")
 
         # Verify correct quadrant coordinates
         fr = builder.get_object("table_leg_front_right")

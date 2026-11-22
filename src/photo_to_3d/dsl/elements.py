@@ -1,5 +1,6 @@
 """Node representations and spatial element structures for the SceneBuilder DSL."""
 
+import math
 from enum import Enum
 from typing import Any, Optional
 
@@ -92,11 +93,31 @@ class GeometryNode(BaseModel):
         return (px, py, pz)
 
     def get_bounding_box(self) -> BoundingBox3D:
-        """Computes the axis-aligned bounding box for this geometry node."""
+        """Computes the world-space axis-aligned bounding box for this geometry node."""
         cx, cy, cz = self.get_effective_center()
         sx, sy, sz = (
             self.size[0] * self.scale[0],
             self.size[1] * self.scale[1],
             self.size[2] * self.scale[2],
         )
-        return BoundingBox3D.from_extents(center=(cx, cy, cz), size=(sx, sy, sz))
+        half_extents = (abs(sx) / 2.0, abs(sy) / 2.0, abs(sz) / 2.0)
+        rx, ry, rz = (math.radians(angle) for angle in self.rotation)
+
+        def rotate(point: tuple[float, float, float]) -> tuple[float, float, float]:
+            x, y, z = point
+            x, y = x * math.cos(rz) - y * math.sin(rz), x * math.sin(rz) + y * math.cos(rz)
+            y, z = y * math.cos(rx) - z * math.sin(rx), y * math.sin(rx) + z * math.cos(rx)
+            x, z = x * math.cos(ry) + z * math.sin(ry), -x * math.sin(ry) + z * math.cos(ry)
+            return x, y, z
+
+        corners = [
+            rotate((sx_sign * half_extents[0], sy_sign * half_extents[1], sz_sign * half_extents[2]))
+            for sx_sign in (-1.0, 1.0)
+            for sy_sign in (-1.0, 1.0)
+            for sz_sign in (-1.0, 1.0)
+        ]
+        extents = tuple(
+            max(corner[axis] for corner in corners) - min(corner[axis] for corner in corners)
+            for axis in range(3)
+        )
+        return BoundingBox3D.from_extents(center=(cx, cy, cz), size=extents)

@@ -42,6 +42,12 @@ class TestBoundingBox3DMath:
         assert pytest.approx(dist, rel=1e-3) == expected_dist
         assert dist > 2.0
 
+    def test_camera_distance_uses_lens_and_aspect_ratio(self):
+        bbox = BoundingBox3D(-1.0, 1.0, -1.0, 1.0, 0.0, 2.0)
+        wide = bbox.calculate_camera_distance(focal_length_mm=50.0, aspect_ratio=2.0)
+        tall = bbox.calculate_camera_distance(focal_length_mm=50.0, aspect_ratio=0.5)
+        assert wide > tall
+
     def test_ortho_scale(self):
         bbox = BoundingBox3D(-1.0, 1.0, -2.0, 2.0, 0.0, 1.0)  # max_extent = 4.0
         scale = bbox.calculate_ortho_scale(margin=1.5)
