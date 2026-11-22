@@ -6,7 +6,7 @@ from typing import Optional
 
 from photo_to_3d.agents.critic import VisualCriticAgent
 from photo_to_3d.blender.runner import BlenderRunner
-from photo_to_3d.coding.coder_agent import CoderAgent
+from photo_to_3d.coding.compiler import DecompositionCompiler
 from photo_to_3d.gateway.factory import ModelGatewayFactory
 from photo_to_3d.imaging.critic_pairing import ViewPairer
 from photo_to_3d.imaging.preprocessor import NormalizedImage
@@ -14,7 +14,6 @@ from photo_to_3d.models.common import PipelineStatus
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
 from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
 from photo_to_3d.sandbox.execution_sandbox import SelfHealingSandbox
-from photo_to_3d.sandbox.repair_agent import RepairAgent
 
 
 class CriticStage(PipelineStage):
@@ -23,7 +22,6 @@ class CriticStage(PipelineStage):
     def __init__(
         self,
         critic_agent: Optional[VisualCriticAgent] = None,
-        coder_agent: Optional[CoderAgent] = None,
         sandbox: Optional[SelfHealingSandbox] = None,
         runner: Optional[BlenderRunner] = None,
         min_acceptable_score: float = 0.85,
@@ -33,7 +31,6 @@ class CriticStage(PipelineStage):
     ) -> None:
         super().__init__(name=name)
         self.critic_agent = critic_agent
-        self.coder_agent = coder_agent
         self.sandbox = sandbox
         self.runner = runner
         self.min_acceptable_score = min_acceptable_score
@@ -52,20 +49,12 @@ class CriticStage(PipelineStage):
 
         # 1. Instantiate agents if not injected
         critic_agent = self.critic_agent
-        coder_agent = self.coder_agent
-        if not critic_agent or not coder_agent:
+        if not critic_agent:
             provider = ModelGatewayFactory.create(context.config.models)
             if not critic_agent:
                 critic_agent = VisualCriticAgent(
                     provider=provider,
                     vision_model=context.config.models.vision_model,
-                    timeout_seconds=context.config.models.timeout_seconds,
-                )
-            if not coder_agent:
-                coder_agent = CoderAgent(
-                    provider=provider,
-                    coder_model=context.config.models.coder_model,
-                    use_llm=True,
                     timeout_seconds=context.config.models.timeout_seconds,
                 )
 
@@ -131,11 +120,11 @@ class CriticStage(PipelineStage):
             return context
 
         # 5. Execute Single-Turn Refinement Cycle (14.4)
-        refined_code, gen_type, updated_decomp = await coder_agent.refine_script(
-            current_code=context.generated_code,
-            evaluation=evaluation,
-            decomposition=context.decomposition,
+        updated_decomp = DecompositionCompiler.apply_critic_updates(
+            context.decomposition, evaluation
         )
+        refined_code = DecompositionCompiler.compile(updated_decomp)
+        gen_type = "deterministic_compiler_refinement"
 
         # Save refined script
         refined_script_dest = context.paths.artifacts_dir / "scene_refined.py"
@@ -169,18 +158,8 @@ class CriticStage(PipelineStage):
                 executable=resolved_executable,
                 default_timeout=context.config.blender.timeout_seconds,
             )
-            repair_agent = None
-            if context.config.models:
-                provider = ModelGatewayFactory.create(context.config.models)
-                repair_agent = RepairAgent(
-                    provider=provider,
-                    coder_model=context.config.models.coder_model,
-                    timeout_seconds=context.config.models.timeout_seconds,
-                )
             sandbox = SelfHealingSandbox(
                 runner=runner,
-                repair_agent=repair_agent,
-                max_retries=1,
                 cleanup_on_success=context.config.storage.clean_intermediate_on_success,
             )
 

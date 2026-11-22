@@ -142,14 +142,9 @@ def test_critic_stage_default_construction(tmp_path, monkeypatch):
     )
 
     critic_factory = MagicMock(return_value=MagicMock())
-    coder_factory = MagicMock(return_value=MagicMock())
     monkeypatch.setattr(
         "photo_to_3d.pipeline.stages.critic_stage.VisualCriticAgent",
         critic_factory,
-    )
-    monkeypatch.setattr(
-        "photo_to_3d.pipeline.stages.critic_stage.CoderAgent",
-        coder_factory,
     )
     monkeypatch.setattr(
         "photo_to_3d.pipeline.stages.critic_stage.ViewPairer.pair_views",
@@ -160,4 +155,3 @@ def test_critic_stage_default_construction(tmp_path, monkeypatch):
 
     factory.assert_called_once_with(context.config.models)
     critic_factory.assert_called_once()
-    coder_factory.assert_called_once()

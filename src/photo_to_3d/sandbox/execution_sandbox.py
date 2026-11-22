@@ -12,7 +12,6 @@ from photo_to_3d.blender.runner import BlenderRunner
 from photo_to_3d.coding.compiler import DecompositionCompiler
 from photo_to_3d.models.decomposition import ObjectDecomposition
 from photo_to_3d.models.input import RenderSettings
-from photo_to_3d.sandbox.repair_agent import RepairAgent
 
 
 @dataclass
@@ -46,18 +45,14 @@ class SandboxResult:
 
 
 class SelfHealingSandbox:
-    """Manages isolated per-attempt script execution in Blender with two-tier self-healing."""
+    """Executes one deterministic scene script in an isolated attempt directory."""
 
     def __init__(
         self,
         runner: Optional[BlenderRunner] = None,
-        repair_agent: Optional[RepairAgent] = None,
-        max_retries: int = 2,
         cleanup_on_success: bool = False,
     ) -> None:
         self.runner = runner or BlenderRunner()
-        self.repair_agent = repair_agent
-        self.max_retries = max_retries
         self.cleanup_on_success = cleanup_on_success
 
     async def execute(
@@ -73,7 +68,7 @@ class SelfHealingSandbox:
         final_script_dest: Optional[Path] = None,
         render_settings: Optional[RenderSettings] = None,
     ) -> SandboxResult:
-        """Executes the script with automatic retries, diagnosis, and fallback.
+        """Executes the script once and publishes any produced artifacts.
 
         Args:
             session_id: Session identifier.
@@ -90,12 +85,9 @@ class SelfHealingSandbox:
             SandboxResult: Detailed execution and artifact summary.
         """
         current_code = initial_code
-        current_strategy = "initial"
-
         if not current_code:
             if decomposition:
                 current_code = DecompositionCompiler().compile(decomposition)
-                current_strategy = "safety_net"
             else:
                 return SandboxResult(
                     success=False,
@@ -103,14 +95,12 @@ class SelfHealingSandbox:
                 )
 
         attempts: list[ExecutionAttempt] = []
-        total_attempts = 1 + max(0, self.max_retries)
         last_error_trace: Optional[str] = None
-        repair_failures: list[str] = []
 
         scratch_base = session_dir / "scratch"
         scratch_base.mkdir(parents=True, exist_ok=True)
 
-        for attempt_idx in range(1, total_attempts + 1):
+        for attempt_idx in range(1, 2):
             attempt_dir = scratch_base / f"attempt_{attempt_idx}"
             attempt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -160,7 +150,7 @@ class SelfHealingSandbox:
                 scratch_dir=attempt_dir,
                 result=job_result,
                 stack_trace=stack_trace,
-                strategy=current_strategy,
+                strategy="deterministic",
                 duration_seconds=job_result.duration_seconds,
             )
             attempts.append(attempt_record)
@@ -189,70 +179,6 @@ class SelfHealingSandbox:
                     final_code=current_code,
                 )
 
-            # Execution failed - decide next strategy if retries remaining
-            if attempt_idx >= total_attempts:
-                break
-
-            next_code: Optional[str] = None
-            next_strategy = "initial"
-
-            if current_strategy == "initial":
-                # Tier 1: Targeted repair via RepairAgent
-                if self.repair_agent:
-                    repaired = await self.repair_agent.repair_code(
-                        faulty_code=current_code,
-                        error_traceback=last_error_trace,
-                        decomposition=decomposition,
-                    )
-                    if repaired:
-                        next_code = repaired
-                        next_strategy = "repair"
-                    elif isinstance(getattr(self.repair_agent, "last_failure", None), str):
-                        repair_failures.append(self.repair_agent.last_failure)
-
-                # If repair unavailable or returned None, Tier 2: Safety net fallback
-                if not next_code and decomposition:
-                    next_code = DecompositionCompiler().compile(decomposition)
-                    next_strategy = "safety_net"
-
-            elif current_strategy == "repair":
-                # Tier 2: Repaired code failed; safety net activates!
-                if decomposition:
-                    next_code = DecompositionCompiler().compile(decomposition)
-                    next_strategy = "safety_net"
-                elif self.repair_agent:
-                    repaired = await self.repair_agent.repair_code(
-                        faulty_code=current_code,
-                        error_traceback=last_error_trace,
-                        decomposition=decomposition,
-                    )
-                    if repaired:
-                        next_code = repaired
-                        next_strategy = "repair"
-                    elif isinstance(getattr(self.repair_agent, "last_failure", None), str):
-                        repair_failures.append(self.repair_agent.last_failure)
-
-            elif current_strategy == "safety_net":
-                # Safety net failed; if retries remain and repair agent exists, try repairing it
-                if self.repair_agent:
-                    repaired = await self.repair_agent.repair_code(
-                        faulty_code=current_code,
-                        error_traceback=last_error_trace,
-                        decomposition=decomposition,
-                    )
-                    if repaired:
-                        next_code = repaired
-                        next_strategy = "repair"
-                    elif isinstance(getattr(self.repair_agent, "last_failure", None), str):
-                        repair_failures.append(self.repair_agent.last_failure)
-
-            if not next_code:
-                # No repair could be produced and no fallback available
-                break
-
-            current_code = next_code
-            current_strategy = next_strategy
-
         # All attempts exhausted
         # Check if partial assets can be salvaged from any attempt
         salvaged_model, salvaged_blend, salvaged_renders, was_salvaged = self._salvage_best_assets(
@@ -272,7 +198,6 @@ class SelfHealingSandbox:
             final_code=current_code,
             error_message=last_error_trace,
             salvaged=was_salvaged,
-            repair_failures=repair_failures,
         )
 
     def _publish_artifacts(

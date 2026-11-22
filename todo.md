@@ -93,12 +93,12 @@
 
 ### Phase 9: The Code Generation Layer Is Redundant Overhead
 *`CoderAgent` falls back to `DecompositionCompiler` on every failure, and the compiler produces the same geometry deterministically from the same JSON. The LLM cannot express anything the compiler cannot, because booleans, replication and alignment are absent from the decomposition schema. The generated-code path can only lose.*
-- [ ] 9.1. Confirm with the user that structured output plus a deterministic compiler replaces Python code generation entirely.
-- [ ] 9.2. Delete `coding/coder_agent.py`, `coding/ast_validator.py` and `sandbox/repair_agent.py`.
-- [ ] 9.3. Collapse `SelfHealingSandbox` to a single deterministic execution; the three-tier strategy converges on the same compiler output, so retrying it reproduces the identical failure.
-- [ ] 9.4. Keep `CoderAgent.apply_critic_updates_to_decomposition` — parameter patching against the schema is the part worth saving — and relocate it next to the decomposition model.
-- [ ] 9.5. Remove `CODER_SYSTEM_PROMPT`, `SCRIPT_HEADER` string assembly and `ensure_epilogue`; the script becomes a fixed template plus data.
-- [ ] 9.6. Update the README architecture section, which currently describes five agents including a Coder and a Repair agent.
+- [x] 9.1. Confirm with the user that structured output plus a deterministic compiler replaces Python code generation entirely.
+- [x] 9.2. Delete `coding/coder_agent.py`, `coding/ast_validator.py` and `sandbox/repair_agent.py`.
+- [x] 9.3. Collapse `SelfHealingSandbox` to a single deterministic execution; the three-tier strategy converges on the same compiler output, so retrying it reproduces the identical failure.
+- [x] 9.4. Keep critic parameter patching against the decomposition schema in the deterministic compiler refinement path.
+- [x] 9.5. Remove `CODER_SYSTEM_PROMPT`, `SCRIPT_HEADER` string assembly and `ensure_epilogue`; the script becomes a fixed template plus data.
+- [x] 9.6. Update the README architecture section, which currently describes five agents including a Coder and a Repair agent.
 
 ---
 

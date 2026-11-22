@@ -28,7 +28,7 @@
 
 Unlike 3D diffusion or NeRF models that produce heavy, uneditable, non-manifold point clouds requiring high-end GPUs, this studio operates on an **Agentic Procedural Paradigm**:
 1. Multimodal AI decomposes objects into semantic components, dimensions, and PBR surface properties.
-2. Code synthesis agents compile parametric scripts using an internal **Geometric DSL**.
+2. A deterministic compiler translates the structured decomposition into an internal **Geometric DSL** script.
 3. A headless Blender engine executes geometry generation, automated camera auto-framing, studio lighting, and multi-view rendering entirely on **CPU**.
 4. An iterative **Visual Critic** evaluates rendered views against the source photos to self-correct proportions and fine-tune materials.
 
@@ -36,10 +36,10 @@ Unlike 3D diffusion or NeRF models that produce heavy, uneditable, non-manifold 
 flowchart LR
     Photos["📸 Input Photos"] --> Gatekeeper["🛡️ Gatekeeper Agent"]
     Gatekeeper --> Analyzer["📐 Vision Analyzer"]
-    Analyzer --> Coder["💻 Coder Agent (DSL)"]
-    Coder --> Sandbox["⚙️ Blender Sandbox (CPU)"]
+    Analyzer --> Compiler["🧩 Deterministic Compiler (DSL)"]
+    Compiler --> Sandbox["⚙️ Blender Execution (CPU)"]
     Sandbox --> Critic["🔍 Visual Critic Agent"]
-    Critic -- "Refinement Loop (score < 0.85)" --> Coder
+    Critic -- "Structured Refinement (score < 0.85)" --> Compiler
     Critic -- "Approved" --> Output["📦 GLB + Blend + HTML Report"]
 ```
 
@@ -169,7 +169,7 @@ Every build session automatically generates a self-contained, interactive HTML d
 
 ## 🏛️ Autonomous Agent Architecture
 
-The studio orchestrates 5 specialized agents communicating across strict Pydantic schemas:
+The studio combines three model-driven stages with deterministic compilation and execution:
 
 1. **🛡️ Gatekeeper Agent (`GatekeeperStage`)**  
    Pre-generation feasibility filter. Evaluates input photos for viewpoint sufficiency and detects unsupported organic/fluid geometries (e.g. human faces, animals) before invoking compute resources.
@@ -177,11 +177,11 @@ The studio orchestrates 5 specialized agents communicating across strict Pydanti
 2. **📐 Vision Analyzer Agent (`AnalyzerStage`)**  
    Spatial reasoning model. Ingests normalized contact sheets, extracts global aspect ratios, and decomposes objects into a structured semantic graph of primitive bodies, coordinates, rotations, and PBR finishes.
 
-3. **💻 Coder Agent (`CoderStage`)**  
-   Translates semantic blueprints into AST-validated Python scripts powered by the internal `SceneBuilder` DSL. Enforces security barriers (forbidding arbitrary OS calls or external imports).
+3. **🧩 Deterministic Compiler (`CoderStage`)**
+   Translates the structured decomposition into a fixed, validated Python template powered by the internal `SceneBuilder` DSL. No LLM-generated Python is executed.
 
-4. **⚙️ Self-Healing Sandbox (`SandboxStage`)**  
-   Executes generated scripts in isolated temporary environments. Captures Blender stack traces, identifies runtime failures, and leverages a **Repair Agent** for automated self-healing execution retries.
+4. **⚙️ Blender Execution (`SandboxStage`)**
+   Executes the deterministic script once in a temporary attempt directory and reports Blender failures explicitly; identical scripts are not retried through an LLM repair loop.
 
 5. **🔍 Visual Critic Agent (`CriticStage`)**  
    Performs closed-loop quality control. Pairs rendered camera projections with matching source photos, evaluates proportional fidelity, and executes a targeted single-turn refinement pass when needed.

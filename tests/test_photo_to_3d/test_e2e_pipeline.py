@@ -38,7 +38,6 @@ from photo_to_3d.pipeline.stages.gatekeeper_stage import GatekeeperStage
 from photo_to_3d.pipeline.stages.preprocessing_stage import PreprocessingStage
 from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
 from photo_to_3d.sandbox.execution_sandbox import SelfHealingSandbox
-from photo_to_3d.sandbox.repair_agent import RepairAgent
 
 
 @pytest.fixture
@@ -134,7 +133,7 @@ def test_full_pipeline_e2e_happy_path(tmp_path, sample_images, sample_decomposit
     mock_analyzer.analyze = AsyncMock(return_value=sample_decomposition)
 
     # 3. Coder stage: deterministic compiler (no LLM required)
-    coder_stage = CoderStage(use_llm=False)
+    coder_stage = CoderStage()
 
     # 4. Sandbox runner mock: generate artifacts and return success
     mock_runner = MagicMock(spec=BlenderRunner)
@@ -173,7 +172,7 @@ def test_full_pipeline_e2e_happy_path(tmp_path, sample_images, sample_decomposit
         gatekeeper_stage=GatekeeperStage(agent=mock_gatekeeper),
         analyzer_stage=AnalyzerStage(agent=mock_analyzer),
         coder_stage=coder_stage,
-        sandbox_stage=SandboxStage(runner=mock_runner, max_retries=1),
+        sandbox_stage=SandboxStage(runner=mock_runner),
     )
 
     output = asyncio.run(pipeline.run(pipeline_input))
@@ -280,8 +279,8 @@ def test_pipeline_e2e_rejection_path(tmp_path, sample_images):
     assert "AnalyzerStage" not in manifest_data["stages_executed"]
 
 
-def test_pipeline_e2e_self_healing_recovery(tmp_path, sample_images, sample_decomposition):
-    """Verify sandbox self-healing fixes a failed script and continues pipeline successfully."""
+def test_pipeline_e2e_deterministic_failure_is_reported(tmp_path, sample_images, sample_decomposition):
+    """Verify sandbox reports a failed deterministic execution without retry."""
     session_dir = tmp_path / "session_heal"
     config = AppConfig(storage=StorageConfig(base_dir=tmp_path))
 
@@ -308,63 +307,32 @@ def test_pipeline_e2e_self_healing_recovery(tmp_path, sample_images, sample_deco
     mock_analyzer = MagicMock(spec=VisionAnalyzerAgent)
     mock_analyzer.analyze = AsyncMock(return_value=sample_decomposition)
 
-    call_count = 0
     mock_runner = MagicMock(spec=BlenderRunner)
-
-    def healing_run(job: BlenderJobInput, timeout=None):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            # First attempt fails with runtime error
-            return BlenderJobResult(
-                success=False,
-                exit_code=1,
-                error_message="AttributeError: 'SceneBuilder' has no attribute 'bad_call'",
-                error_category="runtime_exception",
-                stdout="AttributeError: 'SceneBuilder' has no attribute 'bad_call'",
-            )
-        else:
-            # Second attempt (after repair) succeeds
-            if job.output_glb_path:
-                job.output_glb_path.parent.mkdir(parents=True, exist_ok=True)
-                job.output_glb_path.write_bytes(b"REPAIRED_GLB")
-            return BlenderJobResult(
-                success=True,
-                exit_code=0,
-                model_path=job.output_glb_path,
-                renders=[],
-            )
-
-    mock_runner.run.side_effect = healing_run
-
-    # Repair agent returning fixed code
-    mock_repair = MagicMock(spec=RepairAgent)
-    mock_repair.repair_code = AsyncMock(
-        return_value="from photo_to_3d.dsl import SceneBuilder\nbuilder = SceneBuilder()\nbuilder.add_box('seat', (1, 1, 0.1))\n"
+    mock_runner.run.return_value = BlenderJobResult(
+        success=False,
+        exit_code=1,
+        error_message="AttributeError: 'SceneBuilder' has no attribute 'bad_call'",
+        error_category="runtime_exception",
+        stdout="AttributeError: 'SceneBuilder' has no attribute 'bad_call'",
     )
 
-    sandbox_stage = SandboxStage(
-        runner=mock_runner,
-        repair_agent=mock_repair,
-        max_retries=2,
-    )
+    sandbox_stage = SandboxStage(runner=mock_runner)
 
     pipeline = PhotoTo3DPipeline(
         config=config,
         preprocessing_stage=PreprocessingStage(),
         gatekeeper_stage=GatekeeperStage(agent=mock_gatekeeper),
         analyzer_stage=AnalyzerStage(agent=mock_analyzer),
-        coder_stage=CoderStage(use_llm=False),
+        coder_stage=CoderStage(),
         sandbox_stage=sandbox_stage,
     )
 
     output = asyncio.run(pipeline.run(pipeline_input))
 
-    assert output.is_success is True
-    assert output.status == PipelineStatus.SUCCESS
-    assert output.model_path is not None and output.model_path.is_file()
-    assert output.metadata["sandbox_attempts"] == 2
-    mock_repair.repair_code.assert_called_once()
+    assert output.is_success is False
+    assert output.status == PipelineStatus.FAILED
+    assert output.metadata["sandbox_attempts"] == 1
+    mock_runner.run.assert_called_once()
 
 
 def test_pipeline_e2e_cancellation(tmp_path, sample_images):
@@ -455,7 +423,7 @@ def test_pipeline_run_sync(tmp_path, sample_images, sample_decomposition):
     pipeline = PhotoTo3DPipeline(
         gatekeeper_stage=GatekeeperStage(agent=mock_gatekeeper),
         analyzer_stage=AnalyzerStage(agent=mock_analyzer),
-        coder_stage=CoderStage(use_llm=False),
+        coder_stage=CoderStage(),
         sandbox_stage=SandboxStage(runner=mock_runner),
     )
 
@@ -510,10 +478,9 @@ def test_pipeline_e2e_real_blender_execution(tmp_path, sample_images, sample_dec
         preprocessing_stage=PreprocessingStage(),
         gatekeeper_stage=GatekeeperStage(agent=mock_gatekeeper),
         analyzer_stage=AnalyzerStage(agent=mock_analyzer),
-        coder_stage=CoderStage(use_llm=False),
+        coder_stage=CoderStage(),
         sandbox_stage=SandboxStage(
             runner=BlenderRunner(executable=blender_bin, default_timeout=60),
-            max_retries=1,
         ),
     )
 

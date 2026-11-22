@@ -1,4 +1,4 @@
-"""Pipeline stage executing generated SceneBuilder script inside self-healing sandbox."""
+"""Pipeline stage executing the deterministic SceneBuilder script in Blender."""
 
 from pathlib import Path
 from typing import Optional
@@ -9,7 +9,6 @@ from photo_to_3d.models.common import PipelineStatus, ViewType
 from photo_to_3d.models.output import RenderArtifact
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
 from photo_to_3d.sandbox.execution_sandbox import SelfHealingSandbox
-from photo_to_3d.sandbox.repair_agent import RepairAgent
 
 
 class SandboxStage(PipelineStage):
@@ -19,15 +18,11 @@ class SandboxStage(PipelineStage):
         self,
         sandbox: Optional[SelfHealingSandbox] = None,
         runner: Optional[BlenderRunner] = None,
-        repair_agent: Optional[RepairAgent] = None,
-        max_retries: int = 2,
         name: str = "SandboxStage",
     ) -> None:
         super().__init__(name=name)
         self.sandbox = sandbox
         self.runner = runner
-        self.repair_agent = repair_agent
-        self.max_retries = max_retries
 
     @staticmethod
     def _path_to_render_artifact(path: Path) -> RenderArtifact:
@@ -95,19 +90,8 @@ class SandboxStage(PipelineStage):
                 executable=resolved_executable,
                 default_timeout=context.config.blender.timeout_seconds,
             )
-            repair_agent = self.repair_agent
-            if not repair_agent and context.config.models:
-                provider = ModelGatewayFactory.create(context.config.models)
-                repair_agent = RepairAgent(
-                    provider=provider,
-                    coder_model=context.config.models.coder_model,
-                    timeout_seconds=context.config.models.timeout_seconds,
-                )
-
             sandbox = SelfHealingSandbox(
                 runner=runner,
-                repair_agent=repair_agent,
-                max_retries=self.max_retries,
                 cleanup_on_success=context.config.storage.clean_intermediate_on_success,
             )
 

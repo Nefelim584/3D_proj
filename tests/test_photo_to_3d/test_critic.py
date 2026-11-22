@@ -17,7 +17,7 @@ from photo_to_3d.agents.critic_protocol import (
 )
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
 from photo_to_3d.blender.runner import BlenderRunner
-from photo_to_3d.coding.coder_agent import CoderAgent
+from photo_to_3d.coding.compiler import DecompositionCompiler
 from photo_to_3d.config import AppConfig, StorageConfig
 from photo_to_3d.gateway.factory import MockModelProvider
 from photo_to_3d.imaging.critic_pairing import ViewPairer
@@ -284,13 +284,11 @@ class TestVisualCriticAgent:
 
 
 # ---------------------------------------------------------------------------
-# 14.3. Coder Agent Refinement (Hybrid LLM / Compiler)
+# 14.3. Deterministic compiler refinement
 # ---------------------------------------------------------------------------
 
-class TestCoderAgentRefinement:
-    def test_coder_refine_deterministic_compiler(self, sample_table_decomposition):
-        """When use_llm=False, CoderAgent applies parameter updates to decomposition directly."""
-        coder = CoderAgent(use_llm=False)
+class TestCompilerRefinement:
+    def test_compiler_applies_critic_updates(self, sample_table_decomposition):
         evaluation = VisualCriticEvaluation(
             overall_score=0.75,
             needs_refinement=True,
@@ -314,15 +312,10 @@ class TestCoderAgentRefinement:
             coder_instructions="Update tabletop dimensions and color",
         )
 
-        initial_code = "builder = SceneBuilder()"
-        refined_code, gen_type, updated_decomp = asyncio.run(coder.refine_script(
-            current_code=initial_code,
-            evaluation=evaluation,
-            decomposition=sample_table_decomposition,
-        ))
-
-        assert gen_type == "compiler_refinement"
-        assert updated_decomp is not None
+        updated_decomp = DecompositionCompiler.apply_critic_updates(
+            sample_table_decomposition, evaluation
+        )
+        refined_code = DecompositionCompiler.compile(updated_decomp)
         # Verify updated decomposition parameters
         tabletop_comp = next(c for c in updated_decomp.components if c.name == "tabletop")
         assert tabletop_comp.dimensions == (1.0, 0.6, 0.08)
@@ -331,35 +324,6 @@ class TestCoderAgentRefinement:
         # Verify compiled code contains updated values
         assert "0.08" in refined_code
         assert "#5C2C16" in refined_code
-
-    def test_coder_refine_with_llm(self, sample_table_decomposition):
-        """When use_llm=True, CoderAgent invokes LLM to modify script with AST validation."""
-        refined_snippet = """```python
-from photo_to_3d.dsl import SceneBuilder
-
-def build_scene():
-    builder = SceneBuilder(scene_name="RefinedScene")
-    builder.add_box("tabletop", size=(1.0, 0.6, 0.08))
-    return builder
-```"""
-        provider = MockModelProvider(response_text=refined_snippet)
-        coder = CoderAgent(provider=provider, use_llm=True)
-
-        evaluation = VisualCriticEvaluation(
-            overall_score=0.70,
-            needs_refinement=True,
-            summary="Make tabletop thicker",
-            coder_instructions="Change tabletop height to 0.08m",
-        )
-
-        refined_code, gen_type, _ = asyncio.run(coder.refine_script(
-            current_code="def build_scene(): ...",
-            evaluation=evaluation,
-            decomposition=sample_table_decomposition,
-        ))
-
-        assert gen_type == "llm_refinement"
-        assert "size=(1.0, 0.6, 0.08)" in refined_code
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +419,6 @@ class TestCriticStageLifecycle:
 
         stage = CriticStage(
             critic_agent=mock_critic,
-            coder_agent=CoderAgent(use_llm=False),
             runner=mock_runner,
             min_acceptable_score=0.85,
             max_refinements=1,
@@ -494,7 +457,6 @@ class TestCriticStageLifecycle:
 
         stage = CriticStage(
             critic_agent=mock_critic,
-            coder_agent=CoderAgent(use_llm=False),
             runner=mock_runner,
             min_acceptable_score=0.85,
         )
@@ -577,7 +539,6 @@ def test_pipeline_e2e_with_critic_refinement(tmp_path, sample_source_photos, sam
 
     critic_stage = CriticStage(
         critic_agent=mock_critic,
-        coder_agent=CoderAgent(use_llm=False),
         runner=mock_runner,
         min_acceptable_score=0.85,
     )
@@ -586,7 +547,7 @@ def test_pipeline_e2e_with_critic_refinement(tmp_path, sample_source_photos, sam
         config=config,
         gatekeeper_stage=GatekeeperStage(agent=mock_gatekeeper),
         analyzer_stage=AnalyzerStage(agent=mock_analyzer),
-        coder_stage=CoderStage(use_llm=False),
+        coder_stage=CoderStage(),
         sandbox_stage=SandboxStage(runner=mock_runner),
         critic_stage=critic_stage,
         enable_critic=True,
