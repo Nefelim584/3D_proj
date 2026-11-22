@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         ColorSpec,
         ComponentSpec,
         ObjectDecomposition,
+        ParametricFamily,
     )
     from photo_to_3d.models.input import (
         ImageInput,
@@ -43,6 +44,7 @@ __all__ = [
     "ComponentSpec",
     "BoundingBox",
     "ObjectDecomposition",
+    "ParametricFamily",
     "RenderArtifact",
     "PipelineOutput",
 ]
@@ -52,6 +54,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "ColorSpec": ("photo_to_3d.models.decomposition", "ColorSpec"),
     "ComponentSpec": ("photo_to_3d.models.decomposition", "ComponentSpec"),
     "ObjectDecomposition": ("photo_to_3d.models.decomposition", "ObjectDecomposition"),
+    "ParametricFamily": ("photo_to_3d.models.decomposition", "ParametricFamily"),
     "ImageInput": ("photo_to_3d.models.input", "ImageInput"),
     "PipelineInput": ("photo_to_3d.models.input", "PipelineInput"),
     "RenderSettings": ("photo_to_3d.models.input", "RenderSettings"),

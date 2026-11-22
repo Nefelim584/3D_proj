@@ -175,10 +175,10 @@ The studio combines three model-driven stages with deterministic compilation and
    Pre-generation feasibility filter. Evaluates input photos for viewpoint sufficiency and detects unsupported organic/fluid geometries (e.g. human faces, animals) before invoking compute resources.
 
 2. **📐 Vision Analyzer Agent (`AnalyzerStage`)**  
-   Spatial reasoning model. Ingests normalized contact sheets, extracts global aspect ratios, and decomposes objects into a structured semantic graph of primitive bodies, coordinates, rotations, and PBR finishes.
+   Spatial reasoning model. First classifies the subject into a supported typed family (table, chair, shelf, architectural elements, and more), then fills that family's generated parameter schema. Unsupported categories use the explicit generic primitive fallback with lower confidence.
 
 3. **🧩 Deterministic Compiler (`CoderStage`)**
-   Translates the structured decomposition into a fixed, validated Python template powered by the internal `SceneBuilder` DSL. No LLM-generated Python is executed.
+   Validates family constraints, repairs bounded parameter violations, and translates the resulting decomposition into a fixed Python template powered by the internal `SceneBuilder` DSL. No LLM-generated Python is executed.
 
 4. **⚙️ Blender Execution (`SandboxStage`)**
    Executes the deterministic script once in a temporary attempt directory and reports Blender failures explicitly; identical scripts are not retried through an LLM repair loop.

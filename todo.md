@@ -104,13 +104,13 @@
 
 ### Phase 10: A Free-Form Primitive List Cannot Describe a Valid Object
 *The schema lets the model emit roughly 50 independent numbers for a table. Pydantic validates that dimensions are positive; it cannot validate that legs touch the floor, reach the top, or do not intersect. Structured output removes crashes, not nonsense.*
-- [ ] 10.1. Adopt typed parametric families as the primary representation, using the existing `shapeforge.Structure` abstraction (`Table` is six numbers plus a material, with legs correct by construction).
-- [ ] 10.2. Generate JSON schemas automatically from `Structure` dataclass fields and their `ParamSpec` metadata, so the model fills a family rather than inventing a parts list.
-- [ ] 10.3. Split the vision call in two: first classify the family and symmetry, then fill that family's schema. Do not merge them.
-- [ ] 10.4. Wire the existing `Structure.validate()` constraints into the pipeline as a hard gate before any Blender invocation.
-- [ ] 10.5. Add a constraint-repair pass that clamps out-of-range values to the nearest valid configuration instead of rejecting the whole run.
-- [ ] 10.6. Keep the generic primitive path as an explicit fallback for categories with no family, and mark its output as lower confidence.
-- [ ] 10.7. Expand the family catalogue beyond furniture to cover the categories the Gatekeeper prompt already advertises as supported.
+- [x] 10.1. Adopt typed parametric families as the primary representation, using the existing `shapeforge.Structure` abstraction (`Table` is six numbers plus a material, with legs correct by construction).
+- [x] 10.2. Generate JSON schemas automatically from `Structure` dataclass fields and their `ParamSpec` metadata, so the model fills a family rather than inventing a parts list.
+- [x] 10.3. Split the vision call in two: first classify the family and symmetry, then fill that family's schema. Do not merge them.
+- [x] 10.4. Wire the existing `Structure.validate()` constraints into the pipeline as a hard gate before any Blender invocation.
+- [x] 10.5. Add a constraint-repair pass that clamps out-of-range values to the nearest valid configuration instead of rejecting the whole run.
+- [x] 10.6. Keep the generic primitive path as an explicit fallback for categories with no family, and mark its output as lower confidence.
+- [x] 10.7. Expand the family catalogue beyond furniture to cover the categories the Gatekeeper prompt already advertises as supported.
 
 ---
 

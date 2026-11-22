@@ -2,6 +2,8 @@
 
 from enum import Enum
 
+from photo_to_3d.models.families import family_schema, supported_families
+
 
 class DecompositionGranularity(str, Enum):
     """Level of structural detail extracted during VLM decomposition."""
@@ -85,4 +87,28 @@ Respond with ONLY a raw JSON object matching this schema:
   ],
   "notes": ["Legs inset 5cm from tabletop edge"]
 }}
+"""
+
+
+def build_family_classifier_prompt(user_hint: str = "") -> str:
+    """Ask the vision model only for a supported family and symmetry decision."""
+    hint = f"\nUSER CONTEXT: '{user_hint}'" if user_hint else ""
+    families = ", ".join(supported_families())
+    return f"""Classify the photographed object into one supported parametric family.
+{hint}
+Supported families: {families}.
+Return ONLY JSON with this shape:
+{{"family": "table", "confidence": 0.0, "symmetry": "mirror_x"}}
+Use family null when no supported family fits. Do not invent dimensions or components.
+"""
+
+
+def build_family_parameters_prompt(family: str, user_hint: str = "") -> str:
+    """Ask the vision model to fill only the selected family's typed parameters."""
+    hint = f"\nUSER CONTEXT: '{user_hint}'" if user_hint else ""
+    return f"""Fill the typed parameters for the parametric family '{family}' from the photographs.
+{hint}
+Return ONLY a JSON object matching this schema:
+{family_schema(family)}
+Use metric values in meters, except integer, boolean, choice, and material fields.
 """

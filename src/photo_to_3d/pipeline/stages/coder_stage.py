@@ -1,6 +1,9 @@
 """Pipeline stage generating and saving the SceneBuilder Python script."""
 
+from shapeforge import StructureError
+
 from photo_to_3d.coding.compiler import DecompositionCompiler
+from photo_to_3d.models.families import decomposition_from_family
 from photo_to_3d.models.common import PipelineStatus
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
 
@@ -19,6 +22,26 @@ class CoderStage(PipelineStage):
             context.status = PipelineStatus.FAILED
             context.error_message = "CoderStage requires a valid ObjectDecomposition in context."
             return context
+
+        if context.decomposition.family:
+            family = context.decomposition.family
+            try:
+                context.decomposition = decomposition_from_family(
+                    family=family.type,
+                    parameters=family.parameters,
+                    confidence=family.confidence,
+                )
+                context.metadata["representation"] = "parametric_family"
+                context.metadata["family"] = family.type
+                context.metadata["family_confidence"] = family.confidence
+                context.metadata["family_repaired"] = context.decomposition.family.repaired
+            except (StructureError, ValueError, TypeError) as exc:
+                context.status = PipelineStatus.FAILED
+                context.error_message = f"Parametric family validation failed: {exc}"
+                return context
+        else:
+            context.metadata["representation"] = "generic_primitives"
+            context.metadata["family_confidence"] = 0.35
 
         code_str = DecompositionCompiler.compile(context.decomposition)
 

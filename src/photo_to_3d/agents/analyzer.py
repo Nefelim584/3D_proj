@@ -6,6 +6,8 @@ from typing import Any, Optional
 from photo_to_3d.agents.analyzer_prompts import (
     DecompositionGranularity,
     build_analyzer_prompt,
+    build_family_classifier_prompt,
+    build_family_parameters_prompt,
 )
 from photo_to_3d.gateway.base import BaseModelProvider
 from photo_to_3d.gateway.json_extractor import JSONExtractor
@@ -16,6 +18,11 @@ from photo_to_3d.models.decomposition import (
     ColorSpec,
     ComponentSpec,
     ObjectDecomposition,
+)
+from photo_to_3d.models.families import (
+    classify_family,
+    decomposition_from_family,
+    supported_families,
 )
 
 
@@ -147,26 +154,79 @@ class VisionAnalyzerAgent:
         object_hint: Optional[str] = None,
     ) -> ObjectDecomposition:
         """Deconstructs the object into structured parametric 3D components."""
-        prompt = build_analyzer_prompt(
-            granularity=self.granularity,
-            user_hint=object_hint or "",
-        )
-
         # Image input payload: Contact sheet + primary frontal photo (Option C)
         images = [contact_sheet_path]
         if primary_image_path and primary_image_path.is_file():
             images.append(primary_image_path)
 
-        req = ModelRequest(
+        classification_request = ModelRequest(
+            messages=[
+                ChatMessage(
+                    role="user",
+                    content=build_family_classifier_prompt(object_hint or ""),
+                    images=images,
+                )
+            ],
+            model=self.vision_model,
+            temperature=0.0,
+            json_mode=True,
+            timeout_seconds=self.timeout_seconds,
+        )
+        classification_response = await self.provider.generate(classification_request)
+        classification = JSONExtractor.extract(classification_response.content)
+        if isinstance(classification, list):
+            classification = classification[0] if classification else {}
+
+        family = None
+        if isinstance(classification, dict) and "family" in classification:
+            family = classification.get("family")
+            if family not in supported_families():
+                family = None
+
+        # Preserve compatibility with legacy providers that return the old full
+        # decomposition in the first response instead of the two-call contract.
+        if family:
+            parameter_request = ModelRequest(
+                messages=[
+                    ChatMessage(
+                        role="user",
+                        content=build_family_parameters_prompt(family, object_hint or ""),
+                        images=images,
+                    )
+                ],
+                model=self.vision_model,
+                temperature=0.2,
+                json_mode=True,
+                timeout_seconds=self.timeout_seconds,
+            )
+            parameter_response = await self.provider.generate(parameter_request)
+            parameters = JSONExtractor.extract(parameter_response.content)
+            if isinstance(parameters, list):
+                parameters = parameters[0] if parameters else {}
+            if isinstance(parameters, dict):
+                return decomposition_from_family(
+                    family=family,
+                    parameters=parameters,
+                    confidence=float(classification.get("confidence", 1.0)),
+                )
+
+        prompt = build_analyzer_prompt(
+            granularity=self.granularity,
+            user_hint=object_hint or "",
+        )
+        legacy_request = ModelRequest(
             messages=[ChatMessage(role="user", content=prompt, images=images)],
             model=self.vision_model,
             temperature=0.2,
             json_mode=True,
             timeout_seconds=self.timeout_seconds,
         )
-
-        res = await self.provider.generate(req)
-        raw_data = JSONExtractor.extract(res.content)
+        legacy_response = (
+            classification_response
+            if isinstance(classification, dict) and "components" in classification
+            else await self.provider.generate(legacy_request)
+        )
+        raw_data = JSONExtractor.extract(legacy_response.content)
         if isinstance(raw_data, list):
             raw_data = raw_data[0] if raw_data else {}
 

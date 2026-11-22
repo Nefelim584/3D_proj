@@ -1,7 +1,7 @@
 """Data models representing structural decomposition of an object into 3D primitives."""
 
 import re
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -76,6 +76,15 @@ class BoundingBox(BaseModel):
         return (self.width, self.depth, self.height)
 
 
+class ParametricFamily(BaseModel):
+    """Typed family selection and parameters produced by the family analyzer."""
+
+    type: str = Field(min_length=1)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    repaired: bool = False
+
+
 class ObjectDecomposition(BaseModel):
     """Structured breakdown of an analyzed physical object."""
 
@@ -88,3 +97,7 @@ class ObjectDecomposition(BaseModel):
         description="Estimated axis of symmetry, e.g., 'radial_4', 'mirror_x', or None"
     )
     notes: list[str] = Field(default_factory=list)
+    family: Optional["ParametricFamily"] = Field(
+        default=None,
+        description="Typed parametric family used to generate components; None means generic fallback.",
+    )
