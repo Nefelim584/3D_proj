@@ -25,18 +25,28 @@ SCRIPT_EPILOGUE = """
     return builder
 
 if __name__ == "__main__":
+    import bpy
+
     job_input = load_job_input()
     builder = build_scene()
 
     # 1. Materialize geometry in active Blender scene
     blender_objs = builder.materialize_in_blender(clear_scene=True)
 
-    # 2. Export 3D GLB asset
+    # 2. Save the editable scene before GLB export applies modifiers
+    blend_path = None
+    if job_input.output_blend_path:
+        job_input.output_blend_path.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.wm.save_as_mainfile(filepath=str(job_input.output_blend_path.resolve()))
+        if job_input.output_blend_path.is_file() and job_input.output_blend_path.stat().st_size > 0:
+            blend_path = job_input.output_blend_path
+
+    # 3. Export 3D GLB asset
     model_path = None
     if job_input.output_glb_path:
         model_path = builder.export_asset(job_input.output_glb_path, apply_modifiers=True)
 
-    # 3. Render canonical preview projections
+    # 4. Render canonical preview projections
     renders = []
     render_dir = job_input.render_output_dir or (job_input.result_json_path.parent / "renders")
     settings = RenderSettings()
@@ -48,7 +58,7 @@ if __name__ == "__main__":
     )
     renders.extend([a.path for a in views_rendered])
 
-    # 4. Render 360-degree turntable animation if enabled
+    # 5. Render 360-degree turntable animation if enabled
     if settings.generate_turntable:
         turntable_frames = render_turntable_sequence(render_dir, settings)
         if turntable_frames:
@@ -58,10 +68,11 @@ if __name__ == "__main__":
             renders.append(gif_p)
             renders.append(webp_p)
 
-    # 5. Record verified job result to disk
+    # 6. Record verified job result to disk
     write_job_result(
         success=True,
         model_path=model_path,
+        blend_path=blend_path,
         renders=renders,
     )
 """

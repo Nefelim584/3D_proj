@@ -30,11 +30,11 @@
 
 ### Phase 3: The `.blend` Artifact Is Promised but Never Written
 *No `save_as_mainfile` or `save_mainfile` call exists anywhere in `src/`. `blend_path` is structurally always `None`.*
-- [ ] 3.1. Write the `.blend` file in `SCRIPT_EPILOGUE` using `job_input.output_blend_path` (`coding/compiler.py`).
-- [ ] 3.2. Report the saved path through `write_job_result(blend_path=...)`; the helper already accepts the argument and nothing passes it.
-- [ ] 3.3. Decide and document whether the `.blend` is saved before or after modifiers are applied by the GLB export, since export mutates the scene.
-- [ ] 3.4. Verify the salvage path in `BlenderRunner._salvage_partial_assets` now actually finds a blend file on timeout.
-- [ ] 3.5. Add a test asserting a non-empty `.blend` reaches `SessionPaths.blend_file` on a successful run.
+- [x] 3.1. Write the `.blend` file in `SCRIPT_EPILOGUE` using `job_input.output_blend_path` (`coding/compiler.py`).
+- [x] 3.2. Report the saved path through `write_job_result(blend_path=...)`; the helper already accepts the argument and nothing passes it.
+- [x] 3.3. Decide and document whether the `.blend` is saved before or after modifiers are applied by the GLB export, since export mutates the scene.
+- [x] 3.4. Verify the salvage path in `BlenderRunner._salvage_partial_assets` now actually finds a blend file on timeout.
+- [x] 3.5. Add a test asserting a non-empty `.blend` reaches `SessionPaths.blend_file` on a successful run.
 
 ---
 

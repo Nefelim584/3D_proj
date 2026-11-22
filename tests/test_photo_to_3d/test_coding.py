@@ -115,6 +115,8 @@ class TestDecompositionCompiler:
         assert "builder.set_parent('leg_1', 'tabletop')" in script
         assert "export_asset" in script
         assert "render_canonical_views" in script
+        assert "save_as_mainfile" in script
+        assert "blend_path=blend_path" in script
 
     def test_compile_parent_before_child_ordering(self):
         # Child declared before parent in input list

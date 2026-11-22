@@ -154,6 +154,7 @@ def test_sandbox_immediate_success(session_env, sample_decomposition):
     # Verify artifacts moved to final session destinations
     assert session_env.model_file.is_file()
     assert session_env.blend_file.is_file()
+    assert session_env.blend_file.stat().st_size > 0
     assert (session_env.renders_dir / "render_front.png").is_file()
     assert session_env.script_file.is_file()
 

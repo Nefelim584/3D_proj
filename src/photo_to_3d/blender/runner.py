@@ -191,6 +191,8 @@ class BlenderRunner:
                 disk_result.duration_seconds = elapsed
                 if not disk_result.model_path and salvaged_model:
                     disk_result.model_path = salvaged_model
+                if not disk_result.blend_path and salvaged_blend:
+                    disk_result.blend_path = salvaged_blend
                 if not disk_result.renders and salvaged_renders:
                     disk_result.renders = salvaged_renders
                 return disk_result

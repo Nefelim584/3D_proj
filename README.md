@@ -75,6 +75,7 @@ cd 3Dmodelling
 python -m venv .venv
 source .venv/bin/activate
 pip install -e .
+pip install --group dev
 ```
 
 ### 2. Verify Your Environment

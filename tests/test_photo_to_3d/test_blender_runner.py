@@ -162,6 +162,10 @@ glb_path = Path(data["output_glb_path"])
 glb_path.parent.mkdir(parents=True, exist_ok=True)
 glb_path.write_bytes(b"PARTIAL_GLB")
 
+blend_path = Path(data["output_blend_path"])
+blend_path.parent.mkdir(parents=True, exist_ok=True)
+blend_path.write_bytes(b"PARTIAL_BLEND")
+
 render_dir = Path(data["render_output_dir"])
 render_dir.mkdir(parents=True, exist_ok=True)
 (render_dir / "preview_front.png").write_bytes(b"FAKE_PNG_DATA")
@@ -178,6 +182,7 @@ sys.exit(0)
         script_path=tmp_path / "dummy.py",
         result_json_path=tmp_path / "session" / "result.json",
         output_glb_path=tmp_path / "session" / "model.glb",
+        output_blend_path=tmp_path / "session" / "scene.blend",
         render_output_dir=render_dir,
     )
 
@@ -188,6 +193,7 @@ sys.exit(0)
     assert result.success is False
     assert result.salvaged_partial_results is True
     assert result.model_path == tmp_path / "session" / "model.glb"
+    assert result.blend_path == tmp_path / "session" / "scene.blend"
     assert len(result.renders) == 1
     assert result.renders[0].name == "preview_front.png"
     assert "partial assets were salvaged" in (result.error_message or "")
