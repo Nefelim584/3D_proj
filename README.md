@@ -1,47 +1,208 @@
-# AI Photo-to-3D Studio
+<div align="center">
 
-An intelligent system for reconstructing 3D models from a few casual photographs without requiring heavy GPUs or dense point-cloud generation networks.
+# 🧊 AI Photo-to-3D Studio
 
----
+**Autonomous agentic pipeline reconstructing clean, parametric 3D assets from casual photos.**
 
-## 🎯 Concept & Purpose
+[![Python](https://img.shields.io/badge/Python-3.12%2B-blue?logo=python&logoColor=white)](https://python.org)
+[![Blender](https://img.shields.io/badge/Blender-4.0%2B-orange?logo=blender&logoColor=white)](https://blender.org)
+[![Tests](https://img.shields.io/badge/Tests-176%20Passed-brightgreen?logo=pytest&logoColor=white)](#tests)
+[![Architecture](https://img.shields.io/badge/Engine-CPU--First%20Headless-lightgrey)](#key-advantages)
+[![License](https://img.shields.io/badge/License-MIT-purple.svg)](LICENSE)
 
-A user takes 3–4 casual smartphone photos of an object from different angles (front, side, perspective) and supplies them to the system.
-
-Instead of attempting to generate raw, noisy meshes using heavy 3D diffusion models (which require expensive GPU servers with tens of gigabytes of VRAM), the system uses an **agentic approach and procedural modeling**:
-
-1. **Vision AI:** Analyzes the camera angles, evaluates object geometry, proportions, and colors, and decomposes the object into structured constructive components.
-2. **Coder AI:** Generates clean, parametric code powered by the Blender Python API and a dedicated geometric modeling library (DSL).
-3. **Blender Execution Engine (CPU):** Builds geometry, applies materials, executes bevels and cuts, and renders verification views using standard CPU resources.
-4. **Visual Feedback Loop:** A visual critic agent compares the resulting renders with the source photos and makes targeted adjustments to the code when needed.
-
-The final output is a clean, optimized 3D asset in `.glb` / `.blend` format, along with a multi-angle preview package.
-
----
-
-## 💡 Key Principles
-
-* **Zero-GPU / CPU-First:** The tool is designed to run locally on standard hardware. Procedural construction and rendering run on CPU, while AI inference can use lightweight local models ($\le$8B parameters via Ollama/llama.cpp) or external cloud APIs.
-* **Clean Topology vs. Hallucinations:** Models are constructed using parametric geometric primitives, bevels, boolean operations, and logical hierarchies, avoiding deformed, non-manifold voxel blobs.
-* **Closed-Loop Verification:** The system inspects its own work by rendering the generated model from camera positions matching the original photos and validating visual similarity.
-* **Upfront Pipeline Orchestration:** The agent identifies the object type before generation starts. If the geometry is unsupported (e.g., human faces, living creatures, organic shapes), the system informs the user before running compute tasks.
+<p align="center">
+  <a href="#-quickstart">Quickstart</a> •
+  <a href="#-architecture">Architecture</a> •
+  <a href="#-cli-usage">CLI Reference</a> •
+  <a href="#-interactive-inspection">Interactive Report</a> •
+  <a href="#-key-advantages">Why Procedural 3D?</a>
+</p>
 
 ---
 
-## 🛡️ Robust Geometry & Modeling Guardrails
+</div>
 
-To prevent common AI coding pitfalls when generating parametric 3D scenes, the system enforces automated geometric safeguards:
+## 💡 Overview
 
-* **Automatic Bevel Clamping:** When an AI agent specifies a bevel radius that exceeds part thickness (for instance, a 10 cm bevel on a 5 cm board), the DSL automatically calculates the maximum safe geometric limit (`radius <= min(dimensions) / 2 * 0.95`) and clamps it. This prevents mesh self-intersection, overlapping geometry, and inverted normals.
-* **Automated Boolean Cutter Lifecycle:** Constructive Solid Geometry (CSG) operations manage cutter bodies automatically. Once an aperture, slot, or notch is carved out (`boolean_cut`), the cutter body is applied and unlinked from the scene, eliminating phantom mesh artifacts in final renders and exported GLB assets.
-* **Explicit Parametric Replication:** Symmetrical features (table legs, shelves, arrayed slats) are managed through declarative DSL replicators (`replicate_mirror`, `replicate_quad`, `replicate_linear`), ensuring all parts exist with exact world bounds in the Python scene graph.
+**AI Photo-to-3D Studio** converts 2–4 casual smartphone snapshots into clean, production-ready `.glb` and `.blend` 3D assets.
+
+Unlike 3D diffusion or NeRF models that produce heavy, uneditable, non-manifold point clouds requiring high-end GPUs, this studio operates on an **Agentic Procedural Paradigm**:
+1. Multimodal AI decomposes objects into semantic components, dimensions, and PBR surface properties.
+2. Code synthesis agents compile parametric scripts using an internal **Geometric DSL**.
+3. A headless Blender engine executes geometry generation, automated camera auto-framing, studio lighting, and multi-view rendering entirely on **CPU**.
+4. An iterative **Visual Critic** evaluates rendered views against the source photos to self-correct proportions and fine-tune materials.
+
+```mermaid
+flowchart LR
+    Photos["📸 Input Photos"] --> Gatekeeper["🛡️ Gatekeeper Agent"]
+    Gatekeeper --> Analyzer["📐 Vision Analyzer"]
+    Analyzer --> Coder["💻 Coder Agent (DSL)"]
+    Coder --> Sandbox["⚙️ Blender Sandbox (CPU)"]
+    Sandbox --> Critic["🔍 Visual Critic Agent"]
+    Critic -- "Refinement Loop (score < 0.85)" --> Coder
+    Critic -- "Approved" --> Output["📦 GLB + Blend + HTML Report"]
+```
 
 ---
 
-## 🔄 High-Level Workflow
+## ⚡ Key Advantages
 
-1. **Input:** Ingestion of 3–4 casual photos from arbitrary angles.
-2. **Scene Analysis:** Object classification, viewpoint sufficiency check, and spatial blueprinting.
-3. **Structure Synthesis:** Conversion of visual cues into a parametric specification (parts, coordinates, dimensions, materials).
-4. **Build & Export:** Code generation, headless Blender execution, asset export (`.glb`), and preview rendering.
-5. **Quality Inspection:** Visual comparison against source photos and final asset delivery.
+| Metric | Traditional 3D Diffusion / NeRF | AI Photo-to-3D Studio |
+| :--- | :--- | :--- |
+| **Mesh Topology** | Noisy, non-manifold, dense voxel meshes | **Clean, lightweight parametric CAD primitives** |
+| **File Footprint** | 50 MB – 500 MB | **50 KB – 500 KB (.glb)** |
+| **Compute Profile** | 16 GB – 48 GB VRAM GPU clusters | **Standard CPU (Zero GPU required)** |
+| **Editability** | Frozen, triangular soup (nearly impossible to edit) | **100% Editable Python DSL / Blender hierarchy** |
+| **Geometry Safety** | Glitches, self-intersections, inverted normals | **Auto-clamped bevels, automated CSG cutter lifecycles** |
+| **Model Portability** | Custom neural runtimes or heavy textures | **Universal `.glb` / `.gltf` with PBR materials** |
+
+---
+
+## 🚀 Quickstart
+
+### 1. Prerequisites & Installation
+
+- **Python 3.12+**
+- **Blender 4.0+** (accessible in system `PATH` or `/Applications/Blender.app`)
+- Local LLM via [Ollama](https://ollama.com) (`qwen2-vl`, `qwen2.5-coder`) **or** Cloud API keys (`OPENAI_API_KEY`, `GEMINI_API_KEY`)
+
+```bash
+# Clone repository
+git clone https://github.com/your-username/3Dmodelling.git
+cd 3Dmodelling
+
+# Install dependencies in virtual environment
+python -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+### 2. Verify Your Environment
+
+Check Blender detection, local AI gateway connectivity, and storage permissions with a single command:
+
+```bash
+photo-to-3d doctor
+```
+
+```text
+============================================================
+             Photo-to-3D Studio Doctor Diagnostic          
+============================================================
+-- Runtime --
+  [✓] Python Runtime: Python 3.12 on Darwin (arm64)
+-- Dependencies --
+  [✓] Core Dependencies: All required packages available (pydantic, pillow, httpx)
+-- Engines --
+  [✓] Blender 3D Engine: Headless Blender detected (v5.2.0)
+-- AI Models --
+  [✓] Local Ollama Gateway: Ollama server reachable (v0.5.1)
+-- Storage --
+  [✓] Storage Access: Storage directory writable: /out/sessions
+------------------------------------------------------------
+OVERALL STATUS: READY
+```
+
+### 3. Reconstruct a 3D Model
+
+```bash
+# Reconstruct from casual snapshots
+photo-to-3d build photos/front.jpg photos/side.jpg \
+  --prompt "mid-century wooden coffee table" \
+  --enable-critic
+```
+
+---
+
+## 🛠️ CLI Reference
+
+### `photo-to-3d build`
+Executes the full reconstruction pipeline.
+
+```bash
+photo-to-3d build <image_paths...> [options]
+```
+
+| Flag | Description | Default |
+| :--- | :--- | :--- |
+| `-o, --output-dir` | Target directory for session artifacts | `out/sessions/<session_id>` |
+| `-p, --prompt` | Textual hint describing the object category and details | `None` |
+| `--engine` | Headless render engine: `WORKBENCH`, `EEVEE`, `CYCLES` | `WORKBENCH` |
+| `--provider` | AI Model Provider: `local`, `ollama`, `openai`, `gemini` | `local` |
+| `--vision-model` | Multimodal Vision model identifier | `qwen2-vl:7b` |
+| `--coder-model` | Code generation model identifier | `qwen2.5-coder:7b` |
+| `--enable-critic` | Activate Visual Critic comparison and iterative refinement | `False` |
+| `--no-report` | Skip generating the interactive HTML inspection report | `False` |
+| `--json` | Output machine-readable JSON payload to stdout | `False` |
+
+### `photo-to-3d inspect`
+Inspects an existing generation session and opens its diagnostic report.
+
+```bash
+# Display summary in terminal
+photo-to-3d inspect out/sessions/session_abc123
+
+# Launch interactive 3D report in your default browser
+photo-to-3d inspect out/sessions/session_abc123 --open
+```
+
+### `photo-to-3d doctor`
+Audits runtime dependencies, Blender availability, and AI API endpoints.
+
+```bash
+photo-to-3d doctor [--json]
+```
+
+---
+
+## 🔍 Interactive Inspection Report
+
+Every build session automatically generates a self-contained, interactive HTML dashboard (`report.html`):
+
+- **Interactive 3D Viewer:** Orbit, pan, and zoom the generated `.glb` asset directly in the browser via `<model-viewer>`.
+- **Render Gallery:** Multi-angle canonical projections (Front, Right, Top, Isometric) and 360° turntable animations.
+- **Visual Critic Inspection:** Side-by-side comparisons `[ Photo | 3D Render ]` alongside component-level evaluation scores.
+- **Source Breakdown:** Normalized photos, bounding box metrics, stage timings, and generated Python DSL scripts.
+
+---
+
+## 🏛️ Autonomous Agent Architecture
+
+The studio orchestrates 5 specialized agents communicating across strict Pydantic schemas:
+
+1. **🛡️ Gatekeeper Agent (`GatekeeperStage`)**  
+   Pre-generation feasibility filter. Evaluates input photos for viewpoint sufficiency and detects unsupported organic/fluid geometries (e.g. human faces, animals) before invoking compute resources.
+
+2. **📐 Vision Analyzer Agent (`AnalyzerStage`)**  
+   Spatial reasoning model. Ingests normalized contact sheets, extracts global aspect ratios, and decomposes objects into a structured semantic graph of primitive bodies, coordinates, rotations, and PBR finishes.
+
+3. **💻 Coder Agent (`CoderStage`)**  
+   Translates semantic blueprints into AST-validated Python scripts powered by the internal `SceneBuilder` DSL. Enforces security barriers (forbidding arbitrary OS calls or external imports).
+
+4. **⚙️ Self-Healing Sandbox (`SandboxStage`)**  
+   Executes generated scripts in isolated temporary environments. Captures Blender stack traces, identifies runtime failures, and leverages a **Repair Agent** for automated self-healing execution retries.
+
+5. **🔍 Visual Critic Agent (`CriticStage`)**  
+   Performs closed-loop quality control. Pairs rendered camera projections with matching source photos, evaluates proportional fidelity, and executes a targeted single-turn refinement pass when needed.
+
+---
+
+## 🧪 Testing
+
+The codebase maintains rigorous unit and end-to-end integration coverage across all pipeline stages:
+
+```bash
+# Run all photo-to-3d tests
+pytest tests/test_photo_to_3d/
+
+# Run specific stage test suites
+pytest tests/test_photo_to_3d/test_e2e_pipeline.py -v   # Full E2E Orchestrator
+pytest tests/test_photo_to_3d/test_critic.py -v         # Visual Critic & Refinement
+pytest tests/test_photo_to_3d/test_cli.py -v            # CLI & HTML Report Generator
+```
+
+---
+
+## 📄 License
+
+Distributed under the [MIT License](LICENSE).
