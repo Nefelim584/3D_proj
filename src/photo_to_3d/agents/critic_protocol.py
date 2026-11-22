@@ -83,3 +83,9 @@ class VisualCriticEvaluation(BaseModel):
         default=None,
         description="Reason the critic could not produce an evaluation",
     )
+    pairing_confidence: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Lowest confidence among source-photo/render pairings used for this evaluation",
+    )

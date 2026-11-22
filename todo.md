@@ -83,11 +83,11 @@
 
 ### Phase 8: The Critic Compares Unrelated Image Pairs
 *`ViewPairer` matches renders to photos by `view_hint`, but the CLI constructs `ImageInput(path=path)` and nothing can ever set that field. It is always `UNKNOWN`, so pairing always falls through to "next unused source in list order".*
-- [ ] 8.1. Add a CLI mechanism to label input photos with a view (`front.jpg:front`, or a `--view` flag), so `view_hint` can be set at all.
-- [ ] 8.2. Make the fallback branch refuse to pair rather than pairing arbitrarily; a wrong pair actively degrades the model, an absent pair only skips refinement.
-- [ ] 8.3. Infer the view when unlabelled by comparing the render silhouette against each candidate photo silhouette, instead of relying on list order.
-- [ ] 8.4. Record the pairing confidence in the critic artifact so a low-confidence pair cannot drive a refinement.
-- [ ] 8.5. Add a test proving that unlabelled inputs no longer produce a `TOP`-render-to-front-photo pair.
+- [x] 8.1. Add a CLI mechanism to label input photos with a view (`front.jpg:front`, or a `--view` flag), so `view_hint` can be set at all.
+- [x] 8.2. Make the fallback branch refuse to pair rather than pairing arbitrarily; a wrong pair actively degrades the model, an absent pair only skips refinement.
+- [x] 8.3. Infer the view when unlabelled by comparing the render silhouette against each candidate photo silhouette, instead of relying on list order.
+- [x] 8.4. Record the pairing confidence in the critic artifact so a low-confidence pair cannot drive a refinement.
+- [x] 8.5. Add a test proving that unlabelled inputs no longer produce a `TOP`-render-to-front-photo pair.
 
 ---
 

@@ -49,6 +49,12 @@ def test_cli_parser_build_args():
     assert args.json is True
 
 
+def test_cli_accepts_view_labels_in_image_specs(tmp_path):
+    parser = create_parser()
+    args = parser.parse_args(["build", str(tmp_path / "front.jpg:front")])
+    assert str(args.images[0]).endswith("front.jpg:front")
+
+
 def test_cli_parser_inspect_args():
     parser = create_parser()
 

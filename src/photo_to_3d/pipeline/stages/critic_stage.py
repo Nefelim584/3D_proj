@@ -94,6 +94,8 @@ class CriticStage(PipelineStage):
             pairs=pairs,
             decomposition=context.decomposition,
         )
+        pairing_confidence = min((pair.similarity_score for pair in pairs), default=0.0)
+        evaluation.pairing_confidence = pairing_confidence
 
         # Save critique artifact
         critique_file = context.paths.artifacts_dir / "critic_evaluation.json"
@@ -102,6 +104,7 @@ class CriticStage(PipelineStage):
 
         context.metadata["critic_evaluation"] = evaluation.model_dump()
         context.metadata["critic_pairs_count"] = len(pairs)
+        context.metadata["pairing_confidence"] = pairing_confidence
 
         if evaluation.critic_unavailable:
             context.degradations.append("CriticStage:critic_unavailable")
@@ -112,6 +115,11 @@ class CriticStage(PipelineStage):
             return context
 
         context.metadata["critic_score"] = evaluation.overall_score
+
+        if pairing_confidence < 0.55:
+            context.degradations.append("CriticStage:low_pairing_confidence")
+            context.metadata["refinement_applied"] = False
+            return context
 
         # 4. Check whether refinement is required
         if not evaluation.needs_refinement or evaluation.overall_score >= self.min_acceptable_score:

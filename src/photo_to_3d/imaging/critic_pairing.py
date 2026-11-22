@@ -70,7 +70,7 @@ class ViewPairer:
         output_dir: Optional[Path] = None,
         generate_comparison_images: bool = True,
     ) -> list[ViewPair]:
-        """Pairs rendered views with source photos using view_hint matching and order fallbacks."""
+        """Pairs renders by explicit hints, then by silhouette similarity."""
         if not source_images or not renders:
             return []
 
@@ -127,37 +127,87 @@ class ViewPairer:
             else:
                 unmatched_renders.append(r)
 
-        # 2. Fallback matching for remaining renders
+        # 2. Infer unknown pairings from coarse foreground silhouettes. Never use list order.
         for r in unmatched_renders:
-            # Pick first unused source or default to primary front image
-            candidate_idx: Optional[int] = None
-            for idx in range(len(src_entries)):
-                if idx not in used_sources:
-                    candidate_idx = idx
-                    break
+            candidates = [
+                (idx, path)
+                for idx, (path, hint) in enumerate(src_entries)
+                if idx not in used_sources
+                and path.is_file()
+                and (hint == ViewType.UNKNOWN or hint == r.view_name)
+            ]
+            scored = [
+                (cls._silhouette_similarity(path, r.path), idx, path)
+                for idx, path in candidates
+            ]
+            scored.sort(reverse=True, key=lambda item: item[0])
+            if not scored or scored[0][0] < 0.35:
+                continue
+            if len(scored) > 1 and scored[0][0] - scored[1][0] < 0.05:
+                continue
 
-            if candidate_idx is None and src_entries:
-                candidate_idx = 0  # Re-use primary frontal view
-
-            if candidate_idx is not None:
-                used_sources.add(candidate_idx)
-                src_path, _ = src_entries[candidate_idx]
-                comp_path = None
-                if generate_comparison_images and output_dir:
-                    comp_file = output_dir / f"compare_{r.view_name.value}_{r.path.stem}.png"
-                    comp_path = cls.create_side_by_side(
-                        source_path=src_path,
-                        render_path=r.path,
-                        output_path=comp_file,
-                        view_label=r.view_name.value,
-                    )
-                paired.append(
-                    ViewPair(
-                        view_name=r.view_name,
-                        source_photo_path=src_path,
-                        render_image_path=r.path,
-                        comparison_image_path=comp_path,
-                    )
+            similarity, candidate_idx, src_path = scored[0]
+            used_sources.add(candidate_idx)
+            comp_path = None
+            if generate_comparison_images and output_dir:
+                comp_file = output_dir / f"compare_{r.view_name.value}_{r.path.stem}.png"
+                comp_path = cls.create_side_by_side(
+                    source_path=src_path,
+                    render_path=r.path,
+                    output_path=comp_file,
+                    view_label=r.view_name.value,
                 )
+            paired.append(
+                ViewPair(
+                    view_name=r.view_name,
+                    source_photo_path=src_path,
+                    render_image_path=r.path,
+                    comparison_image_path=comp_path,
+                    similarity_score=similarity,
+                )
+            )
 
         return paired
+
+    @staticmethod
+    def _silhouette_signature(path: Path) -> tuple[float, float, float]:
+        """Returns normalized foreground area, width, and height for a photo."""
+        with Image.open(path) as image:
+            gray = image.convert("L").resize((64, 64))
+            border = [
+                gray.getpixel((x, y))
+                for x, y in (
+                    [(x, 0) for x in range(64)]
+                    + [(x, 63) for x in range(64)]
+                    + [(0, y) for y in range(1, 63)]
+                    + [(63, y) for y in range(1, 63)]
+                )
+            ]
+            background = sum(border) / len(border)
+            threshold = 18.0
+            foreground = [
+                (x, y)
+                for y in range(64)
+                for x in range(64)
+                if abs(gray.getpixel((x, y)) - background) >= threshold
+            ]
+            if not foreground:
+                return 0.0, 1.0, 1.0
+            xs = [point[0] for point in foreground]
+            ys = [point[1] for point in foreground]
+            return (
+                len(foreground) / (64 * 64),
+                (max(xs) - min(xs) + 1) / 64,
+                (max(ys) - min(ys) + 1) / 64,
+            )
+
+    @classmethod
+    def _silhouette_similarity(cls, source_path: Path, render_path: Path) -> float:
+        """Scores coarse silhouette agreement without relying on filename or list order."""
+        try:
+            source = cls._silhouette_signature(source_path)
+            render = cls._silhouette_signature(render_path)
+        except (OSError, ValueError):
+            return 0.0
+        distance = sum(abs(a - b) for a, b in zip(source, render)) / 3.0
+        return max(0.0, min(1.0, 1.0 - distance))

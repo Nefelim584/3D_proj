@@ -35,7 +35,7 @@ def create_parser() -> argparse.ArgumentParser:
         "images",
         nargs="+",
         type=Path,
-        help="Path(s) to input photograph files (JPEG, PNG, WEBP).",
+        help="Input photos; optionally label views as path:view (e.g. front.jpg:front).",
     )
     build_parser.add_argument(
         "-o",
@@ -141,15 +141,27 @@ def handle_build(args: argparse.Namespace) -> int:
 
     # Validate image paths exist
     valid_images: list[ImageInput] = []
-    for p in args.images:
-        path = p.resolve()
+    for image_spec in args.images:
+        raw_path, raw_view = str(image_spec), ViewType.UNKNOWN
+        if ":" in raw_path:
+            path_text, view_text = raw_path.rsplit(":", 1)
+            try:
+                raw_view = ViewType(view_text.lower())
+            except ValueError:
+                if args.json:
+                    print(json.dumps({"error": f"Unknown view '{view_text}' in '{raw_path}'"}))
+                else:
+                    print(ui.red(f"Error: Unknown view '{view_text}' in '{raw_path}'"))
+                return 1
+            raw_path = path_text
+        path = Path(raw_path).resolve()
         if not path.is_file():
             if args.json:
                 print(json.dumps({"error": f"Image file not found: {path}"}))
             else:
                 print(ui.red(f"Error: Input photo does not exist: {path}"))
             return 1
-        valid_images.append(ImageInput(path=path))
+        valid_images.append(ImageInput(path=path, view_hint=raw_view))
 
     # Resolve AppConfig
     config = AppConfig.from_env()

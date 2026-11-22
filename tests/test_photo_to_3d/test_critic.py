@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from photo_to_3d.agents.critic import VisualCriticAgent
 from photo_to_3d.agents.critic_protocol import (
@@ -114,7 +114,7 @@ def sample_source_photos(tmp_path):
 # ---------------------------------------------------------------------------
 
 class TestViewPairer:
-    def test_pair_views_by_hint_and_fallback(self, sample_source_photos, mock_render_artifacts, tmp_path):
+    def test_pair_views_by_hint_without_arbitrary_fallback(self, sample_source_photos, mock_render_artifacts, tmp_path):
         out_comp_dir = tmp_path / "critic_comparisons"
         pairs = ViewPairer.pair_views(
             source_images=sample_source_photos,
@@ -123,12 +123,12 @@ class TestViewPairer:
             generate_comparison_images=True,
         )
 
-        # 3 static renders (FRONT, RIGHT, ISOMETRIC) should be paired (turntable is skipped)
-        assert len(pairs) == 3
+        # Only explicitly matching FRONT and RIGHT renders are paired.
+        assert len(pairs) == 2
         view_names = [p.view_name for p in pairs]
         assert ViewType.FRONT in view_names
         assert ViewType.RIGHT in view_names
-        assert ViewType.ISOMETRIC in view_names
+        assert ViewType.ISOMETRIC not in view_names
 
         # Verify side-by-side comparison images were generated on disk
         for p in pairs:
@@ -145,6 +145,37 @@ class TestViewPairer:
         assert ViewPairer.pair_views(sample_source_photos, []) == []
         # Empty sources
         assert ViewPairer.pair_views([], []) == []
+
+    def test_unknown_views_use_silhouette_inference_not_input_order(self, tmp_path):
+        source_front = tmp_path / "source_front.png"
+        source_top = tmp_path / "source_top.png"
+        render_front = tmp_path / "render_front.png"
+        render_top = tmp_path / "render_top.png"
+
+        for path, rectangle in (
+            (source_front, (26, 8, 38, 56)),
+            (render_front, (25, 8, 39, 56)),
+            (source_top, (8, 26, 56, 38)),
+            (render_top, (8, 25, 56, 39)),
+        ):
+            image = Image.new("RGB", (64, 64), "white")
+            ImageDraw.Draw(image).rectangle(rectangle, fill="black")
+            image.save(path)
+
+        sources = [
+            ImageInput(path=source_front),
+            ImageInput(path=source_top),
+        ]
+        renders = [
+            RenderArtifact(view_name=ViewType.TOP, path=render_top, width=64, height=64),
+            RenderArtifact(view_name=ViewType.FRONT, path=render_front, width=64, height=64),
+        ]
+
+        pairs = ViewPairer.pair_views(sources, renders, generate_comparison_images=False)
+        pair_by_view = {pair.view_name: pair for pair in pairs}
+        assert pair_by_view[ViewType.TOP].source_photo_path == source_top
+        assert pair_by_view[ViewType.FRONT].source_photo_path == source_front
+        assert all(pair.similarity_score >= 0.55 for pair in pairs)
 
 
 # ---------------------------------------------------------------------------
