@@ -65,6 +65,10 @@ class AnalyzerStage(PipelineStage):
             contact_sheet_path=contact_sheet_path,
             primary_image_path=primary_path,
             object_hint=context.input.object_prompt,
+            reference_dimension_m=context.input.reference_dimension_m,
+            reference_axis=context.input.reference_axis,
+            focal_length_mm=context.input.exif_focal_length_mm,
+            subject_distance_m=context.input.subject_distance_m,
         )
 
         # Material colors are measured from the original-color references, not

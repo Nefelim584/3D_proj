@@ -11,6 +11,7 @@ from photo_to_3d.models.common import (
     RenderEngine,
     ViewType,
 )
+from photo_to_3d.models.scale import ScaleSource, ScaleSpec
 
 if TYPE_CHECKING:
     from photo_to_3d.models.decomposition import (
@@ -37,6 +38,8 @@ __all__ = [
     "BackgroundStyle",
     "ViewType",
     "PipelineStatus",
+    "ScaleSource",
+    "ScaleSpec",
     "ImageInput",
     "RenderSettings",
     "PipelineInput",

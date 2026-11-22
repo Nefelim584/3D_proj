@@ -234,6 +234,21 @@ class BasePipeline:
                 },
                 renders=context.renders,
                 degradations=context.degradations,
+                scale_source=(
+                    context.decomposition.scale.source
+                    if context.decomposition
+                    else "proportion_only"
+                ),
+                meters_per_unit=(
+                    context.decomposition.scale.meters_per_unit
+                    if context.decomposition
+                    else None
+                ),
+                scale_evidence=(
+                    context.decomposition.scale.evidence
+                    if context.decomposition
+                    else None
+                ),
                 metadata=context.metadata,
             )
             manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
@@ -257,6 +272,16 @@ class BasePipeline:
             error_message=context.error_message,
             execution_time_seconds=round(elapsed, 3),
             degradations=context.degradations,
+            scale_source=(
+                context.decomposition.scale.source
+                if context.decomposition
+                else "proportion_only"
+            ),
+            meters_per_unit=(
+                context.decomposition.scale.meters_per_unit
+                if context.decomposition
+                else None
+            ),
             metadata=context.metadata,
         )
 

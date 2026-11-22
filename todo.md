@@ -126,11 +126,11 @@
 
 ### Phase 12: The Reported Scale Is Fabricated
 *`normalize_to_unit_scale` divides everything so the largest dimension is exactly 1.0, yet `ComponentSpec.dimensions` is documented as "Physical dimensions in meters" and the README advertises dimensions.*
-- [ ] 12.1. Rename the normalized quantities to proportions and stop labelling them as meters.
-- [ ] 12.2. Introduce an explicit, optional metric scale resolved from evidence: a reference object, a user-supplied dimension, or EXIF focal length plus subject distance.
-- [ ] 12.3. Carry a `scale_source` field through to the manifest so a consumer can tell measured from assumed.
-- [ ] 12.4. Use category priors (a dining table is about 75 cm tall) as a labelled fallback, not as a silent default.
-- [ ] 12.5. Correct the README comparison table, which claims parametric CAD output without noting the absence of scale.
+- [x] 12.1. Rename the normalized quantities to proportions and stop labelling them as meters.
+- [x] 12.2. Introduce an explicit, optional metric scale resolved from evidence: a reference object, a user-supplied dimension, or EXIF focal length plus subject distance.
+- [x] 12.3. Carry a `scale_source` field through to the manifest so a consumer can tell measured from assumed.
+- [x] 12.4. Use category priors (a dining table is about 75 cm tall) as a labelled fallback, not as a silent default.
+- [x] 12.5. Correct the README comparison table, which claims parametric CAD output without noting the absence of scale.
 
 ---
 

@@ -16,6 +16,7 @@ from photo_to_3d.models.decomposition import (
     ObjectDecomposition,
     ParametricFamily,
 )
+from photo_to_3d.models.scale import ScaleSource, ScaleSpec
 
 
 FAMILY_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -227,5 +228,10 @@ def decomposition_from_family(
             parameters=normalized,
             confidence=confidence,
             repaired=repaired,
+        ),
+        scale=ScaleSpec(
+            source=ScaleSource.FAMILY_PARAMETERS,
+            meters_per_unit=1.0,
+            evidence="ShapeForge family parameters are metric.",
         ),
     )

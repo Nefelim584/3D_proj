@@ -1,7 +1,7 @@
 """Data models defining the input specifications for the 3D pipeline."""
 
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, field_validator
@@ -56,5 +56,13 @@ class PipelineInput(BaseModel):
     session_id: str = Field(default_factory=lambda: uuid4().hex)
     images: list[ImageInput] = Field(min_length=1)
     object_prompt: Optional[str] = None
+    reference_dimension_m: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description="Optional known physical dimension used to resolve metric scale.",
+    )
+    reference_axis: Literal["width", "depth", "height"] = "height"
+    exif_focal_length_mm: Optional[float] = Field(default=None, gt=0.0)
+    subject_distance_m: Optional[float] = Field(default=None, gt=0.0)
     render_settings: RenderSettings = Field(default_factory=RenderSettings)
     output_dir: Optional[Path] = None

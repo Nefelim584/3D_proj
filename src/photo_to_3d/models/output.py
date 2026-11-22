@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from photo_to_3d.models.common import PipelineStatus, ViewType
 from photo_to_3d.models.decomposition import ObjectDecomposition
+from photo_to_3d.models.scale import ScaleSource
 
 
 class RenderArtifact(BaseModel):
@@ -34,6 +35,9 @@ class SessionManifest(BaseModel):
     models_used: dict[str, str] = Field(default_factory=dict)
     renders: list[RenderArtifact] = Field(default_factory=list)
     degradations: list[str] = Field(default_factory=list)
+    scale_source: ScaleSource = ScaleSource.PROPORTION_ONLY
+    meters_per_unit: Optional[float] = None
+    scale_evidence: Optional[str] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -51,6 +55,8 @@ class PipelineOutput(BaseModel):
     error_message: Optional[str] = None
     execution_time_seconds: float = Field(default=0.0, ge=0.0)
     degradations: list[str] = Field(default_factory=list)
+    scale_source: ScaleSource = ScaleSource.PROPORTION_ONLY
+    meters_per_unit: Optional[float] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @property

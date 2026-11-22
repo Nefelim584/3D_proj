@@ -52,6 +52,18 @@ def create_parser() -> argparse.ArgumentParser:
         help="Optional descriptive hint for the object (e.g. 'wooden coffee table').",
     )
     build_parser.add_argument(
+        "--reference-dimension",
+        type=float,
+        default=None,
+        help="Known physical dimension in meters for metric scale resolution.",
+    )
+    build_parser.add_argument(
+        "--reference-axis",
+        choices=["width", "depth", "height"],
+        default="height",
+        help="Axis described by --reference-dimension (default: height).",
+    )
+    build_parser.add_argument(
         "--engine",
         type=str,
         choices=["WORKBENCH", "EEVEE", "CYCLES"],
@@ -181,6 +193,8 @@ def handle_build(args: argparse.Namespace) -> int:
     pipeline_input = PipelineInput(
         images=valid_images,
         object_prompt=args.prompt,
+        reference_dimension_m=args.reference_dimension,
+        reference_axis=args.reference_axis,
         output_dir=args.output_dir.resolve() if args.output_dir else None,
         render_settings=RenderSettings(engine=engine_enum),
     )

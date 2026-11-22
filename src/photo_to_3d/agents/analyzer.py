@@ -24,6 +24,7 @@ from photo_to_3d.models.families import (
     decomposition_from_family,
     supported_families,
 )
+from photo_to_3d.models.scale import resolve_scale
 
 
 class VisionAnalyzerAgent:
@@ -43,7 +44,7 @@ class VisionAnalyzerAgent:
 
     @classmethod
     def normalize_to_unit_scale(cls, raw_data: dict[str, Any]) -> dict[str, Any]:
-        """Normalizes bounding box and all component measurements so max dimension is 1.0."""
+        """Normalizes bounding box and components into unit proportions."""
         bbox_data = raw_data.get("bounding_box", {})
         w = float(bbox_data.get("width", 1.0))
         d = float(bbox_data.get("depth", 1.0))
@@ -152,6 +153,10 @@ class VisionAnalyzerAgent:
         contact_sheet_path: Path,
         primary_image_path: Optional[Path] = None,
         object_hint: Optional[str] = None,
+        reference_dimension_m: Optional[float] = None,
+        reference_axis: str = "height",
+        focal_length_mm: Optional[float] = None,
+        subject_distance_m: Optional[float] = None,
     ) -> ObjectDecomposition:
         """Deconstructs the object into structured parametric 3D components."""
         # Image input payload: Contact sheet + primary frontal photo (Option C)
@@ -230,7 +235,8 @@ class VisionAnalyzerAgent:
         if isinstance(raw_data, list):
             raw_data = raw_data[0] if raw_data else {}
 
-        # 1. Normalize all measurements to unit scale (Option B)
+        # 1. Normalize all measurements to unit proportions; metric scale is
+        # resolved separately from explicit evidence or a labelled prior.
         scaled_data = self.normalize_to_unit_scale(raw_data)
 
         # 2. Sanitize and validate components
@@ -252,6 +258,16 @@ class VisionAnalyzerAgent:
             depth=bbox_data["depth"],
             height=bbox_data["height"],
         )
+        scale = resolve_scale(
+            str(scaled_data.get("category", "unclassified/prop")),
+            width=bounding_box.width,
+            depth=bounding_box.depth,
+            height=bounding_box.height,
+            reference_dimension_m=reference_dimension_m,
+            reference_axis=reference_axis,
+            focal_length_mm=focal_length_mm,
+            subject_distance_m=subject_distance_m,
+        )
 
         return ObjectDecomposition(
             category=str(scaled_data.get("category", "unclassified/prop")),
@@ -260,4 +276,5 @@ class VisionAnalyzerAgent:
             components=components,
             estimated_symmetry=scaled_data.get("estimated_symmetry"),
             notes=list(scaled_data.get("notes", [])),
+            scale=scale,
         )

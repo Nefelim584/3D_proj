@@ -6,6 +6,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field, field_validator
 
 from photo_to_3d.models.common import PrimitiveShape
+from photo_to_3d.models.scale import ScaleSpec
 
 HEX_COLOR_REGEX = re.compile(r"^#?([0-9a-fA-F]{6})$")
 
@@ -33,11 +34,11 @@ class ComponentSpec(BaseModel):
     name: str = Field(min_length=1)
     shape: PrimitiveShape = PrimitiveShape.BOX
     dimensions: tuple[float, float, float] = Field(
-        description="Physical dimensions in meters: (width/X, depth/Y, height/Z)"
+        description="Normalized proportions: (width/X, depth/Y, height/Z); multiply by scale.meters_per_unit for meters."
     )
     position: tuple[float, float, float] = Field(
         default=(0.0, 0.0, 0.0),
-        description="World-absolute center coordinate in meters: (X, Y, Z). Parent-relative coordinates are not supported."
+        description="World-absolute normalized center coordinate: (X, Y, Z). Parent-relative coordinates are not supported."
     )
     rotation: tuple[float, float, float] = Field(
         default=(0.0, 0.0, 0.0),
@@ -47,7 +48,7 @@ class ComponentSpec(BaseModel):
     bevel_radius: Optional[float] = Field(
         default=None,
         ge=0.0,
-        description="Optional bevel radius for chamfered edges in meters."
+        description="Optional bevel radius in normalized units."
     )
     parent: Optional[str] = Field(
         default=None,
@@ -65,7 +66,7 @@ class ComponentSpec(BaseModel):
 
 
 class BoundingBox(BaseModel):
-    """Overall object bounds in meters (width/X, depth/Y, height/Z)."""
+    """Overall object bounds in normalized proportions (width/X, depth/Y, height/Z)."""
 
     width: float = Field(gt=0.0)
     depth: float = Field(gt=0.0)
@@ -100,4 +101,8 @@ class ObjectDecomposition(BaseModel):
     family: Optional["ParametricFamily"] = Field(
         default=None,
         description="Typed parametric family used to generate components; None means generic fallback.",
+    )
+    scale: ScaleSpec = Field(
+        default_factory=ScaleSpec,
+        description="Explicit conversion metadata from normalized proportions to meters.",
     )

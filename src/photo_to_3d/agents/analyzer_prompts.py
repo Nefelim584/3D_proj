@@ -30,7 +30,7 @@ def build_analyzer_prompt(
 {user_hint_clause}
 
 COORDINATE & SCALE SYSTEM (MANDATORY):
-- UNIT SCALE: The overall object must be normalized so that its MAXIMUM bounding box dimension is exactly 1.0 (width, depth, or height = 1.0).
+- UNIT SCALE / PROPORTIONS: Normalize the overall object so that its MAXIMUM bounding box dimension is exactly 1.0. These values are not meters unless a metric scale is supplied separately.
 - ORIGIN & GROUND: The floor/base is at Z = 0.0. The object is centered around X = 0.0 and Y = 0.0.
 - POSITIONS: Specify the center coordinate (X, Y, Z) in normalized units.
 - SHAPES ALLOWED: "box", "cylinder", "sphere", "cone".

@@ -26,6 +26,8 @@
 
 **AI Photo-to-3D Studio** converts 2–4 casual smartphone snapshots into clean, production-ready `.glb` and `.blend` 3D assets.
 
+Geometry from uncalibrated photos is stored as normalized proportions. Metric dimensions are emitted only when a user reference, EXIF estimate, family parameters, or labelled category prior supplies a scale; otherwise the manifest reports `proportion_only`.
+
 Unlike 3D diffusion or NeRF models that produce heavy, uneditable, non-manifold point clouds requiring high-end GPUs, this studio operates on an **Agentic Procedural Paradigm**:
 1. Multimodal AI decomposes objects into semantic components and dimensions; material colors and finish statistics are measured from the source pixels.
 2. A deterministic compiler translates the structured decomposition into an internal **Geometric DSL** script.
@@ -54,6 +56,7 @@ flowchart LR
 | **Compute Profile** | 16 GB – 48 GB VRAM GPU clusters | **Standard CPU (Zero GPU required)** |
 | **Editability** | Frozen, triangular soup (nearly impossible to edit) | **100% Editable Python DSL / Blender hierarchy** |
 | **Geometry Safety** | Glitches, self-intersections, inverted normals | **Auto-clamped bevels, automated CSG cutter lifecycles** |
+| **Metric Scale** | Often unavailable or implicit | **Explicit scale source in the manifest; proportion-only fallback when uncalibrated** |
 | **Model Portability** | Custom neural runtimes or heavy textures | **Universal `.glb` / `.gltf` with PBR materials** |
 
 ---
