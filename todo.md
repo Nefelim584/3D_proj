@@ -129,11 +129,11 @@
 
 ### Phase 13: End-to-End Core Pipeline (MVP)
 *Integrating all core components into a single automated execution pipeline.*
-- [ ] 13.1. Build the full-cycle orchestrator: Images -> Gatekeeper -> Vision Decomposition -> Code Generation -> Blender Render & GLB.
-- [ ] 13.2. Implement session management saving intermediate artifacts (JSON, generated scripts, logs) in session folders.
-- [ ] 13.3. Assemble the final result payload containing paths to all generated artifacts and metadata.
-- [ ] 13.4. Implement robust signal/error handling ensuring clean exits and informative diagnostics.
-- [ ] 13.5. Write an end-to-end integration test running the complete pipeline against a sample image set.
+- [x] 13.1. Build the full-cycle orchestrator: Images -> Gatekeeper -> Vision Decomposition -> Code Generation -> Blender Render & GLB.
+- [x] 13.2. Implement session management saving intermediate artifacts (JSON, generated scripts, logs) in session folders.
+- [x] 13.3. Assemble the final result payload containing paths to all generated artifacts and metadata.
+- [x] 13.4. Implement robust signal/error handling ensuring clean exits and informative diagnostics.
+- [x] 13.5. Write an end-to-end integration test running the complete pipeline against a sample image set.
 
 ---
 

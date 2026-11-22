@@ -26,6 +26,12 @@ class BlenderRunner:
         self.executable = executable or BlenderDetector.find_executable()
         self.default_timeout = default_timeout
         self.grace_period_seconds = grace_period_seconds
+        self._active_process: Optional[subprocess.Popen] = None
+
+    def cancel_active(self) -> None:
+        """Terminates currently running active Blender process if any."""
+        if self._active_process:
+            self._terminate_process(self._active_process)
 
     def _salvage_partial_assets(self, job: BlenderJobInput) -> tuple[Optional[Path], Optional[Path], list[Path]]:
         """Inspects disk for any partially generated assets before or upon process termination."""
@@ -120,6 +126,7 @@ class BlenderRunner:
                 text=True,
                 env=env,
             )
+            self._active_process = process
         except Exception as exc:
             return BlenderJobResult(
                 success=False,
@@ -130,12 +137,18 @@ class BlenderRunner:
             )
 
         try:
-            stdout, stderr = process.communicate(timeout=active_timeout)
-            timed_out = False
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            self._terminate_process(process)
-            stdout, stderr = process.communicate()
+            try:
+                stdout, stderr = process.communicate(timeout=active_timeout)
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                self._terminate_process(process)
+                stdout, stderr = process.communicate()
+            except BaseException:
+                self._terminate_process(process)
+                raise
+        finally:
+            self._active_process = None
 
         elapsed = round(time.time() - start_time, 3)
         exit_code = process.returncode if process.returncode is not None else -1

@@ -77,6 +77,9 @@ class SessionPaths(BaseModel):
     blend_file: Path
     script_file: Path
     decomposition_file: Path
+    logs_dir: Optional[Path] = None
+    manifest_file: Optional[Path] = None
+    log_file: Optional[Path] = None
 
     def ensure_directories(self) -> None:
         """Creates the session directory hierarchy if it does not exist."""
@@ -84,6 +87,8 @@ class SessionPaths(BaseModel):
         self.inputs_dir.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         self.renders_dir.mkdir(parents=True, exist_ok=True)
+        target_logs = self.logs_dir or (self.session_dir / "logs")
+        target_logs.mkdir(parents=True, exist_ok=True)
 
 
 class AppConfig(BaseModel):
@@ -98,6 +103,9 @@ class AppConfig(BaseModel):
     ) -> SessionPaths:
         """Computes standardized paths for a given session."""
         root_dir = custom_output_dir or (self.storage.base_dir / session_id)
+        logs_dir = root_dir / "logs"
+        manifest_file = root_dir / "session_manifest.json"
+        log_file = logs_dir / "pipeline.log"
         return SessionPaths(
             session_id=session_id,
             session_dir=root_dir,
@@ -108,6 +116,9 @@ class AppConfig(BaseModel):
             blend_file=root_dir / "scene.blend",
             script_file=root_dir / "artifacts" / "scene.py",
             decomposition_file=root_dir / "artifacts" / "decomposition.json",
+            logs_dir=logs_dir,
+            manifest_file=manifest_file,
+            log_file=log_file,
         )
 
     @classmethod

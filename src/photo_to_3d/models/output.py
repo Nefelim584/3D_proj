@@ -1,7 +1,7 @@
 """Data models representing the final and intermediate outputs of the pipeline."""
 
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -19,6 +19,23 @@ class RenderArtifact(BaseModel):
     is_animation: bool = False
 
 
+class SessionManifest(BaseModel):
+    """Machine-readable summary of session execution, artifacts, and performance metrics."""
+
+    session_id: str
+    status: PipelineStatus
+    start_time: float
+    end_time: float
+    execution_time_seconds: float
+    error_message: Optional[str] = None
+    stage_timings: dict[str, float] = Field(default_factory=dict)
+    stages_executed: list[str] = Field(default_factory=list)
+    artifacts: dict[str, Optional[str]] = Field(default_factory=dict)
+    models_used: dict[str, str] = Field(default_factory=dict)
+    renders: list[RenderArtifact] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
 class PipelineOutput(BaseModel):
     """Complete summary of the pipeline execution result."""
 
@@ -27,10 +44,12 @@ class PipelineOutput(BaseModel):
     model_path: Optional[Path] = None
     blend_path: Optional[Path] = None
     script_path: Optional[Path] = None
+    manifest_path: Optional[Path] = None
     decomposition: Optional[ObjectDecomposition] = None
     renders: list[RenderArtifact] = Field(default_factory=list)
     error_message: Optional[str] = None
     execution_time_seconds: float = Field(default=0.0, ge=0.0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
     @property
     def is_success(self) -> bool:

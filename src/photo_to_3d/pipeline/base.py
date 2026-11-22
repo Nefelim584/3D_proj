@@ -1,6 +1,8 @@
 """Base abstractions and execution contracts for the Photo-to-3D pipeline."""
 
 import asyncio
+import signal
+import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -12,7 +14,42 @@ from photo_to_3d.config import AppConfig, SessionPaths
 from photo_to_3d.models.common import PipelineStatus
 from photo_to_3d.models.decomposition import ObjectDecomposition
 from photo_to_3d.models.input import PipelineInput
-from photo_to_3d.models.output import PipelineOutput, RenderArtifact
+from photo_to_3d.models.output import PipelineOutput, RenderArtifact, SessionManifest
+
+
+class _SignalHandler:
+    """Safely intercepts SIGINT/SIGTERM during pipeline execution to trigger clean cancellation."""
+
+    def __init__(self, callback: Any) -> None:
+        self.callback = callback
+        self._orig_sigint: Any = None
+        self._orig_sigterm: Any = None
+        self.installed = False
+
+    def __enter__(self) -> "_SignalHandler":
+        try:
+            if threading.current_thread() is threading.main_thread():
+                self._orig_sigint = signal.getsignal(signal.SIGINT)
+                self._orig_sigterm = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGINT, self._handler)
+                signal.signal(signal.SIGTERM, self._handler)
+                self.installed = True
+        except (ValueError, AttributeError):
+            pass
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self.installed:
+            try:
+                if self._orig_sigint is not None:
+                    signal.signal(signal.SIGINT, self._orig_sigint)
+                if self._orig_sigterm is not None:
+                    signal.signal(signal.SIGTERM, self._orig_sigterm)
+            except (ValueError, AttributeError):
+                pass
+
+    def _handler(self, signum: int, frame: Any) -> None:
+        self.callback(signum)
 
 
 class StageContext(BaseModel):
@@ -65,6 +102,18 @@ class BasePipeline:
         self.stages.append(stage)
         return self
 
+    def _log_message(self, paths: SessionPaths, message: str) -> None:
+        """Appends a timestamped log line to the session log file."""
+        target_log = paths.log_file or (paths.session_dir / "logs" / "pipeline.log")
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{timestamp}] {message}\n"
+        try:
+            target_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(target_log, "a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError:
+            pass
+
     async def run(self, input_data: PipelineInput) -> PipelineOutput:
         """Asynchronously executes the configured pipeline stages in order."""
         start_time = time.time()
@@ -73,6 +122,7 @@ class BasePipeline:
             custom_output_dir=input_data.output_dir,
         )
         paths.ensure_directories()
+        self._log_message(paths, f"Session '{input_data.session_id}' initialized.")
 
         context = StageContext(
             input=input_data,
@@ -81,31 +131,123 @@ class BasePipeline:
             start_time=start_time,
         )
 
-        for stage in self.stages:
+        stage_timings: dict[str, float] = {}
+        stages_executed: list[str] = []
+
+        current_task = asyncio.current_task()
+        cancelled_by_signal = False
+        sig_name = None
+
+        def on_signal(signum: int) -> None:
+            nonlocal cancelled_by_signal, sig_name
+            cancelled_by_signal = True
             try:
-                context = await stage.execute(context)
-                if context.status in {PipelineStatus.FAILED, PipelineStatus.REJECTED}:
-                    break
-            except Exception as exc:
-                context.status = PipelineStatus.FAILED
-                context.error_message = f"Error in stage '{stage.name}': {str(exc)}"
-                break
+                sig_name = signal.Signals(signum).name
+            except Exception:
+                sig_name = f"Signal({signum})"
+            if current_task and not current_task.done():
+                current_task.cancel()
+
+        with _SignalHandler(on_signal):
+            try:
+                for stage in self.stages:
+                    stage_start = time.time()
+                    stages_executed.append(stage.name)
+                    self._log_message(paths, f"Executing stage '{stage.name}'...")
+
+                    try:
+                        context = await stage.execute(context)
+                        stage_elapsed = round(time.time() - stage_start, 3)
+                        stage_timings[stage.name] = stage_elapsed
+                        self._log_message(
+                            paths,
+                            f"Stage '{stage.name}' completed in {stage_elapsed}s (status: {context.status.value}).",
+                        )
+
+                        if context.status in {
+                            PipelineStatus.FAILED,
+                            PipelineStatus.REJECTED,
+                            PipelineStatus.CANCELLED,
+                        }:
+                            self._log_message(
+                                paths,
+                                f"Pipeline execution halted at stage '{stage.name}': {context.error_message}",
+                            )
+                            break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        stage_elapsed = round(time.time() - stage_start, 3)
+                        stage_timings[stage.name] = stage_elapsed
+                        context.status = PipelineStatus.FAILED
+                        context.error_message = f"Error in stage '{stage.name}': {str(exc)}"
+                        self._log_message(paths, f"Exception in stage '{stage.name}': {str(exc)}")
+                        break
+
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                context.status = PipelineStatus.CANCELLED
+                reason = sig_name or "user cancellation"
+                context.error_message = f"Pipeline execution cancelled by {reason}."
+                self._log_message(paths, f"Pipeline cancelled ({reason}).")
 
         if context.status == PipelineStatus.PROCESSING:
             context.status = PipelineStatus.SUCCESS
 
         elapsed = time.time() - start_time
+        context.metadata["stage_timings"] = stage_timings
+        context.metadata["stages_executed"] = stages_executed
+
+        # Assemble and write session manifest
+        manifest_path = paths.manifest_file or (paths.session_dir / "session_manifest.json")
+        try:
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest = SessionManifest(
+                session_id=input_data.session_id,
+                status=context.status,
+                start_time=start_time,
+                end_time=time.time(),
+                execution_time_seconds=round(elapsed, 3),
+                error_message=context.error_message,
+                stage_timings=stage_timings,
+                stages_executed=stages_executed,
+                artifacts={
+                    "model_glb": str(context.model_path) if context.model_path and context.model_path.exists() else None,
+                    "scene_blend": str(context.blend_path) if context.blend_path and context.blend_path.exists() else None,
+                    "script_py": str(paths.script_file) if paths.script_file and paths.script_file.exists() else None,
+                    "decomposition_json": str(paths.decomposition_file) if paths.decomposition_file and paths.decomposition_file.exists() else None,
+                    "contact_sheet": str(context.metadata.get("contact_sheet_path")) if context.metadata.get("contact_sheet_path") else None,
+                    "manifest_json": str(manifest_path),
+                    "log_file": str(paths.log_file) if paths.log_file and paths.log_file.exists() else None,
+                },
+                models_used={
+                    "provider": getattr(self.config.models, "provider", "unknown"),
+                    "vision_model": getattr(self.config.models, "vision_model", "unknown"),
+                    "coder_model": getattr(self.config.models, "coder_model", "unknown"),
+                },
+                renders=context.renders,
+                metadata=context.metadata,
+            )
+            manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+        except Exception as exc:
+            self._log_message(paths, f"Warning: Failed to write session manifest: {exc}")
+
+        self._log_message(
+            paths,
+            f"Session '{input_data.session_id}' finished with status '{context.status.value}' in {round(elapsed, 3)}s.",
+        )
 
         return PipelineOutput(
             session_id=input_data.session_id,
             status=context.status,
             model_path=context.model_path,
             blend_path=context.blend_path,
-            script_path=paths.script_file if paths.script_file.exists() else None,
+            script_path=paths.script_file if paths.script_file and paths.script_file.exists() else None,
+            manifest_path=manifest_path if manifest_path and manifest_path.exists() else None,
             decomposition=context.decomposition,
             renders=context.renders,
             error_message=context.error_message,
             execution_time_seconds=round(elapsed, 3),
+            metadata=context.metadata,
         )
 
     def run_sync(self, input_data: PipelineInput) -> PipelineOutput:

@@ -45,3 +45,4 @@ class PipelineStatus(str, Enum):
     SUCCESS = "success"
     REJECTED = "rejected"
     FAILED = "failed"
+    CANCELLED = "cancelled"
