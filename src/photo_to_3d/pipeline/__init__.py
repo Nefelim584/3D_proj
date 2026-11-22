@@ -9,6 +9,7 @@ from photo_to_3d.pipeline.orchestrator import PhotoTo3DPipeline
 from photo_to_3d.pipeline.stages import (
     AnalyzerStage,
     CoderStage,
+    CriticStage,
     GatekeeperStage,
     PreprocessingStage,
     SandboxStage,
@@ -24,4 +25,5 @@ __all__ = [
     "AnalyzerStage",
     "CoderStage",
     "SandboxStage",
+    "CriticStage",
 ]

@@ -139,11 +139,11 @@
 
 ### Phase 14: Visual Critic Agent & Iterative Feedback Loop
 *Comparing rendered views against source photos to apply targeted refinements.*
-- [ ] 14.1. Pair rendered camera projections with their closest matching source photos.
-- [ ] 14.2. Develop visual critic prompts evaluating proportional accuracy, missing details, and color fidelity.
-- [ ] 14.3. Translate critic feedback into concrete modification instructions for the Coder agent.
-- [ ] 14.4. Implement a single-turn refinement cycle (updating script parameters, re-rendering, and re-exporting).
-- [ ] 14.5. Write tests validating critique generation and verified script update execution.
+- [x] 14.1. Pair rendered camera projections with their closest matching source photos.
+- [x] 14.2. Develop visual critic prompts evaluating proportional accuracy, missing details, and color fidelity.
+- [x] 14.3. Translate critic feedback into concrete modification instructions for the Coder agent.
+- [x] 14.4. Implement a single-turn refinement cycle (updating script parameters, re-rendering, and re-exporting).
+- [x] 14.5. Write tests validating critique generation and verified script update execution.
 
 ---
 

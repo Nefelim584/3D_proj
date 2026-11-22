@@ -3,6 +3,7 @@
 import re
 from typing import Optional
 
+from photo_to_3d.agents.critic_protocol import VisualCriticEvaluation
 from photo_to_3d.coding.ast_validator import CodeSecurityValidator
 from photo_to_3d.coding.compiler import SCRIPT_EPILOGUE, SCRIPT_HEADER, DecompositionCompiler
 from photo_to_3d.gateway.base import BaseModelProvider
@@ -154,3 +155,95 @@ class CoderAgent:
         # Deterministic Compiler Fallback (100% bug-free guarantee)
         compiled_code = DecompositionCompiler.compile(decomposition, include_epilogue=True)
         return compiled_code, "compiler"
+
+    @classmethod
+    def apply_critic_updates_to_decomposition(
+        cls,
+        decomposition: ObjectDecomposition,
+        evaluation: VisualCriticEvaluation,
+    ) -> ObjectDecomposition:
+        """Applies structured parameter updates from critic issues directly to decomposition."""
+        updated = decomposition.model_copy(deep=True)
+        comp_map = {c.name: c for c in updated.components}
+
+        for issue in evaluation.issues:
+            target_name = issue.component_name
+            params = issue.parameter_updates or {}
+            if not target_name and "component" in params:
+                target_name = params["component"]
+
+            if target_name and target_name in comp_map:
+                comp = comp_map[target_name]
+                if "dimensions" in params and isinstance(params["dimensions"], (list, tuple)):
+                    comp.dimensions = (
+                        float(params["dimensions"][0]),
+                        float(params["dimensions"][1]),
+                        float(params["dimensions"][2]),
+                    )
+                if "hex_color" in params:
+                    comp.color.hex_color = str(params["hex_color"])
+                if "roughness" in params:
+                    comp.color.roughness = float(params["roughness"])
+                if "metallic" in params:
+                    comp.color.metallic = float(params["metallic"])
+                if "position" in params and isinstance(params["position"], (list, tuple)):
+                    comp.position = (
+                        float(params["position"][0]),
+                        float(params["position"][1]),
+                        float(params["position"][2]),
+                    )
+                if "bevel_radius" in params:
+                    comp.bevel_radius = float(params["bevel_radius"])
+
+        return updated
+
+    async def refine_script(
+        self,
+        current_code: str,
+        evaluation: VisualCriticEvaluation,
+        decomposition: Optional[ObjectDecomposition] = None,
+    ) -> tuple[str, str, Optional[ObjectDecomposition]]:
+        """Applies visual critic feedback to refine the 3D model script (hybrid LLM/Compiler).
+
+        Returns:
+            tuple[str, str, Optional[ObjectDecomposition]]: (refined_code, generator_type, updated_decomposition)
+        """
+        # 1. If LLM mode is enabled, attempt intelligent code editing with Coder LLM
+        if self.use_llm and self.provider:
+            prompt_content = (
+                f"CURRENT PYTHON SCRIPT:\n```python\n{current_code}\n```\n\n"
+                f"VISUAL CRITIC EVALUATION (Score: {evaluation.overall_score}):\n"
+                f"Summary: {evaluation.summary}\n\n"
+                f"INSTRUCTIONS FOR REFINEMENT:\n{evaluation.coder_instructions}\n\n"
+                "Refine the Python script to address the issues identified by the critic. "
+                "Keep all existing geometry that was correct, and modify only the requested parameters."
+            )
+
+            req = ModelRequest(
+                messages=[
+                    ChatMessage(role="system", content=CODER_SYSTEM_PROMPT),
+                    ChatMessage(role="user", content=prompt_content),
+                ],
+                model=self.coder_model,
+                temperature=0.2,
+                timeout_seconds=self.timeout_seconds,
+            )
+
+            try:
+                res = await self.provider.generate(req)
+                extracted = self.extract_python_code(res.content)
+                if extracted:
+                    code_with_epilogue = self.ensure_epilogue(extracted)
+                    is_safe, _ = CodeSecurityValidator.validate(code_with_epilogue)
+                    if is_safe:
+                        return code_with_epilogue, "llm_refinement", decomposition
+            except Exception:
+                pass
+
+        # 2. Deterministic Fallback: update decomposition parameters and recompile
+        if decomposition:
+            updated_decomp = self.apply_critic_updates_to_decomposition(decomposition, evaluation)
+            compiled = DecompositionCompiler.compile(updated_decomp, include_epilogue=True)
+            return compiled, "compiler_refinement", updated_decomp
+
+        return current_code, "unchanged", decomposition

@@ -1,0 +1,178 @@
+"""Pipeline stage evaluating rendered 3D models and performing single-turn refinement."""
+
+import json
+from pathlib import Path
+from typing import Optional
+
+from photo_to_3d.agents.critic import VisualCriticAgent
+from photo_to_3d.blender.runner import BlenderRunner
+from photo_to_3d.coding.coder_agent import CoderAgent
+from photo_to_3d.gateway.factory import ModelGatewayFactory
+from photo_to_3d.imaging.critic_pairing import ViewPairer
+from photo_to_3d.imaging.preprocessor import NormalizedImage
+from photo_to_3d.models.common import PipelineStatus
+from photo_to_3d.pipeline.base import PipelineStage, StageContext
+from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
+from photo_to_3d.sandbox.execution_sandbox import SelfHealingSandbox
+from photo_to_3d.sandbox.repair_agent import RepairAgent
+
+
+class CriticStage(PipelineStage):
+    """Inspects rendered 3D projections against source photos and applies targeted refinements."""
+
+    def __init__(
+        self,
+        critic_agent: Optional[VisualCriticAgent] = None,
+        coder_agent: Optional[CoderAgent] = None,
+        sandbox: Optional[SelfHealingSandbox] = None,
+        runner: Optional[BlenderRunner] = None,
+        min_acceptable_score: float = 0.85,
+        max_refinements: int = 1,
+        enabled: bool = True,
+        name: str = "CriticStage",
+    ) -> None:
+        super().__init__(name=name)
+        self.critic_agent = critic_agent
+        self.coder_agent = coder_agent
+        self.sandbox = sandbox
+        self.runner = runner
+        self.min_acceptable_score = min_acceptable_score
+        self.max_refinements = max_refinements
+        self.enabled = enabled
+
+    async def execute(self, context: StageContext) -> StageContext:
+        if not self.enabled:
+            return context
+
+        if context.status != PipelineStatus.PROCESSING:
+            return context
+
+        if not context.renders or not context.generated_code:
+            return context
+
+        # 1. Instantiate agents if not injected
+        critic_agent = self.critic_agent
+        coder_agent = self.coder_agent
+        if not critic_agent or not coder_agent:
+            provider = ModelGatewayFactory.create(context.config.models)
+            if not critic_agent:
+                critic_agent = VisualCriticAgent(
+                    provider=provider,
+                    vision_model=context.config.models.vision_model,
+                    timeout_seconds=context.config.models.timeout_seconds,
+                )
+            if not coder_agent:
+                coder_agent = CoderAgent(
+                    provider=provider,
+                    coder_model=context.config.models.coder_model,
+                    use_llm=True,
+                    timeout_seconds=context.config.models.timeout_seconds,
+                )
+
+        # 2. Pair source photos with rendered views
+        norm_images_meta = context.metadata.get("normalized_images")
+        if norm_images_meta:
+            source_candidates = [
+                NormalizedImage.model_validate(item) for item in norm_images_meta
+            ]
+        else:
+            source_candidates = context.input.images
+
+        critic_dir = context.paths.artifacts_dir / "critic"
+        pairs = ViewPairer.pair_views(
+            source_images=source_candidates,
+            renders=context.renders,
+            output_dir=critic_dir,
+            generate_comparison_images=True,
+        )
+
+        if not pairs:
+            return context
+
+        # 3. Perform Visual Critique
+        evaluation = await critic_agent.critique(
+            pairs=pairs,
+            decomposition=context.decomposition,
+        )
+
+        # Save critique artifact
+        critique_file = context.paths.artifacts_dir / "critic_evaluation.json"
+        critique_file.parent.mkdir(parents=True, exist_ok=True)
+        critique_file.write_text(evaluation.model_dump_json(indent=2), encoding="utf-8")
+
+        context.metadata["critic_evaluation"] = evaluation.model_dump()
+        context.metadata["critic_score"] = evaluation.overall_score
+        context.metadata["critic_pairs_count"] = len(pairs)
+
+        # 4. Check whether refinement is required
+        if not evaluation.needs_refinement or evaluation.overall_score >= self.min_acceptable_score:
+            context.metadata["refinement_applied"] = False
+            return context
+
+        if self.max_refinements <= 0:
+            context.metadata["refinement_applied"] = False
+            return context
+
+        # 5. Execute Single-Turn Refinement Cycle (14.4)
+        refined_code, gen_type, updated_decomp = await coder_agent.refine_script(
+            current_code=context.generated_code,
+            evaluation=evaluation,
+            decomposition=context.decomposition,
+        )
+
+        # Save refined script
+        refined_script_dest = context.paths.artifacts_dir / "scene_refined.py"
+        refined_script_dest.write_text(refined_code, encoding="utf-8")
+        context.paths.script_file.write_text(refined_code, encoding="utf-8")
+
+        if updated_decomp:
+            context.decomposition = updated_decomp
+            context.paths.decomposition_file.write_text(
+                updated_decomp.model_dump_json(indent=2), encoding="utf-8"
+            )
+
+        # Re-run sandbox with refined code
+        sandbox = self.sandbox
+        if not sandbox:
+            runner = self.runner or BlenderRunner(
+                executable=context.config.blender.executable_path,
+                default_timeout=context.config.blender.timeout_seconds,
+            )
+            repair_agent = None
+            if context.config.models:
+                provider = ModelGatewayFactory.create(context.config.models)
+                repair_agent = RepairAgent(
+                    provider=provider,
+                    coder_model=context.config.models.coder_model,
+                    timeout_seconds=context.config.models.timeout_seconds,
+                )
+            sandbox = SelfHealingSandbox(
+                runner=runner,
+                repair_agent=repair_agent,
+                max_retries=1,
+                cleanup_on_success=context.config.storage.clean_intermediate_on_success,
+            )
+
+        res = await sandbox.execute(
+            session_id=context.paths.session_id,
+            session_dir=context.paths.session_dir,
+            initial_code=refined_code,
+            decomposition=context.decomposition,
+            timeout_seconds=context.config.blender.timeout_seconds,
+            final_model_dest=context.paths.model_file,
+            final_blend_dest=context.paths.blend_file,
+            final_renders_dest=context.paths.renders_dir,
+            final_script_dest=context.paths.script_file,
+        )
+
+        context.metadata["refinement_applied"] = True
+        context.metadata["refinement_generator"] = gen_type
+        context.metadata["refinement_success"] = res.success
+
+        if res.success:
+            context.model_path = res.model_path
+            context.blend_path = res.blend_path
+            context.generated_code = res.final_code
+            context.renders = [SandboxStage._path_to_render_artifact(p) for p in res.renders]
+
+        return context
