@@ -116,11 +116,11 @@
 
 ### Phase 11: Materials Are Guessed When They Could Be Measured
 *Component colours come from the VLM as hex strings. The dominant colour of an image region is a measurement, not an inference.*
-- [ ] 11.1. Remove colour and finish from the vision model's output contract.
-- [ ] 11.2. Sample dominant colours per component region from the source photos and derive `hex_color` directly.
-- [ ] 11.3. Estimate roughness and metallic from specular highlight statistics, or fall back to a category prior, rather than asking the model.
-- [ ] 11.4. Correct for the `ImageOps.autocontrast` applied during preprocessing, which shifts the colours being sampled.
-- [ ] 11.5. Validate the sampled colours against the render in linear space, reusing `ColorConverter.hex_to_linear_rgba`.
+- [x] 11.1. Remove colour and finish from the vision model's output contract.
+- [x] 11.2. Sample dominant colours per component region from the source photos and derive `hex_color` directly.
+- [x] 11.3. Estimate roughness and metallic from specular highlight statistics, or fall back to a category prior, rather than asking the model.
+- [x] 11.4. Correct for the `ImageOps.autocontrast` applied during preprocessing, which shifts the colours being sampled.
+- [x] 11.5. Validate the sampled colours against the render in linear space, reusing `ColorConverter.hex_to_linear_rgba`.
 
 ---
 

@@ -38,12 +38,6 @@ COORDINATE & SCALE SYSTEM (MANDATORY):
 GRANULARITY DIRECTIVE:
 {granularity_instruction}
 
-COLOR & MATERIAL RULES:
-- Identify dominant surface finishes from the photos.
-- Provide a valid 6-character hex code (e.g. "#8B4513" for brown wood, "#222222" for matte plastic, "#D4AF37" for gold/brass).
-- Set roughness between 0.0 (mirror/glossy) and 1.0 (chalk/rough).
-- Set metallic between 0.0 (wood/plastic/fabric) and 1.0 (steel/aluminum).
-
 OUTPUT FORMAT:
 Respond with ONLY a raw JSON object matching this schema:
 {{
@@ -62,11 +56,6 @@ Respond with ONLY a raw JSON object matching this schema:
       "dimensions": [1.0, 0.6, 0.04],
       "position": [0.0, 0.0, 0.43],
       "rotation": [0.0, 0.0, 0.0],
-      "color": {{
-        "hex_color": "#8B4513",
-        "roughness": 0.4,
-        "metallic": 0.0
-      }},
       "bevel_radius": 0.01,
       "parent": null
     }},
@@ -76,11 +65,6 @@ Respond with ONLY a raw JSON object matching this schema:
       "dimensions": [0.04, 0.04, 0.41],
       "position": [-0.45, -0.25, 0.205],
       "rotation": [0.0, 0.0, 0.0],
-      "color": {{
-        "hex_color": "#2A2A2A",
-        "roughness": 0.6,
-        "metallic": 0.1
-      }},
       "bevel_radius": null,
       "parent": "tabletop"
     }}
@@ -110,5 +94,5 @@ def build_family_parameters_prompt(family: str, user_hint: str = "") -> str:
 {hint}
 Return ONLY a JSON object matching this schema:
 {family_schema(family)}
-Use metric values in meters, except integer, boolean, choice, and material fields.
+Use metric values in meters, except integer, boolean, and choice fields. Materials are measured separately from the source pixels.
 """

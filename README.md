@@ -27,7 +27,7 @@
 **AI Photo-to-3D Studio** converts 2–4 casual smartphone snapshots into clean, production-ready `.glb` and `.blend` 3D assets.
 
 Unlike 3D diffusion or NeRF models that produce heavy, uneditable, non-manifold point clouds requiring high-end GPUs, this studio operates on an **Agentic Procedural Paradigm**:
-1. Multimodal AI decomposes objects into semantic components, dimensions, and PBR surface properties.
+1. Multimodal AI decomposes objects into semantic components and dimensions; material colors and finish statistics are measured from the source pixels.
 2. A deterministic compiler translates the structured decomposition into an internal **Geometric DSL** script.
 3. A headless Blender engine executes geometry generation, automated camera auto-framing, studio lighting, and multi-view rendering entirely on **CPU**.
 4. An iterative **Visual Critic** evaluates rendered views against the source photos to self-correct proportions and fine-tune materials.

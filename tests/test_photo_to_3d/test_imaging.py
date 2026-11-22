@@ -67,6 +67,9 @@ class TestImagePreprocessor:
         assert len(results) == 3
         for item in results:
             assert item.normalized_path.is_file()
+            assert item.color_reference_path is not None
+            assert item.color_reference_path.is_file()
+            assert item.contrast_applied is True
             assert max(item.normalized_size) == 800
             assert item.was_resized is True
 

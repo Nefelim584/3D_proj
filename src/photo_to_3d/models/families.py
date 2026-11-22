@@ -54,6 +54,8 @@ def family_schema(family: str) -> dict[str, Any]:
     properties: dict[str, Any] = {}
     required: list[str] = []
     for name, spec, default in structure_cls.params():
+        if spec.kind == "material":
+            continue
         value_schema: dict[str, Any]
         if spec.kind in {"length", "number"}:
             value_schema = {"type": "number", "minimum": spec.min or 0.0}

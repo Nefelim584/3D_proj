@@ -5,6 +5,7 @@ from typing import Optional
 
 from photo_to_3d.blender.runner import BlenderRunner
 from photo_to_3d.gateway.factory import ModelGatewayFactory
+from photo_to_3d.materials.sampler import MaterialSampler
 from photo_to_3d.models.common import PipelineStatus, ViewType
 from photo_to_3d.models.output import RenderArtifact
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
@@ -124,6 +125,24 @@ class SandboxStage(PipelineStage):
             context.blend_path = res.blend_path
             context.generated_code = res.final_code
             context.renders = [self._path_to_render_artifact(p) for p in res.renders]
+            if res.renders and context.decomposition:
+                try:
+                    errors = {
+                        component.name: MaterialSampler.validate_against_render(
+                            component.color, res.renders[0]
+                        )
+                        for component in context.decomposition.components
+                    }
+                    context.metadata["material_validation"] = {
+                        "space": "linear_rgb",
+                        "reference_render": str(res.renders[0]),
+                        "mean_error": round(sum(errors.values()) / len(errors), 6)
+                        if errors
+                        else 0.0,
+                        "per_component": errors,
+                    }
+                except (OSError, ValueError) as exc:
+                    context.metadata["material_validation_error"] = str(exc)
 
             if res.final_attempt:
                 context.metadata["final_strategy"] = res.final_attempt.strategy

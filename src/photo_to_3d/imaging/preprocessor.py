@@ -27,6 +27,8 @@ class NormalizedImage(BaseModel):
     original_size: tuple[int, int]
     normalized_size: tuple[int, int]
     view_hint: ViewType = ViewType.UNKNOWN
+    color_reference_path: Optional[Path] = None
+    contrast_applied: bool = False
     was_resized: bool = False
     was_reoriented: bool = False
 
@@ -117,13 +119,16 @@ class ImagePreprocessor:
 
         img, was_resized = cls.resize_max_dimension(img, max_dim=cfg.max_dimension)
 
-        if cfg.normalize_contrast:
-            img = cls.enhance_contrast(img)
-
         # Standardized filename: view_00_front.png or photo_00.png
         view_tag = item.view_hint.value if item.view_hint != ViewType.UNKNOWN else "photo"
         out_name = f"norm_{index:02d}_{view_tag}.{cfg.output_format.lower()}"
         out_path = output_dir / out_name
+
+        color_reference_path: Optional[Path] = None
+        if cfg.normalize_contrast:
+            color_reference_path = output_dir / f"color_{index:02d}_{view_tag}.{cfg.output_format.lower()}"
+            img.save(color_reference_path, format=cfg.output_format)
+            img = cls.enhance_contrast(img)
 
         img.save(out_path, format=cfg.output_format)
 
@@ -133,6 +138,8 @@ class ImagePreprocessor:
             original_size=orig_size,
             normalized_size=img.size,
             view_hint=item.view_hint,
+            color_reference_path=color_reference_path,
+            contrast_applied=cfg.normalize_contrast,
             was_resized=was_resized,
             was_reoriented=was_reoriented,
         )

@@ -6,6 +6,7 @@ from typing import Optional
 from photo_to_3d.agents.analyzer import DecompositionGranularity, VisionAnalyzerAgent
 from photo_to_3d.gateway.factory import ModelGatewayFactory
 from photo_to_3d.imaging.contact_sheet import ContactSheetBuilder
+from photo_to_3d.materials.sampler import MaterialSampler
 from photo_to_3d.models.decomposition import ObjectDecomposition
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
 
@@ -65,6 +66,29 @@ class AnalyzerStage(PipelineStage):
             primary_image_path=primary_path,
             object_hint=context.input.object_prompt,
         )
+
+        # Material colors are measured from the original-color references, not
+        # inferred from the vision response or contrast-normalized pixels.
+        normalized_meta = context.metadata.get("normalized_images", [])
+        material_paths = [
+            Path(item.get("color_reference_path") or item["normalized_path"])
+            for item in normalized_meta
+            if item.get("color_reference_path") or item.get("normalized_path")
+        ]
+        if not material_paths:
+            material_paths = [image.path for image in context.input.images]
+        try:
+            decomposition = MaterialSampler.apply_to_decomposition(
+                decomposition, material_paths
+            )
+            context.metadata["material_sampling"] = {
+                "source_count": len([path for path in material_paths if path.is_file()]),
+                "source_paths": [str(path) for path in material_paths],
+                "method": "original_color_patch_sampling",
+            }
+        except (OSError, ValueError) as exc:
+            context.metadata["material_sampling_error"] = str(exc)
+            context.degradations.append(f"AnalyzerStage:material_sampling:{exc}")
 
         # 4. Save decomposition to session artifacts
         context.paths.decomposition_file.parent.mkdir(parents=True, exist_ok=True)
