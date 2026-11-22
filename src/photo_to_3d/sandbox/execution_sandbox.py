@@ -42,6 +42,7 @@ class SandboxResult:
     final_code: Optional[str] = None
     error_message: Optional[str] = None
     salvaged: bool = False
+    repair_failures: list[str] = field(default_factory=list)
 
 
 class SelfHealingSandbox:
@@ -104,6 +105,7 @@ class SelfHealingSandbox:
         attempts: list[ExecutionAttempt] = []
         total_attempts = 1 + max(0, self.max_retries)
         last_error_trace: Optional[str] = None
+        repair_failures: list[str] = []
 
         scratch_base = session_dir / "scratch"
         scratch_base.mkdir(parents=True, exist_ok=True)
@@ -205,6 +207,8 @@ class SelfHealingSandbox:
                     if repaired:
                         next_code = repaired
                         next_strategy = "repair"
+                    elif isinstance(getattr(self.repair_agent, "last_failure", None), str):
+                        repair_failures.append(self.repair_agent.last_failure)
 
                 # If repair unavailable or returned None, Tier 2: Safety net fallback
                 if not next_code and decomposition:
@@ -225,6 +229,8 @@ class SelfHealingSandbox:
                     if repaired:
                         next_code = repaired
                         next_strategy = "repair"
+                    elif isinstance(getattr(self.repair_agent, "last_failure", None), str):
+                        repair_failures.append(self.repair_agent.last_failure)
 
             elif current_strategy == "safety_net":
                 # Safety net failed; if retries remain and repair agent exists, try repairing it
@@ -237,6 +243,8 @@ class SelfHealingSandbox:
                     if repaired:
                         next_code = repaired
                         next_strategy = "repair"
+                    elif isinstance(getattr(self.repair_agent, "last_failure", None), str):
+                        repair_failures.append(self.repair_agent.last_failure)
 
             if not next_code:
                 # No repair could be produced and no fallback available
@@ -264,6 +272,7 @@ class SelfHealingSandbox:
             final_code=current_code,
             error_message=last_error_trace,
             salvaged=was_salvaged,
+            repair_failures=repair_failures,
         )
 
     def _publish_artifacts(

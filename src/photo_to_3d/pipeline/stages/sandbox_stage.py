@@ -129,6 +129,11 @@ class SandboxStage(PipelineStage):
         context.metadata["sandbox_attempts"] = len(res.attempts)
         context.metadata["sandbox_salvaged"] = res.salvaged
         context.metadata["sandbox_strategies"] = [a.strategy for a in res.attempts]
+        if res.repair_failures:
+            context.metadata["repair_failures"] = res.repair_failures
+            context.degradations.extend(
+                f"SandboxStage:repair_unavailable:{reason}" for reason in res.repair_failures
+            )
 
         if res.success:
             context.model_path = res.model_path

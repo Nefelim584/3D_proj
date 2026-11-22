@@ -35,6 +35,7 @@ class HtmlReportGenerator:
         stages_executed = manifest_data.get("stages_executed", [])
         models_used = manifest_data.get("models_used", {})
         metadata = manifest_data.get("metadata", {})
+        degradations = manifest_data.get("degradations", [])
         artifacts = manifest_data.get("artifacts", {})
 
         # Status badge color
@@ -269,6 +270,17 @@ class HtmlReportGenerator:
             html_content += f"""
         <div class="alert-error">
             <strong>Pipeline Notification:</strong> {html.escape(error_msg)}
+        </div>
+"""
+
+        if degradations:
+            degradation_items = "".join(
+                f"<li>{html.escape(str(item))}</li>" for item in degradations
+            )
+            html_content += f"""
+        <div class="alert-error" style="border-color: var(--warning); color: #fcd34d;">
+            <strong>Stage degradations:</strong>
+            <ul>{degradation_items}</ul>
         </div>
 """
 

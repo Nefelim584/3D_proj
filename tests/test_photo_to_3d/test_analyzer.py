@@ -173,7 +173,8 @@ class TestAnalyzerStageIntegration:
         )
 
         output = asyncio.run(pipeline.run(inp))
-        assert output.status == PipelineStatus.SUCCESS
+        assert output.status == PipelineStatus.FAILED
+        assert "without producing a model" in (output.error_message or "")
         assert output.decomposition is not None
         assert output.decomposition.category == "furniture/shelf"
         assert (tmp_path / "session_run" / "artifacts" / "decomposition.json").is_file()

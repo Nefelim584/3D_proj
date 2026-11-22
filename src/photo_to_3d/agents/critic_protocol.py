@@ -75,3 +75,11 @@ class VisualCriticEvaluation(BaseModel):
         default="",
         description="Synthesized instructions formatted for consumption by Coder agent",
     )
+    critic_unavailable: bool = Field(
+        default=False,
+        description="Whether the critic failed and this evaluation must be excluded from scoring",
+    )
+    failure_reason: Optional[str] = Field(
+        default=None,
+        description="Reason the critic could not produce an evaluation",
+    )

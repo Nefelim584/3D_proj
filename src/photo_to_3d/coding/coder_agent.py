@@ -1,6 +1,7 @@
 """Coder Agent translating decompositions into SceneBuilder Python scripts."""
 
 import re
+import logging
 from typing import Optional
 
 from photo_to_3d.agents.critic_protocol import VisualCriticEvaluation
@@ -11,6 +12,7 @@ from photo_to_3d.gateway.protocol import ChatMessage, ModelRequest
 from photo_to_3d.models.decomposition import ObjectDecomposition
 
 PYTHON_FENCE_REGEX = re.compile(r"```(?:python)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+logger = logging.getLogger(__name__)
 
 CODER_SYSTEM_PROMPT = """You are an expert 3D Python Engineer specializing in parametric Blender modeling.
 
@@ -148,9 +150,14 @@ class CoderAgent:
                     is_safe, violations = CodeSecurityValidator.validate(code_with_epilogue)
                     if is_safe:
                         return code_with_epilogue, "llm"
-            except Exception:
-                # On any LLM timeout, syntax error, or security failure, fallback to compiler
-                pass
+                    logger.warning(
+                        "Coder LLM output rejected by validation; falling back to compiler: %s",
+                        ", ".join(violations),
+                    )
+                else:
+                    logger.warning("Coder LLM returned no Python code; falling back to compiler.")
+            except Exception as exc:
+                logger.exception("Coder LLM generation failed; falling back to compiler: %s", exc)
 
         # Deterministic Compiler Fallback (100% bug-free guarantee)
         compiled_code = DecompositionCompiler.compile(decomposition, include_epilogue=True)
@@ -234,11 +241,21 @@ class CoderAgent:
                 extracted = self.extract_python_code(res.content)
                 if extracted:
                     code_with_epilogue = self.ensure_epilogue(extracted)
-                    is_safe, _ = CodeSecurityValidator.validate(code_with_epilogue)
+                    is_safe, violations = CodeSecurityValidator.validate(code_with_epilogue)
                     if is_safe:
                         return code_with_epilogue, "llm_refinement", decomposition
-            except Exception:
-                pass
+                    logger.warning(
+                        "Coder refinement output rejected by validation; using decomposition fallback: %s",
+                        ", ".join(violations),
+                    )
+                else:
+                    logger.warning(
+                        "Coder refinement returned no Python code; using decomposition fallback."
+                    )
+            except Exception as exc:
+                logger.exception(
+                    "Coder refinement failed; using decomposition fallback: %s", exc
+                )
 
         # 2. Deterministic Fallback: update decomposition parameters and recompile
         if decomposition:

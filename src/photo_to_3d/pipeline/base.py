@@ -66,6 +66,7 @@ class StageContext(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     status: PipelineStatus = PipelineStatus.PROCESSING
     error_message: Optional[str] = None
+    degradations: list[str] = Field(default_factory=list)
     start_time: float = Field(default_factory=time.time)
 
     model_config = {"arbitrary_types_allowed": True}
@@ -111,8 +112,8 @@ class BasePipeline:
             target_log.parent.mkdir(parents=True, exist_ok=True)
             with open(target_log, "a", encoding="utf-8") as f:
                 f.write(line)
-        except OSError:
-            pass
+        except OSError as exc:
+            raise OSError(f"Cannot write pipeline log '{target_log}': {exc}") from exc
 
     async def run(self, input_data: PipelineInput) -> PipelineOutput:
         """Asynchronously executes the configured pipeline stages in order."""
@@ -191,7 +192,14 @@ class BasePipeline:
                 self._log_message(paths, f"Pipeline cancelled ({reason}).")
 
         if context.status == PipelineStatus.PROCESSING:
-            context.status = PipelineStatus.SUCCESS
+            if context.model_path and context.model_path.is_file():
+                context.status = PipelineStatus.SUCCESS
+            else:
+                context.status = PipelineStatus.FAILED
+                context.error_message = (
+                    "Pipeline completed without producing a model artifact."
+                )
+                context.degradations.append("pipeline_completed_without_model")
 
         elapsed = time.time() - start_time
         context.metadata["stage_timings"] = stage_timings
@@ -225,6 +233,7 @@ class BasePipeline:
                     "coder_model": getattr(self.config.models, "coder_model", "unknown"),
                 },
                 renders=context.renders,
+                degradations=context.degradations,
                 metadata=context.metadata,
             )
             manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
@@ -247,6 +256,7 @@ class BasePipeline:
             renders=context.renders,
             error_message=context.error_message,
             execution_time_seconds=round(elapsed, 3),
+            degradations=context.degradations,
             metadata=context.metadata,
         )
 

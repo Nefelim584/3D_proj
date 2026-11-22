@@ -71,13 +71,13 @@
 
 ### Phase 7: Failures Are Silently Reported as Successes
 *Every error path in the agent layer degrades into a result that looks like a pass, which makes the system undebuggable and the reports dishonest.*
-- [ ] 7.1. Remove the `VisualCriticAgent.critique` fallback that returns `overall_score=0.9, needs_refinement=False` on any exception — that is above the 0.85 acceptance threshold, so a crashed critic reads as "approved".
-- [ ] 7.2. Replace it with an explicit `critic_unavailable` state that is recorded in the manifest and excluded from scoring.
-- [ ] 7.3. Replace `except Exception: pass` in `CoderAgent.generate_script` and `refine_script` with logged, typed failures that still fall back but record *why*.
-- [ ] 7.4. Make `RepairAgent.repair_code` distinguish "model failed", "no code extracted" and "code rejected by validation" instead of returning `None` for all three.
-- [ ] 7.5. Stop swallowing `OSError` in `BasePipeline._log_message`; a pipeline that cannot write its own log should say so.
-- [ ] 7.6. Stop promoting `PROCESSING → SUCCESS` unconditionally at the end of `BasePipeline.run`; require that a stage actually produced a model.
-- [ ] 7.7. Surface a per-stage degradation list in `SessionManifest` and render it in the HTML report.
+- [x] 7.1. Remove the `VisualCriticAgent.critique` fallback that returns `overall_score=0.9, needs_refinement=False` on any exception — that is above the 0.85 acceptance threshold, so a crashed critic reads as "approved".
+- [x] 7.2. Replace it with an explicit `critic_unavailable` state that is recorded in the manifest and excluded from scoring.
+- [x] 7.3. Replace `except Exception: pass` in `CoderAgent.generate_script` and `refine_script` with logged, typed failures that still fall back but record *why*.
+- [x] 7.4. Make `RepairAgent.repair_code` distinguish "model failed", "no code extracted" and "code rejected by validation" instead of returning `None` for all three.
+- [x] 7.5. Stop swallowing `OSError` in `BasePipeline._log_message`; a pipeline that cannot write its own log should say so.
+- [x] 7.6. Stop promoting `PROCESSING → SUCCESS` unconditionally at the end of `BasePipeline.run`; require that a stage actually produced a model.
+- [x] 7.7. Surface a per-stage degradation list in `SessionManifest` and render it in the HTML report.
 
 ---
 

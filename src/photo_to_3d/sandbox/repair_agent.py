@@ -1,12 +1,15 @@
 """Repair Agent for analyzing Blender runtime stack traces and generating fixes."""
 
 from typing import Optional
+import logging
 
 from photo_to_3d.coding.ast_validator import CodeSecurityValidator
 from photo_to_3d.coding.coder_agent import CoderAgent
 from photo_to_3d.gateway.base import BaseModelProvider
 from photo_to_3d.gateway.protocol import ChatMessage, ModelRequest
 from photo_to_3d.models.decomposition import ObjectDecomposition
+
+logger = logging.getLogger(__name__)
 
 REPAIR_SYSTEM_PROMPT = """You are an automated Python 3D Repair Specialist fixing runtime errors in Blender scripts.
 
@@ -43,6 +46,7 @@ class RepairAgent:
         self.provider = provider
         self.coder_model = coder_model
         self.timeout_seconds = timeout_seconds
+        self.last_failure: Optional[str] = None
 
     async def repair_code(
         self,
@@ -78,17 +82,25 @@ class RepairAgent:
             timeout_seconds=self.timeout_seconds,
         )
 
+        self.last_failure = None
         try:
             res = await self.provider.generate(req)
             extracted = CoderAgent.extract_python_code(res.content)
             if not extracted:
+                self.last_failure = "no_code_extracted"
                 return None
 
             fixed_code = CoderAgent.ensure_epilogue(extracted)
-            is_safe, _ = CodeSecurityValidator.validate(fixed_code)
+            is_safe, violations = CodeSecurityValidator.validate(fixed_code)
             if is_safe:
                 return fixed_code
-        except Exception:
+            self.last_failure = f"code_rejected_by_validation: {', '.join(violations)}"
+            logger.warning("Repair output rejected by validation: %s", self.last_failure)
+        except Exception as exc:
+            self.last_failure = f"model_failed: {exc}"
+            logger.exception("Repair model failed: %s", exc)
             return None
 
+        if self.last_failure is None:
+            self.last_failure = "unknown_repair_failure"
         return None

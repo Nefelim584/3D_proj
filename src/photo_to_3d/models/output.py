@@ -33,6 +33,7 @@ class SessionManifest(BaseModel):
     artifacts: dict[str, Optional[str]] = Field(default_factory=dict)
     models_used: dict[str, str] = Field(default_factory=dict)
     renders: list[RenderArtifact] = Field(default_factory=list)
+    degradations: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -49,6 +50,7 @@ class PipelineOutput(BaseModel):
     renders: list[RenderArtifact] = Field(default_factory=list)
     error_message: Optional[str] = None
     execution_time_seconds: float = Field(default=0.0, ge=0.0)
+    degradations: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @property

@@ -246,9 +246,10 @@ class TestVisualCriticAgent:
 
         evaluation = asyncio.run(agent.critique(pairs))
 
-        assert evaluation.overall_score >= 0.85
+        assert evaluation.critic_unavailable is True
+        assert evaluation.overall_score == 0.0
         assert evaluation.needs_refinement is False
-        assert "fallback" in evaluation.summary.lower()
+        assert "unavailable" in evaluation.summary.lower()
 
 
 # ---------------------------------------------------------------------------

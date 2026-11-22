@@ -232,5 +232,6 @@ class TestPipelineGatekeeperStage:
         )
 
         output = asyncio.run(pipeline.run(pipeline_input))
-        assert output.status == PipelineStatus.SUCCESS
-        assert output.is_success is True
+        assert output.status == PipelineStatus.FAILED
+        assert output.is_success is False
+        assert "without producing a model" in (output.error_message or "")

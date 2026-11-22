@@ -1,6 +1,7 @@
 """Visual Critic Agent evaluating rendered 3D models against source photographs."""
 
 from pathlib import Path
+import logging
 from typing import Any, Optional
 
 from photo_to_3d.agents.critic_prompts import (
@@ -18,6 +19,8 @@ from photo_to_3d.gateway.base import BaseModelProvider
 from photo_to_3d.gateway.json_extractor import JSONExtractor
 from photo_to_3d.gateway.protocol import ChatMessage, ModelRequest
 from photo_to_3d.models.decomposition import ObjectDecomposition
+
+logger = logging.getLogger(__name__)
 
 
 class VisualCriticAgent:
@@ -105,6 +108,7 @@ class VisualCriticAgent:
             timeout_seconds=self.timeout_seconds,
         )
 
+        failure_reason = "critic returned invalid or empty evaluation"
         try:
             res = await self.provider.generate(req)
             parsed = JSONExtractor.extract(res.content)
@@ -113,15 +117,19 @@ class VisualCriticAgent:
                 if not evaluation.coder_instructions and evaluation.issues:
                     evaluation.coder_instructions = self.synthesize_coder_instructions(evaluation.issues)
                 return evaluation
-        except Exception:
-            pass
+            logger.warning("Visual critic returned no valid evaluation object.")
+        except Exception as exc:
+            failure_reason = str(exc)
+            logger.exception("Visual critic failed; marking critic unavailable: %s", exc)
 
-        # Fallback if VLM inference or parsing fails
+        # Do not turn a failed critic into an approval-shaped score.
         return VisualCriticEvaluation(
-            overall_score=0.9,
-            proportions_score=0.9,
-            color_fidelity_score=0.9,
-            detail_score=0.9,
+            overall_score=0.0,
+            proportions_score=0.0,
+            color_fidelity_score=0.0,
+            detail_score=0.0,
             needs_refinement=False,
-            summary="Critic evaluation completed with baseline approval (fallback).",
+            summary="Visual critic unavailable; no score was produced.",
+            critic_unavailable=True,
+            failure_reason=failure_reason,
         )

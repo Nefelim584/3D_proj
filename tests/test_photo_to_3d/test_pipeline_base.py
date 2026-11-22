@@ -52,12 +52,12 @@ def app_config(tmp_path):
     return AppConfig(storage=StorageConfig(base_dir=tmp_path))
 
 
-def test_empty_pipeline_success(app_config, sample_input):
+def test_empty_pipeline_fails_without_model(app_config, sample_input):
     pipeline = BasePipeline(config=app_config)
     output = asyncio.run(pipeline.run(sample_input))
 
-    assert output.status == PipelineStatus.SUCCESS
-    assert output.is_success is True
+    assert output.status == PipelineStatus.FAILED
+    assert output.is_success is False
     assert output.session_id == sample_input.session_id
     assert output.execution_time_seconds >= 0.0
     assert sample_input.output_dir.exists()
@@ -71,7 +71,8 @@ def test_pipeline_stage_execution_order(app_config, sample_input):
     )
     output = asyncio.run(pipeline.run(sample_input))
 
-    assert output.status == PipelineStatus.SUCCESS
+    assert output.status == PipelineStatus.FAILED
+    assert "without producing a model" in (output.error_message or "")
 
 
 def test_pipeline_halts_on_rejection(app_config, sample_input):
@@ -101,5 +102,6 @@ def test_pipeline_run_sync(app_config, sample_input):
     pipeline = BasePipeline(config=app_config).add_stage(MockSuccessStage("sync_test"))
     output = pipeline.run_sync(sample_input)
 
-    assert output.status == PipelineStatus.SUCCESS
-    assert output.is_success is True
+    assert output.status == PipelineStatus.FAILED
+    assert output.is_success is False
+    assert "without producing a model" in (output.error_message or "")

@@ -101,8 +101,17 @@ class CriticStage(PipelineStage):
         critique_file.write_text(evaluation.model_dump_json(indent=2), encoding="utf-8")
 
         context.metadata["critic_evaluation"] = evaluation.model_dump()
-        context.metadata["critic_score"] = evaluation.overall_score
         context.metadata["critic_pairs_count"] = len(pairs)
+
+        if evaluation.critic_unavailable:
+            context.degradations.append("CriticStage:critic_unavailable")
+            context.metadata["critic_unavailable"] = True
+            context.metadata["critic_failure_reason"] = evaluation.failure_reason
+            context.metadata.pop("critic_score", None)
+            context.metadata["refinement_applied"] = False
+            return context
+
+        context.metadata["critic_score"] = evaluation.overall_score
 
         # 4. Check whether refinement is required
         if not evaluation.needs_refinement or evaluation.overall_score >= self.min_acceptable_score:
