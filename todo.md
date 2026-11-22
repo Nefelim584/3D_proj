@@ -19,12 +19,12 @@
 
 ### Phase 2: The Test Suite Validates Mocks Instead of the System
 *242 tests pass while the primary code path is broken. Every pipeline test injects `runner=mock_runner` or `sandbox=`, so the default construction branch has never executed once.*
-- [ ] 2.1. Audit `tests/test_photo_to_3d/` and catalogue which production branches are never reached because of injected doubles.
-- [ ] 2.2. Add default-construction tests for every stage that builds its own collaborators (`SandboxStage`, `CriticStage`, `GatekeeperStage`, `AnalyzerStage`).
-- [ ] 2.3. Add a smoke test that runs the full pipeline against a real Blender binary, skipped via marker when Blender is absent, so CI can opt in.
-- [ ] 2.4. Fix `test_build_command_writes_files`: it spawns `shapeforge.cli` in a subprocess that does not inherit `pythonpath = ["src"]` from `pytest.ini_options` and the package is not installed into `.venv`.
-- [ ] 2.5. Install the project into the development venv (`pip install -e .`) and document it, so subprocess-based tests stop depending on ambient `PYTHONPATH`.
-- [ ] 2.6. Introduce coverage measurement and set a floor that would have caught Phase 1.
+- [x] 2.1. Audit `tests/test_photo_to_3d/` and catalogue which production branches are never reached because of injected doubles.
+- [x] 2.2. Add default-construction tests for every stage that builds its own collaborators (`SandboxStage`, `CriticStage`, `GatekeeperStage`, `AnalyzerStage`).
+- [x] 2.3. Add a smoke test that runs the full pipeline against a real Blender binary, skipped via marker when Blender is absent, so CI can opt in.
+- [x] 2.4. Fix `test_build_command_writes_files`: it spawns `shapeforge.cli` in a subprocess that does not inherit `pythonpath = ["src"]` from `pytest.ini_options` and the package is not installed into `.venv`.
+- [x] 2.5. Install the project into the development venv (`pip install -e .`) and document it, so subprocess-based tests stop depending on ambient `PYTHONPATH`.
+- [x] 2.6. Introduce coverage measurement and set a floor that would have caught Phase 1.
 
 ---
 

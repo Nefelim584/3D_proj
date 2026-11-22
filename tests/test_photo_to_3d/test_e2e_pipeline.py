@@ -471,6 +471,7 @@ def test_pipeline_run_sync(tmp_path, sample_images, sample_decomposition):
     assert output.model_path is not None and output.model_path.is_file()
 
 
+@pytest.mark.blender
 @pytest.mark.skipif(
     os.environ.get("RUN_REAL_BLENDER") != "1",
     reason="Requires host GPU/Metal access outside terminal sandbox",

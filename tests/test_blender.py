@@ -1,5 +1,6 @@
 """Integration tests that run inside a real Blender (skipped when Blender is not installed)."""
 
+import os
 import subprocess
 import sys
 import textwrap
@@ -9,15 +10,19 @@ import pytest
 
 from shapeforge.cli import find_blender
 
-SRC = Path(__file__).resolve().parents[1] / "src"
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+EXAMPLES = ROOT / "examples"
 
 try:
     BLENDER = find_blender()
 except SystemExit:
     BLENDER = None
 
-pytestmark = pytest.mark.skipif(BLENDER is None, reason="Blender not installed")
+pytestmark = [
+    pytest.mark.blender,
+    pytest.mark.skipif(BLENDER is None, reason="Blender not installed"),
+]
 
 
 def run_in_blender(script: str) -> str:
@@ -74,9 +79,12 @@ def test_addon_operators_create_and_edit():
 
 def test_build_command_writes_files(tmp_path):
     blend, glb = tmp_path / "scene.blend", tmp_path / "scene.glb"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
     code = subprocess.call(
         [sys.executable, "-m", "shapeforge.cli", "build", str(EXAMPLES / "living_room.toml"), "-o", str(blend), "--glb", str(glb)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=env,
     )
     assert code == 0
     assert blend.stat().st_size > 0 and glb.stat().st_size > 0

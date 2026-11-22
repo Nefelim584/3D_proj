@@ -17,6 +17,7 @@ photo-to-3d = "photo_to_3d.cli.main:main"
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "pytest-cov>=6",
 ]
 
 [build-system]
@@ -29,3 +30,7 @@ packages = ["src/shapeforge", "src/photo_to_3d"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = "--cov=photo_to_3d --cov=shapeforge --cov-report=term-missing --cov-fail-under=70"
+markers = [
+    "blender: requires a real Blender installation",
+]
