@@ -9,14 +9,14 @@ from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
 from photo_to_3d.blender.runner import BlenderRunner
 from photo_to_3d.config import AppConfig, BlenderConfig, SessionPaths
 from photo_to_3d.gateway.factory import MockModelProvider
-from photo_to_3d.models.common import PipelineStatus, PrimitiveShape, ViewType
+from photo_to_3d.models.common import PipelineStatus, PrimitiveShape, RenderEngine, ViewType
 from photo_to_3d.models.decomposition import (
     BoundingBox,
     ColorSpec,
     ComponentSpec,
     ObjectDecomposition,
 )
-from photo_to_3d.models.input import ImageInput, PipelineInput
+from photo_to_3d.models.input import ImageInput, PipelineInput, RenderSettings
 from photo_to_3d.pipeline.base import StageContext
 from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
 from photo_to_3d.sandbox.execution_sandbox import SelfHealingSandbox
@@ -109,6 +109,8 @@ def test_sandbox_immediate_success(session_env, sample_decomposition):
     mock_runner = MagicMock(spec=BlenderRunner)
 
     def fake_run(job: BlenderJobInput, timeout=None):
+        assert job.render_settings.engine == RenderEngine.CYCLES
+        assert job.render_settings.resolution == (800, 600)
         if job.output_glb_path:
             job.output_glb_path.parent.mkdir(parents=True, exist_ok=True)
             job.output_glb_path.write_bytes(b"GLB_BINARY_DATA")
@@ -142,6 +144,10 @@ def test_sandbox_immediate_success(session_env, sample_decomposition):
             final_blend_dest=session_env.blend_file,
             final_renders_dest=session_env.renders_dir,
             final_script_dest=session_env.script_file,
+            render_settings=RenderSettings(
+                resolution=(800, 600),
+                engine=RenderEngine.CYCLES,
+            ),
         )
 
     result = asyncio.run(run_test())

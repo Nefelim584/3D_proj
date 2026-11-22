@@ -6,6 +6,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from photo_to_3d.models.input import RenderSettings
+
 
 class BlenderJobInput(BaseModel):
     """Specification of work passed to a headless Blender execution."""
@@ -16,6 +18,7 @@ class BlenderJobInput(BaseModel):
     output_glb_path: Optional[Path] = None
     output_blend_path: Optional[Path] = None
     render_output_dir: Optional[Path] = None
+    render_settings: RenderSettings = Field(default_factory=RenderSettings)
     extra_params: dict[str, Any] = Field(default_factory=dict)
 
     def save_to_json(self, destination: Path) -> Path:

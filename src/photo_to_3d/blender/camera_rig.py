@@ -214,6 +214,9 @@ def setup_studio_environment(
             scene.render.engine = "BLENDER_EEVEE_NEXT"
         except TypeError:
             scene.render.engine = "BLENDER_EEVEE"
+    elif settings.engine == RenderEngine.CYCLES:
+        scene.render.engine = "CYCLES"
+        scene.cycles.samples = settings.samples
 
     # 2. Resolution & output configuration
     scene.render.resolution_x = settings.resolution[0]

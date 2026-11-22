@@ -40,11 +40,11 @@
 
 ### Phase 4: Render Settings Never Reach the Blender Process
 *`--engine`, resolution, projection and turntable options are collected by the CLI, stored in `PipelineInput.render_settings`, and then discarded. The generated script constructs `RenderSettings()` with fresh defaults.*
-- [ ] 4.1. Add a render-settings field to `BlenderJobInput` (`blender/protocol.py`); `extra_params` exists but is never populated.
-- [ ] 4.2. Thread `context.input.render_settings` through `SandboxStage` → `SelfHealingSandbox.execute` → `BlenderJobInput`.
-- [ ] 4.3. Replace `settings = RenderSettings()` in `SCRIPT_EPILOGUE` with the settings carried by the job input.
-- [ ] 4.4. Implement the missing `CYCLES` branch in `setup_studio_environment`, or remove `CYCLES` from the CLI `choices` list rather than silently ignoring it.
-- [ ] 4.5. Add a test asserting that a non-default engine and resolution survive the round trip into the generated script.
+- [x] 4.1. Add a render-settings field to `BlenderJobInput` (`blender/protocol.py`); `extra_params` exists but is never populated.
+- [x] 4.2. Thread `context.input.render_settings` through `SandboxStage` → `SelfHealingSandbox.execute` → `BlenderJobInput`.
+- [x] 4.3. Replace `settings = RenderSettings()` in `SCRIPT_EPILOGUE` with the settings carried by the job input.
+- [x] 4.4. Implement the missing `CYCLES` branch in `setup_studio_environment`, or remove `CYCLES` from the CLI `choices` list rather than silently ignoring it.
+- [x] 4.5. Add a test asserting that a non-default engine and resolution survive the round trip into the generated script.
 
 ---
 

@@ -177,6 +177,7 @@ class CriticStage(PipelineStage):
             final_blend_dest=context.paths.blend_file,
             final_renders_dest=context.paths.renders_dir,
             final_script_dest=context.paths.script_file,
+            render_settings=context.input.render_settings,
         )
 
         context.metadata["refinement_applied"] = True

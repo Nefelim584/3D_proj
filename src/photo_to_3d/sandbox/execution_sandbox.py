@@ -11,6 +11,7 @@ from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
 from photo_to_3d.blender.runner import BlenderRunner
 from photo_to_3d.coding.compiler import DecompositionCompiler
 from photo_to_3d.models.decomposition import ObjectDecomposition
+from photo_to_3d.models.input import RenderSettings
 from photo_to_3d.sandbox.repair_agent import RepairAgent
 
 
@@ -69,6 +70,7 @@ class SelfHealingSandbox:
         final_blend_dest: Optional[Path] = None,
         final_renders_dest: Optional[Path] = None,
         final_script_dest: Optional[Path] = None,
+        render_settings: Optional[RenderSettings] = None,
     ) -> SandboxResult:
         """Executes the script with automatic retries, diagnosis, and fallback.
 
@@ -120,6 +122,7 @@ class SelfHealingSandbox:
                 output_glb_path=attempt_dir / "model.glb",
                 output_blend_path=attempt_dir / "scene.blend",
                 render_output_dir=attempt_dir / "renders",
+                render_settings=render_settings or RenderSettings(),
             )
 
             try:

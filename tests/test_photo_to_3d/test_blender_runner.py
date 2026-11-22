@@ -9,6 +9,8 @@ import pytest
 from photo_to_3d.blender.detector import BlenderDetector
 from photo_to_3d.blender.log_parser import BlenderErrorCategory, BlenderLogParser
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
+from photo_to_3d.models.common import RenderEngine
+from photo_to_3d.models.input import RenderSettings
 from photo_to_3d.blender.runner import BlenderRunner
 
 
@@ -74,6 +76,10 @@ def test_protocol_json_roundtrip(tmp_path):
         result_json_path=tmp_path / "result.json",
         output_glb_path=tmp_path / "model.glb",
         render_output_dir=tmp_path / "renders",
+        render_settings=RenderSettings(
+            resolution=(800, 600),
+            engine=RenderEngine.CYCLES,
+        ),
         extra_params={"samples": 32},
     )
     saved_path = job_input.save_to_json(tmp_path / "job.json")
@@ -81,6 +87,8 @@ def test_protocol_json_roundtrip(tmp_path):
 
     assert loaded.session_id == job_input.session_id
     assert loaded.output_glb_path == job_input.output_glb_path
+    assert loaded.render_settings.resolution == (800, 600)
+    assert loaded.render_settings.engine == RenderEngine.CYCLES
     assert loaded.extra_params["samples"] == 32
 
 

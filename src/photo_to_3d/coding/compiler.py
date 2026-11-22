@@ -49,7 +49,7 @@ if __name__ == "__main__":
     # 4. Render canonical preview projections
     renders = []
     render_dir = job_input.render_output_dir or (job_input.result_json_path.parent / "renders")
-    settings = RenderSettings()
+    settings = job_input.render_settings
 
     views_rendered = render_canonical_views(
         output_dir=render_dir,
