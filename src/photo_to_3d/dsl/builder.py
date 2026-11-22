@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from photo_to_3d.blender.camera_rig import BoundingBox3D
+from photo_to_3d.blender.bbox import BoundingBox3D
 from photo_to_3d.dsl.elements import (
     BevelModifierSpec,
     BooleanModifierSpec,
@@ -638,11 +638,35 @@ class SceneBuilder:
                 obj.data.materials.append(mat)
 
         # 5. Establish hierarchy parenting
-        for name, node in self._objects.items():
+        ordered_names: list[str] = []
+        visited: set[str] = set()
+
+        def visit(name: str) -> None:
+            if name in visited or name not in self._objects:
+                return
+            parent_name = self._objects[name].parent
+            if parent_name:
+                visit(parent_name)
+            visited.add(name)
+            ordered_names.append(name)
+
+        for name in self._objects:
+            visit(name)
+
+        for name in ordered_names:
+            node = self._objects[name]
             if node.parent and node.parent in blender_objs:
                 child_obj = blender_objs[name]
                 parent_obj = blender_objs[node.parent]
+                # Flush the depsgraph so both matrix_world values are current
+                # (critical after prior parenting iterations mutated the graph).
+                if hasattr(bpy.context.view_layer, "update"):
+                    bpy.context.view_layer.update()
+                desired_world_matrix = child_obj.matrix_world.copy()
+                parent_world_matrix = parent_obj.matrix_world.copy()
                 child_obj.parent = parent_obj
+                child_obj.matrix_parent_inverse = parent_world_matrix.inverted()
+                child_obj.matrix_world = desired_world_matrix
 
         return blender_objs
 

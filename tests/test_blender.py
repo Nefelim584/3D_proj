@@ -77,6 +77,28 @@ def test_addon_operators_create_and_edit():
     assert "ADDON_OK" in out
 
 
+def test_parent_preserves_child_world_position():
+    out = run_in_blender(
+        """
+        import bpy
+        from photo_to_3d.dsl import SceneBuilder
+
+        bpy.ops.object.select_all(action="SELECT")
+        bpy.ops.object.delete(use_global=False)
+
+        builder = SceneBuilder()
+        builder.add_box("parent", size=(2, 2, 2), position=(3, 0, 0))
+        builder.add_box("child", size=(1, 1, 1), position=(6, 2, 1), parent="parent")
+        objects = builder.materialize_in_blender(clear_scene=True)
+
+        child_world = tuple(round(v, 6) for v in objects["child"].matrix_world.translation)
+        assert child_world == (6.0, 2.0, 1.0), child_world
+        print("PARENT_WORLD_POSITION_OK")
+        """
+    )
+    assert "PARENT_WORLD_POSITION_OK" in out
+
+
 def test_build_command_writes_files(tmp_path):
     blend, glb = tmp_path / "scene.blend", tmp_path / "scene.glb"
     env = os.environ.copy()

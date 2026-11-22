@@ -37,7 +37,7 @@ class ComponentSpec(BaseModel):
     )
     position: tuple[float, float, float] = Field(
         default=(0.0, 0.0, 0.0),
-        description="Center coordinate in meters: (X, Y, Z)"
+        description="World-absolute center coordinate in meters: (X, Y, Z). Parent-relative coordinates are not supported."
     )
     rotation: tuple[float, float, float] = Field(
         default=(0.0, 0.0, 0.0),

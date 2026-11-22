@@ -50,10 +50,10 @@
 
 ### Phase 5: Parenting Corrupts Object Positions
 *`materialize_in_blender` assigns `child_obj.parent = parent_obj` without clearing the parent inverse. DSL positions are absolute world coordinates, so Blender applies the parent transform on top and the child is displaced by the parent's offset.*
-- [ ] 5.1. Set `child_obj.matrix_parent_inverse = parent_obj.matrix_world.inverted()` when establishing hierarchy (`dsl/builder.py`, step 5 of `materialize_in_blender`).
-- [ ] 5.2. Apply parenting in topological order so a parent's world matrix is final before children are attached.
-- [ ] 5.3. Decide whether `ComponentSpec.position` is world-absolute or parent-relative, and state it in the field description; the schema currently does not say.
-- [ ] 5.4. Add a test that parents two components and asserts the child's resulting world position is unchanged.
+- [x] 5.1. Set `child_obj.matrix_parent_inverse = parent_obj.matrix_world.inverted()` when establishing hierarchy (`dsl/builder.py`, step 5 of `materialize_in_blender`).
+- [x] 5.2. Apply parenting in topological order so a parent's world matrix is final before children are attached.
+- [x] 5.3. Decide whether `ComponentSpec.position` is world-absolute or parent-relative, and state it in the field description; the schema currently does not say.
+- [x] 5.4. Add a test that parents two components and asserts the child's resulting world position is unchanged.
 
 ---
 

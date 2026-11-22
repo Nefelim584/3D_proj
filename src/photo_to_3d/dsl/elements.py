@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
-from photo_to_3d.blender.camera_rig import BoundingBox3D
+from photo_to_3d.blender.bbox import BoundingBox3D
 from photo_to_3d.models.common import PrimitiveShape
 
 
