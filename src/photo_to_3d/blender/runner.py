@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from photo_to_3d.blender.detector import BlenderDetector
+from photo_to_3d.config import BlenderConfig
 from photo_to_3d.blender.log_parser import BlenderLogParser
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
 
@@ -23,7 +23,7 @@ class BlenderRunner:
         default_timeout: int = 120,
         grace_period_seconds: float = 2.0,
     ) -> None:
-        self.executable = executable or BlenderDetector.find_executable()
+        self.executable = executable or BlenderConfig().resolve_executable()
         self.default_timeout = default_timeout
         self.grace_period_seconds = grace_period_seconds
         self._active_process: Optional[subprocess.Popen] = None
@@ -83,7 +83,11 @@ class BlenderRunner:
             return BlenderJobResult(
                 success=False,
                 exit_code=-1,
-                error_message=f"Blender executable not found or invalid: {self.executable}",
+                error_message=(
+                    f"Blender executable not found or invalid: {self.executable}. "
+                    "Install Blender, add `blender` to PATH, set PHOTO3D_BLENDER/"
+                    "SHAPEFORGE_BLENDER/BLENDER_PATH, or configure blender.executable."
+                ),
                 error_category="executable_missing",
             )
 

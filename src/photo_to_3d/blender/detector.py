@@ -2,10 +2,11 @@
 
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
+
+from photo_to_3d.config import BlenderConfig
 
 VERSION_REGEX = re.compile(r"Blender\s+(\d+\.\d+(?:\.\d+)?)", re.IGNORECASE)
 
@@ -16,47 +17,7 @@ class BlenderDetector:
     @classmethod
     def find_executable(cls, custom_path: Optional[Path] = None) -> Optional[Path]:
         """Finds the Blender binary across custom path, env vars, PATH, and standard OS dirs."""
-        if custom_path:
-            cand = Path(custom_path).expanduser()
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return cand
-
-        # Environment variable overrides
-        for env_var in ["PHOTO3D_BLENDER", "SHAPEFORGE_BLENDER", "BLENDER_PATH"]:
-            val = os.environ.get(env_var)
-            if val:
-                cand = Path(val).expanduser()
-                if cand.is_file() and os.access(cand, os.X_OK):
-                    return cand
-
-        # System PATH
-        which_path = shutil.which("blender")
-        if which_path:
-            cand = Path(which_path)
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return cand
-
-        # Standard macOS locations
-        macos_candidates = [
-            Path("/opt/homebrew/bin/blender"),
-            Path("/Applications/Blender.app/Contents/MacOS/Blender"),
-            Path.home() / "Applications/Blender.app/Contents/MacOS/Blender",
-        ]
-        for cand in macos_candidates:
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return cand
-
-        # Standard Linux locations
-        linux_candidates = [
-            Path("/usr/bin/blender"),
-            Path("/usr/local/bin/blender"),
-            Path("/snap/bin/blender"),
-        ]
-        for cand in linux_candidates:
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return cand
-
-        return None
+        return BlenderConfig(executable=Path(custom_path).expanduser() if custom_path else None).resolve_executable()
 
     @classmethod
     def validate_executable(cls, executable: Path) -> tuple[bool, str]:

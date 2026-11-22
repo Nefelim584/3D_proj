@@ -7,7 +7,7 @@ import pytest
 
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
 from photo_to_3d.blender.runner import BlenderRunner
-from photo_to_3d.config import AppConfig, SessionPaths
+from photo_to_3d.config import AppConfig, BlenderConfig, SessionPaths
 from photo_to_3d.gateway.factory import MockModelProvider
 from photo_to_3d.models.common import PipelineStatus, PrimitiveShape, ViewType
 from photo_to_3d.models.decomposition import (
@@ -365,6 +365,82 @@ def test_sandbox_cleanup_on_success(session_env, sample_decomposition):
     assert result.success is True
     assert session_env.model_file.is_file()
     assert not (session_env.session_dir / "scratch").exists()
+
+
+def test_sandbox_stage_default_runner_reaches_boundary(
+    session_env,
+    sample_decomposition,
+    tmp_path,
+    monkeypatch,
+):
+    """A SandboxStage with no injected runner constructs and invokes the default runner."""
+    fake_blender = tmp_path / "blender"
+    fake_blender.touch(mode=0o755)
+
+    runner_boundary = MagicMock(spec=BlenderRunner)
+
+    def fake_run(job: BlenderJobInput, timeout=None):
+        job.output_glb_path.parent.mkdir(parents=True, exist_ok=True)
+        job.output_glb_path.write_bytes(b"DEFAULT_RUNNER_GLB")
+        return BlenderJobResult(
+            success=True,
+            exit_code=0,
+            model_path=job.output_glb_path,
+            renders=[],
+        )
+
+    runner_boundary.run.side_effect = fake_run
+    runner_factory = MagicMock(return_value=runner_boundary)
+    monkeypatch.setattr(
+        "photo_to_3d.pipeline.stages.sandbox_stage.BlenderRunner",
+        runner_factory,
+    )
+
+    context = StageContext(
+        input=PipelineInput(
+            images=[ImageInput(path=session_env.inputs_dir / "img1.jpg")]
+        ),
+        config=AppConfig(blender=BlenderConfig(executable=fake_blender)),
+        paths=session_env,
+        decomposition=sample_decomposition,
+        generated_code="builder = SceneBuilder()",
+    )
+
+    updated_ctx = asyncio.run(SandboxStage(max_retries=1).execute(context))
+
+    runner_factory.assert_called_once_with(
+        executable=fake_blender,
+        default_timeout=120,
+    )
+    assert runner_boundary.run.call_count == 1
+    assert updated_ctx.status == PipelineStatus.PROCESSING
+
+
+def test_sandbox_stage_fails_fast_when_blender_is_unresolved(
+    session_env,
+    sample_decomposition,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        BlenderConfig,
+        "resolve_executable",
+        lambda self: None,
+    )
+
+    context = StageContext(
+        input=PipelineInput(
+            images=[ImageInput(path=session_env.inputs_dir / "img1.jpg")]
+        ),
+        config=AppConfig(),
+        paths=session_env,
+        decomposition=sample_decomposition,
+        generated_code="builder = SceneBuilder()",
+    )
+
+    updated_ctx = asyncio.run(SandboxStage().execute(context))
+
+    assert updated_ctx.status == PipelineStatus.FAILED
+    assert "Blender executable could not be resolved" in (updated_ctx.error_message or "")
 
 
 def test_sandbox_stage_pipeline_integration(session_env, sample_decomposition):

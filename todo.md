@@ -9,11 +9,11 @@
 
 ### Phase 1: The Default Execution Path Crashes Before Reaching Blender
 *`SandboxStage` and `CriticStage` read a configuration attribute that does not exist, so any run that does not inject a mock runner dies with `AttributeError`.*
-- [ ] 1.1. Fix `context.config.blender.executable_path` → the field is named `executable` (`pipeline/stages/sandbox_stage.py:81`, `pipeline/stages/critic_stage.py:138`).
-- [ ] 1.2. Route executable resolution through the existing `BlenderConfig.resolve_executable()` instead of reading the raw optional field, so env vars and standard macOS paths are honoured.
-- [ ] 1.3. Delete `BlenderDetector.find_executable()` as the implicit default in `BlenderRunner.__init__`, or make the two resolution paths share one implementation; today there are two competing discovery mechanisms.
-- [ ] 1.4. Fail fast with a clear, actionable message when no Blender binary can be resolved, instead of constructing a runner that will fail later.
-- [ ] 1.5. Add a regression test that constructs `SandboxStage()` with no injected runner and asserts it reaches the runner boundary.
+- [x] 1.1. Fix `context.config.blender.executable_path` → the field is named `executable` (`pipeline/stages/sandbox_stage.py:81`, `pipeline/stages/critic_stage.py:138`).
+- [x] 1.2. Route executable resolution through the existing `BlenderConfig.resolve_executable()` instead of reading the raw optional field, so env vars and standard macOS paths are honoured.
+- [x] 1.3. Delete `BlenderDetector.find_executable()` as the implicit default in `BlenderRunner.__init__`, or make the two resolution paths share one implementation; today there are two competing discovery mechanisms.
+- [x] 1.4. Fail fast with a clear, actionable message when no Blender binary can be resolved, instead of constructing a runner that will fail later.
+- [x] 1.5. Add a regression test that constructs `SandboxStage()` with no injected runner and asserts it reaches the runner boundary.
 
 ---
 

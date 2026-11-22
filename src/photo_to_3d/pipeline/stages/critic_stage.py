@@ -134,8 +134,22 @@ class CriticStage(PipelineStage):
         # Re-run sandbox with refined code
         sandbox = self.sandbox
         if not sandbox:
+            resolved_executable = (
+                self.runner.executable
+                if self.runner and getattr(self.runner, "executable", None)
+                else context.config.blender.resolve_executable()
+            )
+            if not resolved_executable:
+                context.status = PipelineStatus.FAILED
+                context.error_message = (
+                    "Blender executable could not be resolved for refinement. Install Blender "
+                    "and ensure `blender` is on PATH, set PHOTO3D_BLENDER/SHAPEFORGE_BLENDER/"
+                    "BLENDER_PATH to the binary, or configure blender.executable."
+                )
+                return context
+
             runner = self.runner or BlenderRunner(
-                executable=context.config.blender.executable_path,
+                executable=resolved_executable,
                 default_timeout=context.config.blender.timeout_seconds,
             )
             repair_agent = None

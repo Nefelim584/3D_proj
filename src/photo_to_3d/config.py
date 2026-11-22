@@ -16,7 +16,7 @@ class BlenderConfig(BaseModel):
 
     def resolve_executable(self) -> Optional[Path]:
         """Locates the Blender executable across settings, env vars, and standard OS paths."""
-        if self.executable and self.executable.is_file():
+        if self.executable and self.executable.is_file() and os.access(self.executable, os.X_OK):
             return self.executable
 
         # Check environment variables
@@ -25,23 +25,33 @@ class BlenderConfig(BaseModel):
             val = os.environ.get(env_var)
             if val:
                 candidate = Path(val).expanduser()
-                if candidate.is_file():
+                if candidate.is_file() and os.access(candidate, os.X_OK):
                     return candidate
 
         # Check system PATH
         path_which = shutil.which("blender")
         if path_which:
             candidate = Path(path_which)
-            if candidate.is_file():
+            if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate
 
         # Standard macOS application paths
         macos_candidates = [
+            Path("/opt/homebrew/bin/blender"),
             Path("/Applications/Blender.app/Contents/MacOS/Blender"),
             Path.home() / "Applications/Blender.app/Contents/MacOS/Blender",
         ]
         for candidate in macos_candidates:
-            if candidate.is_file():
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+
+        linux_candidates = [
+            Path("/usr/bin/blender"),
+            Path("/usr/local/bin/blender"),
+            Path("/snap/bin/blender"),
+        ]
+        for candidate in linux_candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate
 
         return None
