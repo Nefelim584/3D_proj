@@ -8,7 +8,7 @@
 [![Blender](https://img.shields.io/badge/Blender-4.0%2B-orange?logo=blender&logoColor=white)](https://blender.org)
 [![Tests](https://img.shields.io/badge/Tests-260%20Passed%2C%201%20Skipped-brightgreen?logo=pytest&logoColor=white)](#testing)
 [![Architecture](https://img.shields.io/badge/Engine-CPU--First%20Headless-lightgrey)](#key-advantages)
-[![License](https://img.shields.io/badge/License-MIT-purple.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache%202.0-purple.svg)](LICENSE)
 
 <p align="center">
   <a href="#-quickstart">Quickstart</a> •
@@ -239,4 +239,4 @@ pytest tests/test_photo_to_3d/test_cli.py -v            # CLI & HTML Report Gene
 
 ## 📄 License
 
-Distributed under the [MIT License](LICENSE).
+Distributed under the [Apache License 2.0](LICENSE).
