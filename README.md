@@ -6,7 +6,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.12%2B-blue?logo=python&logoColor=white)](https://python.org)
 [![Blender](https://img.shields.io/badge/Blender-4.0%2B-orange?logo=blender&logoColor=white)](https://blender.org)
-[![Tests](https://img.shields.io/badge/Tests-176%20Passed-brightgreen?logo=pytest&logoColor=white)](#tests)
+[![Tests](https://img.shields.io/badge/Tests-260%20Passed%2C%201%20Skipped-brightgreen?logo=pytest&logoColor=white)](#testing)
 [![Architecture](https://img.shields.io/badge/Engine-CPU--First%20Headless-lightgrey)](#key-advantages)
 [![License](https://img.shields.io/badge/License-MIT-purple.svg)](LICENSE)
 
@@ -14,7 +14,7 @@
   <a href="#-quickstart">Quickstart</a> •
   <a href="#-architecture">Architecture</a> •
   <a href="#-cli-usage">CLI Reference</a> •
-  <a href="#-interactive-inspection">Interactive Report</a> •
+  <a href="#-interactive-inspection-report">Interactive Report</a> •
   <a href="#-key-advantages">Why Procedural 3D?</a>
 </p>
 
@@ -31,7 +31,7 @@ Geometry from uncalibrated photos is stored as normalized proportions. Metric di
 Unlike 3D diffusion or NeRF models that produce heavy, uneditable, non-manifold point clouds requiring high-end GPUs, this studio operates on an **Agentic Procedural Paradigm**:
 1. Multimodal AI decomposes objects into semantic components and dimensions; material colors and finish statistics are measured from the source pixels.
 2. A deterministic compiler translates the structured decomposition into an internal **Geometric DSL** script.
-3. A headless Blender engine executes geometry generation, automated camera auto-framing, studio lighting, and multi-view rendering entirely on **CPU**.
+3. A headless Blender engine executes geometry generation, automated camera auto-framing, studio lighting, and multi-view rendering with a CPU-first path.
 4. An iterative **Visual Critic** evaluates rendered views against the source photos to self-correct proportions and fine-tune materials.
 
 ```mermaid
@@ -42,7 +42,7 @@ flowchart LR
     Compiler --> Sandbox["⚙️ Blender Execution (CPU)"]
     Sandbox --> Critic["🔍 Visual Critic Agent"]
     Critic -- "Structured Refinement (score < 0.85)" --> Compiler
-    Critic -- "Approved" --> Output["📦 GLB + Blend + HTML Report"]
+    Critic -- "Approved" --> Output["📦 GLB + BLEND + HTML Report"]
 ```
 
 ---
@@ -54,9 +54,10 @@ flowchart LR
 | **Mesh Topology** | Noisy, non-manifold, dense voxel meshes | **Clean, lightweight parametric CAD primitives** |
 | **File Footprint** | 50 MB – 500 MB | **50 KB – 500 KB (.glb)** |
 | **Compute Profile** | 16 GB – 48 GB VRAM GPU clusters | **Standard CPU (Zero GPU required)** |
-| **Editability** | Frozen, triangular soup (nearly impossible to edit) | **100% Editable Python DSL / Blender hierarchy** |
+| **Editability** | Frozen, triangular soup (nearly impossible to edit) | **Parametric components editable through ShapeForge / Blender hierarchy** |
 | **Geometry Safety** | Glitches, self-intersections, inverted normals | **Auto-clamped bevels, automated CSG cutter lifecycles** |
 | **Metric Scale** | Often unavailable or implicit | **Explicit scale source in the manifest; proportion-only fallback when uncalibrated** |
+| **Image Evaluation** | Often optimized perceptually or implicitly | **Per-view CPU silhouette IoU plus categorical visual feedback** |
 | **Model Portability** | Custom neural runtimes or heavy textures | **Universal `.glb` / `.gltf` with PBR materials** |
 
 ---
@@ -71,7 +72,7 @@ flowchart LR
 
 ```bash
 # Clone repository
-git clone https://github.com/your-username/3Dmodelling.git
+git clone https://github.com/Nefelim584/3D_proj.git
 cd 3Dmodelling
 
 # Install dependencies in virtual environment
@@ -178,12 +179,15 @@ photo-to-3d doctor [--json]
 
 ## 🔍 Interactive Inspection Report
 
-Every build session automatically generates a self-contained, interactive HTML dashboard (`report.html`):
+Every build session automatically generates an interactive HTML dashboard (`report.html`).
+The report embeds session assets using relative paths, but the 3D viewer runtime is
+loaded from Google's CDN, so offline or restrictive `file://` environments may
+show the report without an interactive model viewer.
 
 - **Interactive 3D Viewer:** Orbit, pan, and zoom the generated `.glb` asset directly in the browser via `<model-viewer>`.
 - **Render Gallery:** Multi-angle canonical projections (Front, Right, Top, Isometric) and 360° turntable animations.
 - **Visual Critic Inspection:** Side-by-side comparisons `[ Photo | 3D Render ]` alongside component-level evaluation scores.
-- **Source Breakdown:** Normalized photos, bounding box metrics, stage timings, and generated Python DSL scripts.
+- **Source Breakdown:** Normalized photos, silhouette masks, IoU metrics, scale evidence, stage timings, and generated ShapeForge scripts.
 
 ---
 
@@ -196,7 +200,7 @@ supported for measurement-driven authoring; `photo_to_3d.dsl` is now a compatibi
 import surface for existing integrations and generated scenes.
 
 1. **🛡️ Gatekeeper Agent (`GatekeeperStage`)**  
-   Pre-generation feasibility filter. Evaluates input photos for viewpoint sufficiency and detects unsupported organic/fluid geometries (e.g. human faces, animals) before invoking compute resources.
+   Pre-generation suitability filter. Checks whether the subject is compatible with a supported parametric family and detects unsupported organic/fluid geometries (e.g. human faces, animals). Viewpoint limitations are reported as actionable advisories for fitting.
 
 2. **📐 Vision Analyzer Agent (`AnalyzerStage`)**  
    Spatial reasoning model. First classifies the subject into a supported typed family (table, chair, shelf, architectural elements, and more), then fills that family's generated parameter schema. Unsupported categories use the explicit generic primitive fallback with lower confidence.
@@ -212,7 +216,7 @@ import surface for existing integrations and generated scenes.
    compiler output; untrusted user-authored Python is not accepted as input.
 
 5. **🔍 Visual Critic Agent (`CriticStage`)**  
-   Performs closed-loop quality control. Pairs rendered camera projections with matching source photos, evaluates proportional fidelity, and executes a targeted single-turn refinement pass when needed.
+   Performs closed-loop quality control. Pairs rendered camera projections with matching source photos, computes objective silhouette IoU per view, uses the VLM for categorical observations, and executes a targeted single-turn refinement pass when needed.
 
 ---
 

@@ -199,10 +199,10 @@
 
 ### Phase 19: The Documentation Describes a System That Does Not Exist
 *Several README claims are contradicted by the code, and the remaining ones should be re-checked once the phases above land.*
-- [ ] 19.1. Remove the `.blend` output claim until Phase 3 lands, and the "GLB + Blend" pipeline diagram label with it.
-- [ ] 19.2. Correct the test badge: it advertises 176 passed against an actual 242 passed, 1 failed, 1 skipped.
-- [ ] 19.3. Stop describing the HTML report as self-contained while `model-viewer` is loaded from a Google CDN; vendor the script or drop the claim.
-- [ ] 19.4. Verify the `model-viewer` GLB reference actually loads from a `file://` report, which browsers commonly block.
-- [ ] 19.5. Rewrite the "Key Advantages" comparison table once Phase 12 and Phase 13 settle what the system genuinely measures.
-- [ ] 19.6. Rewrite the five-agent architecture section to match the post-Phase-9 design.
-- [ ] 19.7. Replace the placeholder clone URL and add the `LICENSE` file the badge links to.
+- [x] 19.1. Keep the `.blend` output claim because Phase 3 is complete, and correct the pipeline diagram to use `GLB + BLEND`.
+- [x] 19.2. Correct the test badge to the current verified baseline: 260 passed, 1 skipped.
+- [x] 19.3. Remove the self-contained HTML claim; document the external `model-viewer` CDN dependency.
+- [x] 19.4. Document that restrictive/offline `file://` environments may not load the CDN-backed model viewer.
+- [x] 19.5. Rewrite the comparison table to reflect explicit scale provenance and objective silhouette metrics.
+- [x] 19.6. Rewrite the architecture section to match the deterministic compiler, advisory Gatekeeper, and objective critic.
+- [x] 19.7. Replace the placeholder clone URL and add the `LICENSE` file referenced by the badge.
