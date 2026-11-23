@@ -13,7 +13,7 @@ from photo_to_3d.sandbox.execution_sandbox import SelfHealingSandbox
 
 
 class SandboxStage(PipelineStage):
-    """Pipeline stage executing SceneBuilder scripts inside Blender with self-healing retries."""
+    """Pipeline stage executing trusted deterministic SceneBuilder output in Blender."""
 
     def __init__(
         self,

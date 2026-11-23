@@ -207,6 +207,10 @@ import surface for existing integrations and generated scenes.
 4. **⚙️ Blender Execution (`SandboxStage`)**
    Executes the deterministic script once in a temporary attempt directory and reports Blender failures explicitly; identical scripts are not retried through an LLM repair loop.
 
+   This subprocess boundary is for timeout control and artifact isolation only,
+   not a security sandbox. The executed script is fixed application-generated
+   compiler output; untrusted user-authored Python is not accepted as input.
+
 5. **🔍 Visual Critic Agent (`CriticStage`)**  
    Performs closed-loop quality control. Pairs rendered camera projections with matching source photos, evaluates proportional fidelity, and executes a targeted single-turn refinement pass when needed.
 

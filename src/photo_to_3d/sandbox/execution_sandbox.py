@@ -1,4 +1,4 @@
-"""Execution sandbox managing isolated per-attempt runtime execution, stack trace capture, and self-healing retries."""
+"""Deterministic Blender subprocess execution with per-attempt artifact management."""
 
 import asyncio
 from dataclasses import dataclass, field
@@ -24,7 +24,7 @@ class ExecutionAttempt:
     scratch_dir: Path
     result: Optional[BlenderJobResult] = None
     stack_trace: Optional[str] = None
-    strategy: str = "initial"  # "initial", "repair", "safety_net"
+    strategy: str = "deterministic"
     duration_seconds: float = 0.0
 
 
@@ -45,7 +45,12 @@ class SandboxResult:
 
 
 class SelfHealingSandbox:
-    """Executes one deterministic scene script in an isolated attempt directory."""
+    """Executes trusted compiler output in a temporary attempt directory.
+
+    The directory separates intermediate artifacts and the Blender process is
+    time-limited, but this class is not a security or filesystem isolation
+    boundary.
+    """
 
     def __init__(
         self,
@@ -74,7 +79,7 @@ class SelfHealingSandbox:
             session_id: Session identifier.
             session_dir: Root session directory.
             initial_code: Initial Python script to execute.
-            decomposition: Structured decomposition specification for fallback/repair.
+            decomposition: Structured decomposition specification for compilation fallback.
             timeout_seconds: Max seconds to allow Blender process per attempt.
             final_model_dest: Path to copy successfully generated GLB model.
             final_blend_dest: Path to copy successfully generated .blend file.

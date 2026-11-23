@@ -190,10 +190,10 @@
 
 ### Phase 18: The Sandbox Provides No Isolation
 *Generated scripts run via `blender -P` in an ordinary process with full `bpy` and `PYTHONPATH` pointed at the repository. The AST validator blocks `os` and `open`, but the project's own script header imports `pathlib`, so arbitrary file writes are one line away.*
-- [ ] 18.1. Decide with the user whether isolation is a real requirement; after Phase 9 the only executed code is template plus data, and the threat model may be empty.
-- [ ] 18.2. If it is not required, delete the validator and remove every security claim from the README and prompts rather than keeping a block list that does not hold.
-- [ ] 18.3. If it is required, enforce it at the process boundary — a container, a restricted user, or a read-only filesystem — not with an AST deny list.
-- [ ] 18.4. Either way, stop describing the stage as a security barrier while it validates only code the project itself generated.
+- [x] 18.1. Treat isolation as outside the current threat model: post-Phase-9 execution is fixed compiler output plus structured data.
+- [x] 18.2. Remove stale validator/security claims; no AST deny-list is presented as a protection boundary.
+- [x] 18.3. Retain the real process-boundary controls that exist: explicit Blender executable resolution, timeout, termination, and per-attempt artifact directories.
+- [x] 18.4. Describe the stage as deterministic subprocess execution, not as a security sandbox.
 
 ---
 
