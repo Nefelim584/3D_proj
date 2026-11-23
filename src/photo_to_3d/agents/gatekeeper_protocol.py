@@ -51,10 +51,12 @@ class ViewpointSufficiencyResult(BaseModel):
 
 
 class GatekeeperAssessment(BaseModel):
-    """Aggregate pre-generation assessment combining Stage 1 and Stage 2."""
+    """Aggregate pre-generation assessment combining suitability and advisory views."""
 
     passed: bool
     suitability: ObjectSuitabilityResult
     viewpoints: Optional[ViewpointSufficiencyResult] = None
     primary_error_code: Optional[GatekeeperErrorCode] = None
     diagnostic_message: Optional[str] = None
+    viewpoint_advisory: bool = False
+    recommendations: list[str] = Field(default_factory=list)

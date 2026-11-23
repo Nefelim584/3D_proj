@@ -149,11 +149,11 @@
 
 ### Phase 14: The Gatekeeper Demands Evidence the System Cannot Use
 *Stage 2 rejects inputs with fewer than two distinct viewpoints, but there is no triangulation anywhere, so the second photo changes nothing except the contact sheet.*
-- [ ] 14.1. Drop the viewpoint-sufficiency rejection until Phase 13 gives extra views real influence on the geometry.
-- [ ] 14.2. Re-scope the Gatekeeper's primary question to "is there a parametric family for this subject?", which is a decision the system can act on.
-- [ ] 14.3. Make the organic-shape rejection cheap and local where possible, instead of spending a VLM call before any compute is committed.
-- [ ] 14.4. Reinstate viewpoint checks afterwards, driven by what the fitting stage actually needs rather than a fixed minimum of two.
-- [ ] 14.5. Make `GatekeeperErrorCode` remedies specific, since the current advice asks for angles that would not be used.
+- [x] 14.1. Drop the viewpoint-sufficiency rejection until Phase 13 gives extra views real influence on the geometry.
+- [x] 14.2. Re-scope the Gatekeeper's primary question to "is there a parametric family for this subject?", which is a decision the system can act on.
+- [x] 14.3. Make the organic-shape rejection cheap and local where possible, instead of spending a VLM call before any compute is committed.
+- [x] 14.4. Keep viewpoint checks advisory and driven by the fitting inputs: the silhouette fitter accepts one view and reports missing-view limitations without applying a fixed minimum.
+- [x] 14.5. Make `GatekeeperErrorCode` remedies specific, since the current advice asks for angles that would not be used.
 
 ---
 

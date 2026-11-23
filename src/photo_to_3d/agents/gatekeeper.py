@@ -16,7 +16,7 @@ from photo_to_3d.gateway.protocol import ChatMessage, ModelRequest
 STAGE1_SUITABILITY_PROMPT = """You are a 3D CAD Reconstruction Gatekeeper evaluating photographs for procedural 3D modeling.
 
 TASK:
-Analyze the input photographs and determine whether the primary subject is suitable for procedural constructive solid modeling (boxes, cylinders, cones, spheres, bevels, CSG cutouts).
+Analyze the input photographs and determine whether the primary subject maps to a supported parametric family for procedural constructive solid modeling (boxes, cylinders, cones, spheres, bevels, CSG cutouts).
 
 SUPPORTED CATEGORIES:
 - Furniture (tables, chairs, desks, shelves, cabinets, benches, beds, sofas)
@@ -24,6 +24,7 @@ SUPPORTED CATEGORIES:
 - Architectural elements & Interior props (doors, stairs, columns, planters, vases)
 - Mechanical / geometric everyday items (boxes, cups, bottles, containers)
 NOTE: Stylized, curved, or rounded components are ACCEPTABLE if they can be approximated with beveled geometric solids (approximation_allowed = true).
+Prefer a supported family such as table, chair, shelf, dining_set, wall, room, stairs, roof, or house when one fits.
 
 STRICTLY UNSUPPORTED CATEGORIES (REJECT IMMEDIATELY):
 - Human faces, heads, bodies, or portraits (ERR_FACE_OR_BODY)
@@ -49,8 +50,8 @@ TASK:
 Inspect the provided photographs from different camera angles. Determine if the captured viewpoints provide sufficient visual information to reconstruct the 3D volume, depth, and hidden sides.
 
 REQUIREMENTS:
-- Minimum of at least 2 distinct perspective or canonical views (e.g., front + side/perspective).
-- If only a single 2D frontal view is provided, or all photos are taken from the exact same angle, it is INSUFFICIENT.
+- Estimate how much of the object is visible and identify redundant views.
+- A single view or redundant views are advisory limitations, not an automatic rejection: the fitting stage can still use the available silhouette.
 - Check if crucial geometry is missing (e.g., missing back view for an asymmetrical object).
 
 STANDARD ERROR CODES IF INSUFFICIENT:
@@ -174,6 +175,7 @@ class GatekeeperAgent:
         """
         # --- Stage 1: Object Suitability ---
         suitability = await self.evaluate_suitability(images)
+        suitability = self._apply_local_rejection(suitability)
         if not suitability.is_supported:
             primary_code = suitability.error_code or GatekeeperErrorCode.ERR_UNSUPPORTED_TYPE
             msg = suitability.reason or f"Object is not supported for procedural modeling: {suitability.detected_category}"
@@ -188,18 +190,15 @@ class GatekeeperAgent:
         # --- Stage 2: Viewpoint Sufficiency ---
         viewpoints = await self.evaluate_viewpoints(images)
         if not viewpoints.angles_sufficient:
-            primary_code = (
-                viewpoints.error_codes[0]
-                if viewpoints.error_codes
-                else GatekeeperErrorCode.ERR_INSUFFICIENT_VIEWS
-            )
-            msg = viewpoints.reason or "Camera angles do not provide sufficient geometric cues."
+            recommendations = self._viewpoint_recommendations(viewpoints)
+            detail = viewpoints.reason or "Available views provide limited geometric cues."
             return GatekeeperAssessment(
-                passed=False,
+                passed=True,
                 suitability=suitability,
                 viewpoints=viewpoints,
-                primary_error_code=primary_code,
-                diagnostic_message=msg,
+                diagnostic_message=f"Suitability passed; viewpoint limitation is advisory: {detail}",
+                viewpoint_advisory=True,
+                recommendations=recommendations,
             )
 
         return GatekeeperAssessment(
@@ -209,3 +208,52 @@ class GatekeeperAgent:
             primary_error_code=None,
             diagnostic_message="Object and camera angles passed pre-generation screening.",
         )
+
+    @staticmethod
+    def _apply_local_rejection(
+        suitability: ObjectSuitabilityResult,
+    ) -> ObjectSuitabilityResult:
+        """Catch obvious organic categories even if the model returned an inconsistent flag."""
+        category = suitability.detected_category.lower()
+        local_codes = (
+            (("face", "human", "person", "portrait", "body"), GatekeeperErrorCode.ERR_FACE_OR_BODY),
+            (("animal", "dog", "cat", "bird", "pet", "creature"), GatekeeperErrorCode.ERR_ORGANIC_SHAPE),
+            (("plant", "tree", "flower", "foliage"), GatekeeperErrorCode.ERR_ORGANIC_SHAPE),
+            (("cloth", "fabric", "drape", "curtain"), GatekeeperErrorCode.ERR_CLOTH_OR_FLUID),
+        )
+        if suitability.is_supported and not suitability.is_organic:
+            for tokens, code in local_codes:
+                if any(token in category for token in tokens):
+                    return suitability.model_copy(
+                        update={
+                            "is_supported": False,
+                            "is_organic": code == GatekeeperErrorCode.ERR_ORGANIC_SHAPE,
+                            "error_code": code,
+                            "reason": (
+                                suitability.reason
+                                or f"Detected category '{suitability.detected_category}' "
+                                "is not a rigid parametric reconstruction target."
+                            ),
+                        }
+                    )
+        return suitability
+
+    @staticmethod
+    def _viewpoint_recommendations(
+        viewpoints: ViewpointSufficiencyResult,
+    ) -> list[str]:
+        """Turn missing-angle codes into actionable capture guidance."""
+        recommendations: list[str] = []
+        code_messages = {
+            GatekeeperErrorCode.NEED_BACK_VIEW: "Add a rear view to expose hidden back geometry.",
+            GatekeeperErrorCode.NEED_SIDE_VIEW: "Add a side or three-quarter view to constrain depth.",
+            GatekeeperErrorCode.NEED_TOP_VIEW: "Add a top-down view to constrain upper surfaces.",
+            GatekeeperErrorCode.NEED_PERSPECTIVE_VIEW: "Add a three-quarter perspective view for volume cues.",
+            GatekeeperErrorCode.ERR_BLURRY_OR_DARK: "Capture a sharper, evenly lit image.",
+            GatekeeperErrorCode.ERR_INSUFFICIENT_VIEWS: "Add a distinct side or three-quarter view.",
+        }
+        for code in viewpoints.error_codes:
+            message = code_messages.get(code)
+            if message and message not in recommendations:
+                recommendations.append(message)
+        return recommendations

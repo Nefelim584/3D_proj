@@ -179,6 +179,36 @@ class TestTwoStageGatekeeperFlow:
         assert assessment.viewpoints is not None and assessment.viewpoints.angles_sufficient is True
         assert len(provider.call_history) == 2  # Exactly 2 calls made!
 
+    def test_insufficient_views_are_advisory_after_suitability_passes(self, dummy_images):
+        resp_stage1 = json.dumps({
+            "is_supported": True,
+            "detected_category": "furniture/table",
+        })
+        resp_stage2 = json.dumps({
+            "angles_sufficient": False,
+            "error_codes": ["ERR_INSUFFICIENT_VIEWS", "NEED_SIDE_VIEW"],
+            "reason": "Only a frontal view was provided.",
+        })
+        provider = SequentialMockProvider([resp_stage1, resp_stage2])
+        assessment = asyncio.run(GatekeeperAgent(provider=provider).assess(dummy_images))
+
+        assert assessment.passed is True
+        assert assessment.viewpoint_advisory is True
+        assert any("side" in recommendation for recommendation in assessment.recommendations)
+
+    def test_local_category_guard_rejects_obvious_organic_subject(self, dummy_images):
+        response = json.dumps({
+            "is_supported": True,
+            "detected_category": "organic/dog",
+            "is_organic": False,
+        })
+        assessment = asyncio.run(
+            GatekeeperAgent(provider=SequentialMockProvider([response])).assess(dummy_images)
+        )
+
+        assert assessment.passed is False
+        assert assessment.primary_error_code == GatekeeperErrorCode.ERR_ORGANIC_SHAPE
+
 
 class TestPipelineGatekeeperStage:
     def test_pipeline_rejection_halts_gracefully(self, tmp_path):
