@@ -180,11 +180,11 @@
 
 ### Phase 17: Configuration and Credentials Are Disconnected
 *`doctor` reports readiness based on environment variables the pipeline never reads.*
-- [ ] 17.1. Reconcile credential lookup: `cli/doctor.py` checks `OPENAI_API_KEY` / `GEMINI_API_KEY` / `ANTHROPIC_API_KEY`, while `AppConfig.from_env()` reads only `PHOTO3D_API_KEY`.
-- [ ] 17.2. Make `doctor` validate the configuration the pipeline will actually construct, not a parallel guess at it.
-- [ ] 17.3. Fail clearly when a cloud provider is selected without a resolvable key, instead of building a provider with `api_key=None`.
-- [ ] 17.4. Have `doctor` probe the configured provider and the requested model names, rather than only checking that the Ollama server answers.
-- [ ] 17.5. Document the full environment variable surface in the README, which currently names variables that have no effect.
+- [x] 17.1. Reconcile credential lookup: provider-specific keys and `PHOTO3D_API_KEY` now feed the same `AppConfig` path used by the pipeline.
+- [x] 17.2. Make `doctor` validate the configuration the pipeline will actually construct, not a parallel guess at it.
+- [x] 17.3. Fail clearly when a cloud provider is selected without a resolvable key, instead of building a provider with `api_key=None`.
+- [x] 17.4. Have `doctor` probe the configured provider and requested model availability, rather than only checking an unrelated service.
+- [x] 17.5. Document the full environment variable surface in the README.
 
 ---
 

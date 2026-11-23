@@ -107,6 +107,23 @@ photo-to-3d doctor
 OVERALL STATUS: READY
 ```
 
+### Supported environment variables
+
+| Variable | Purpose |
+|---|---|
+| `PHOTO3D_MODEL_PROVIDER` | `local`/`ollama`, `openai`, `gemini`, or `mock` |
+| `PHOTO3D_API_KEY` | Explicit API key override for the selected cloud provider |
+| `OPENAI_API_KEY` / `GEMINI_API_KEY` | Provider-specific cloud credentials |
+| `PHOTO3D_BASE_URL` | OpenAI-compatible or local gateway base URL |
+| `PHOTO3D_VISION_MODEL` / `PHOTO3D_CODER_MODEL` | Requested model identifiers |
+| `OLLAMA_HOST` | Ollama server used by the doctor and local gateway |
+| `PHOTO3D_BLENDER` / `SHAPEFORGE_BLENDER` / `BLENDER_PATH` | Blender executable override |
+| `PHOTO3D_STORAGE_DIR` | Session output directory |
+
+`photo-to-3d doctor` checks the provider selected by `PHOTO3D_MODEL_PROVIDER`,
+including credentials and gateway/model availability; it does not treat an
+unselected provider's key as pipeline readiness.
+
 ### 3. Reconstruct a 3D Model
 
 ```bash

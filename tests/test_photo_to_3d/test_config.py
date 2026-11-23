@@ -75,3 +75,14 @@ def test_config_from_env(monkeypatch, tmp_path):
     assert config.models.vision_model == "gpt-4o"
     assert config.models.coder_model == "gpt-4o"
     assert config.models.api_key == "sk-secret-test-key"
+
+
+def test_config_uses_provider_specific_key(monkeypatch):
+    monkeypatch.delenv("PHOTO3D_API_KEY", raising=False)
+    monkeypatch.setenv("PHOTO3D_MODEL_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+
+    config = AppConfig.from_env()
+
+    assert config.models.api_key == "gemini-test-key"
+    assert config.models.requires_api_key() is True

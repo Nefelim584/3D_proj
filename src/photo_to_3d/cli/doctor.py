@@ -141,71 +141,117 @@ class EnvironmentDoctor:
     @classmethod
     def check_ai_gateways(cls, config: Optional[AppConfig] = None) -> list[DiagnosticItem]:
         results: list[DiagnosticItem] = []
+        config = config or AppConfig.from_env()
+        provider = config.models.provider.lower().strip()
 
-        # 1. Local Ollama check
-        ollama_url = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-        if not ollama_url.startswith("http"):
-            ollama_url = f"http://{ollama_url}"
-        try:
-            with httpx.Client(timeout=1.0) as client:
-                resp = client.get(f"{ollama_url}/api/version")
-                if resp.status_code == 200:
-                    ver_data = resp.json().get("version", "running")
+        if provider in {"local", "ollama"}:
+            ollama_url = config.models.base_url or os.environ.get(
+                "OLLAMA_HOST", "http://localhost:11434"
+            )
+            ollama_url = ollama_url.removesuffix("/v1").rstrip("/")
+            try:
+                with httpx.Client(timeout=1.0) as client:
+                    version = client.get(f"{ollama_url}/api/version")
+                    tags = client.get(f"{ollama_url}/api/tags")
+                if version.status_code == 200 and tags.status_code == 200:
+                    names = {
+                        item.get("name")
+                        for item in tags.json().get("models", [])
+                        if item.get("name")
+                    }
+                    requested = {config.models.vision_model, config.models.coder_model}
+                    missing = sorted(requested - names) if names else sorted(requested)
+                    status = CheckStatus.WARNING if missing else CheckStatus.PASSED
                     results.append(
                         DiagnosticItem(
-                            name="Local Ollama Gateway",
+                            name="Configured AI Gateway",
                             category="AI Models",
-                            status=CheckStatus.PASSED,
-                            message=f"Ollama server reachable at {ollama_url} (v{ver_data})",
+                            status=status,
+                            message=(
+                                f"Ollama reachable at {ollama_url}; "
+                                f"requested models: {config.models.vision_model}, {config.models.coder_model}"
+                            ),
+                            remedy=(
+                                f"Pull missing Ollama models: {', '.join(missing)}."
+                                if missing
+                                else None
+                            ),
                         )
                     )
                 else:
+                    raise RuntimeError(
+                        f"version={version.status_code}, tags={tags.status_code}"
+                    )
+            except Exception as exc:
+                results.append(
+                    DiagnosticItem(
+                        name="Configured AI Gateway",
+                        category="AI Models",
+                        status=CheckStatus.WARNING,
+                        message=f"Ollama gateway check failed: {exc}",
+                        remedy="Run 'ollama serve' and pull the configured vision/coder models.",
+                    )
+                )
+        elif provider in {"openai", "gemini"}:
+            if not config.models.api_key:
+                results.append(
+                    DiagnosticItem(
+                        name="Configured AI Gateway",
+                        category="AI Models",
+                        status=CheckStatus.FAILED,
+                        message=f"Provider '{provider}' has no API key.",
+                        remedy=(
+                            "Set OPENAI_API_KEY or GEMINI_API_KEY, or use PHOTO3D_API_KEY."
+                        ),
+                    )
+                )
+            else:
+                try:
+                    with httpx.Client(timeout=3.0) as client:
+                        if provider == "openai":
+                            base_url = (
+                                config.models.base_url or "https://api.openai.com/v1"
+                            ).rstrip("/")
+                            response = client.get(
+                                f"{base_url}/models",
+                                headers={"Authorization": f"Bearer {config.models.api_key}"},
+                            )
+                        else:
+                            response = client.get(
+                                "https://generativelanguage.googleapis.com/v1beta/models",
+                                params={"key": config.models.api_key},
+                            )
+                    if response.status_code >= 400:
+                        raise RuntimeError(f"provider returned HTTP {response.status_code}")
                     results.append(
                         DiagnosticItem(
-                            name="Local Ollama Gateway",
+                            name="Configured AI Gateway",
                             category="AI Models",
-                            status=CheckStatus.WARNING,
-                            message=f"Ollama responded with HTTP {resp.status_code} at {ollama_url}",
+                            status=CheckStatus.PASSED,
+                            message=(
+                                f"Provider '{provider}' reachable; requested models: "
+                                f"{config.models.vision_model}, {config.models.coder_model}."
+                            ),
                         )
                     )
-        except Exception:
-            results.append(
-                DiagnosticItem(
-                    name="Local Ollama Gateway",
-                    category="AI Models",
-                    status=CheckStatus.WARNING,
-                    message=f"Local Ollama server not responding at {ollama_url}",
-                    remedy="Run 'ollama serve' if you intend to use local offline vision/coding models.",
-                )
-            )
-
-        # 2. Cloud API Keys
-        openai_key = os.environ.get("OPENAI_API_KEY")
-        gemini_key = os.environ.get("GEMINI_API_KEY")
-
-        cloud_configured = []
-        if openai_key:
-            cloud_configured.append("OpenAI")
-        if gemini_key:
-            cloud_configured.append("Gemini")
-
-        if cloud_configured:
-            results.append(
-                DiagnosticItem(
-                    name="Cloud AI Providers",
-                    category="AI Models",
-                    status=CheckStatus.PASSED,
-                    message=f"Configured API keys: {', '.join(cloud_configured)}",
-                )
-            )
+                except Exception as exc:
+                    results.append(
+                        DiagnosticItem(
+                            name="Configured AI Gateway",
+                            category="AI Models",
+                            status=CheckStatus.WARNING,
+                            message=f"Provider '{provider}' credential probe failed: {exc}",
+                            remedy="Verify the API key, endpoint, and requested model identifiers.",
+                        )
+                    )
         else:
             results.append(
                 DiagnosticItem(
-                    name="Cloud AI Providers",
+                    name="Configured AI Gateway",
                     category="AI Models",
-                    status=CheckStatus.WARNING,
-                    message="No cloud API keys detected in environment (OPENAI_API_KEY, GEMINI_API_KEY)",
-                    remedy="Export OPENAI_API_KEY or GEMINI_API_KEY if using cloud AI providers.",
+                    status=CheckStatus.PASSED if provider == "mock" else CheckStatus.FAILED,
+                    message=f"Configured provider: {provider}",
+                    remedy="Choose local, ollama, openai, gemini, or mock.",
                 )
             )
 

@@ -51,6 +51,10 @@ class ModelGatewayFactory:
             )
 
         elif provider_type == "openai":
+            if not config.api_key:
+                raise ValueError(
+                    "Model provider 'openai' requires OPENAI_API_KEY or PHOTO3D_API_KEY."
+                )
             base_url = config.base_url or "https://api.openai.com/v1"
             return OpenAICompatibleProvider(
                 name="OpenAI",
@@ -67,10 +71,7 @@ class ModelGatewayFactory:
             return MockModelProvider()
 
         else:
-            # Fallback to custom OpenAI-compatible endpoint
-            base_url = config.base_url or "http://localhost:11434/v1"
-            return OpenAICompatibleProvider(
-                name=f"Custom_{provider_type}",
-                base_url=base_url,
-                api_key=config.api_key,
+            raise ValueError(
+                f"Unsupported model provider '{config.provider}'. "
+                "Choose local, ollama, llamacpp, openai, gemini, or mock."
             )

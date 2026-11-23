@@ -180,3 +180,11 @@ class TestModelGatewayFactory:
         req = ModelRequest(messages=[ChatMessage(role="user", content="test")], model="mock")
         res = provider.generate_sync(req)
         assert res.content == '{"valid": true}'
+
+    def test_factory_rejects_openai_without_credentials(self):
+        with pytest.raises(ValueError, match="requires OPENAI_API_KEY"):
+            ModelGatewayFactory.create(ModelGatewayConfig(provider="openai"))
+
+    def test_factory_rejects_unknown_provider(self):
+        with pytest.raises(ValueError, match="Unsupported model provider"):
+            ModelGatewayFactory.create(ModelGatewayConfig(provider="unknown"))

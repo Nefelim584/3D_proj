@@ -74,6 +74,10 @@ class ModelGatewayConfig(BaseModel):
     base_url: Optional[str] = None
     timeout_seconds: int = Field(default=60, gt=0)
 
+    def requires_api_key(self) -> bool:
+        """Return whether the selected provider needs a credential."""
+        return self.provider.lower().strip() in {"openai", "gemini"}
+
 
 class SessionPaths(BaseModel):
     """Encapsulates all standard file paths for a single execution session."""
@@ -139,7 +143,16 @@ class AppConfig(BaseModel):
         provider = os.environ.get("PHOTO3D_MODEL_PROVIDER", "local")
         vision_model = os.environ.get("PHOTO3D_VISION_MODEL", "qwen2-vl:7b")
         coder_model = os.environ.get("PHOTO3D_CODER_MODEL", "qwen2.5-coder:7b")
-        api_key = os.environ.get("PHOTO3D_API_KEY")
+        api_key = (
+            os.environ.get("PHOTO3D_API_KEY")
+            or (
+                os.environ.get("OPENAI_API_KEY")
+                if provider.lower().strip() == "openai"
+                else os.environ.get("GEMINI_API_KEY")
+                if provider.lower().strip() == "gemini"
+                else None
+            )
+        )
         base_url = os.environ.get("PHOTO3D_BASE_URL")
 
         return cls(
