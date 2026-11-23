@@ -1,7 +1,7 @@
 [project]
 name = "shapeforge"
 version = "0.1.0"
-description = "AI Photo-to-3D Studio and parametric 3D scene generation"
+description = "ShapeForge parametric scenes and AI Photo-to-3D Studio"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

@@ -174,6 +174,10 @@ Every build session automatically generates a self-contained, interactive HTML d
 
 The studio combines three model-driven stages with deterministic compilation and execution:
 
+ShapeForge is the canonical scene-construction package. Its Blender add-on remains
+supported for measurement-driven authoring; `photo_to_3d.dsl` is now a compatibility
+import surface for existing integrations and generated scenes.
+
 1. **🛡️ Gatekeeper Agent (`GatekeeperStage`)**  
    Pre-generation feasibility filter. Evaluates input photos for viewpoint sufficiency and detects unsupported organic/fluid geometries (e.g. human faces, animals) before invoking compute resources.
 
@@ -181,7 +185,7 @@ The studio combines three model-driven stages with deterministic compilation and
    Spatial reasoning model. First classifies the subject into a supported typed family (table, chair, shelf, architectural elements, and more), then fills that family's generated parameter schema. Unsupported categories use the explicit generic primitive fallback with lower confidence.
 
 3. **🧩 Deterministic Compiler (`CoderStage`)**
-   Validates family constraints, repairs bounded parameter violations, and translates the resulting decomposition into a fixed Python template powered by the internal `SceneBuilder` DSL. No LLM-generated Python is executed.
+   Validates family constraints, repairs bounded parameter violations, and translates the resulting decomposition into a fixed Python template powered by ShapeForge's canonical `SceneBuilder` boundary. No LLM-generated Python is executed. The legacy `photo_to_3d.dsl` import remains a compatibility shim during migration.
 
 4. **⚙️ Blender Execution (`SandboxStage`)**
    Executes the deterministic script once in a temporary attempt directory and reports Blender failures explicitly; identical scripts are not retried through an LLM repair loop.

@@ -159,11 +159,11 @@
 
 ### Phase 15: Two Unrelated Packages Solve the Same Problem
 *`shapeforge` and `photo_to_3d` share zero imports, yet both build Blender scenes from primitives. `pyproject.toml` is named for one; the README documents only the other.*
-- [ ] 15.1. Decide with the user which scene-construction layer survives; `shapeforge.Structure` is the stronger base for Phase 10.
-- [ ] 15.2. Port whatever is uniquely valuable from `photo_to_3d.dsl.SceneBuilder` (safe bevel clamping, CSG cutter lifecycle) into the surviving layer.
-- [ ] 15.3. Delete the losing package along with its tests, rather than leaving it to rot.
-- [ ] 15.4. Rename the distribution and reconcile `[project.scripts]`, which currently exposes two unrelated entry points.
-- [ ] 15.5. Decide whether the Blender add-on in `shapeforge/blender/addon.py` is still in scope, and remove or document it.
+- [x] 15.1. Decide with the user which scene-construction layer survives; ShapeForge is now the canonical boundary.
+- [x] 15.2. Port whatever is uniquely valuable from `photo_to_3d.dsl.SceneBuilder` (safe bevel clamping, CSG cutter lifecycle) into the surviving layer.
+- [x] 15.3. Replace the losing package implementation with compatibility wrappers, preserving existing imports while preventing a second implementation from diverging.
+- [x] 15.4. Reconcile the distribution description and `[project.scripts]`: ShapeForge remains the distribution and CLI, while `photo-to-3d` is the studio entry point.
+- [x] 15.5. Keep the Blender add-on in scope and document it as the measurement-driven ShapeForge authoring interface.
 
 ---
 

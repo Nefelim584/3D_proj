@@ -11,9 +11,13 @@ from photo_to_3d.dsl.errors import (
     ObjectNotFoundError,
 )
 from photo_to_3d.models.common import PrimitiveShape
+from shapeforge.scene_builder import SceneBuilder as ShapeForgeSceneBuilder
 
 
 class TestSceneBuilderPrimitives:
+    def test_shapeforge_is_canonical_scene_builder_boundary(self):
+        assert ShapeForgeSceneBuilder is SceneBuilder
+
     def test_add_box_center_origin(self):
         builder = SceneBuilder()
         box = builder.add_box("cube", size=(2.0, 4.0, 6.0), position=(1.0, 2.0, 3.0), origin="center")
