@@ -182,15 +182,12 @@ class EnvironmentDoctor:
         # 2. Cloud API Keys
         openai_key = os.environ.get("OPENAI_API_KEY")
         gemini_key = os.environ.get("GEMINI_API_KEY")
-        anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
 
         cloud_configured = []
         if openai_key:
             cloud_configured.append("OpenAI")
         if gemini_key:
             cloud_configured.append("Gemini")
-        if anthropic_key:
-            cloud_configured.append("Anthropic")
 
         if cloud_configured:
             results.append(

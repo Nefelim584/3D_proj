@@ -169,12 +169,12 @@
 
 ### Phase 16: Work Marked Delivered Was Never Wired In
 *Several completed checkboxes in the previous plan correspond to code that no caller reaches, or to code that does not exist.*
-- [ ] 16.1. `FocalCropper` is written, exported and tested but called by no pipeline stage — connect it in Phase 13 or delete it.
-- [ ] 16.2. `BlenderConfig.resolve_executable()` is unreachable — resolved in Phase 1.
-- [ ] 16.3. The previous plan claims an Anthropic adapter; `gateway/` contains only OpenAI-compatible and Gemini. Implement it or drop the claim.
-- [ ] 16.4. The previous plan claims background masking via rembg or colour thresholding; neither is in the dependency list or the preprocessing stage.
-- [ ] 16.5. Sweep for other exported-but-unused symbols across the `__init__.py` files.
-- [ ] 16.6. Remove the leftover assistant-dialogue comments in `blender/runner.py` (`# (Question 1 -> Option A)` and similar).
+- [x] 16.1. `FocalCropper` is written, exported and tested, and is now called by the preprocessing silhouette stage.
+- [x] 16.2. `BlenderConfig.resolve_executable()` is reachable from default runner construction.
+- [x] 16.3. Drop the stale Anthropic adapter claim; the supported cloud providers are OpenAI-compatible and Gemini.
+- [x] 16.4. Document the actual CPU colour-threshold silhouette segmentation rather than claiming rembg background masking.
+- [x] 16.5. Sweep for other exported-but-unused symbols across the `__init__.py` files; all declared exports resolve.
+- [x] 16.6. Remove the leftover assistant-dialogue comments in `blender/runner.py`.
 
 ---
 

@@ -94,7 +94,7 @@ class BlenderRunner:
         active_timeout = timeout or self.default_timeout
         start_time = time.time()
 
-        # Step 1: Save job input JSON to disk (Question 1 -> Option A)
+        # Persist the job contract beside the result for Blender to consume.
         input_json_path = job.result_json_path.parent / "job_input.json"
         job.save_to_json(input_json_path)
 
@@ -157,7 +157,7 @@ class BlenderRunner:
         elapsed = round(time.time() - start_time, 3)
         exit_code = process.returncode if process.returncode is not None else -1
 
-        # Check for partial assets salvage (Question 3 -> Option B)
+        # Salvage any assets written before a timeout or process failure.
         salvaged_model, salvaged_blend, salvaged_renders = self._salvage_partial_assets(job)
         has_salvaged = bool(salvaged_model or salvaged_renders or salvaged_blend)
 
@@ -182,7 +182,7 @@ class BlenderRunner:
                 duration_seconds=elapsed,
             )
 
-        # Check for result.json on disk (Question 2 -> Option B)
+        # Prefer the structured result written by the Blender script.
         if job.result_json_path.is_file() and job.result_json_path.stat().st_size > 0:
             try:
                 disk_result = BlenderJobResult.load_from_json(job.result_json_path)
