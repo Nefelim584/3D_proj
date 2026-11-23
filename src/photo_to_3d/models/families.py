@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import MISSING
+import re
 from typing import Any
 
 from shapeforge import REGISTRY, Structure, StructureError, create
@@ -16,7 +17,7 @@ from photo_to_3d.models.decomposition import (
     ObjectDecomposition,
     ParametricFamily,
 )
-from photo_to_3d.models.scale import ScaleSource, ScaleSpec
+from photo_to_3d.models.scale import ScaleSource, ScaleSpec, resolve_scale
 
 
 FAMILY_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -183,11 +184,15 @@ def decomposition_from_family(
     family: str,
     parameters: dict[str, Any],
     confidence: float = 1.0,
+    reference_dimension_m: float | None = None,
+    reference_axis: str = "height",
+    focal_length_mm: float | None = None,
+    subject_distance_m: float | None = None,
 ) -> ObjectDecomposition:
     """Build the generic compiler input from a validated ShapeForge family."""
     structure, normalized, repaired = instantiate_family(family, parameters)
     components: list[ComponentSpec] = []
-    for part, transforms in structure.build().walk():
+    for part_index, (part, transforms) in enumerate(structure.build().walk(), start=1):
         vertices = list(part.mesh.vertices)
         for transform in reversed(transforms):
             vertices = [transform.apply(vertex) for vertex in vertices]
@@ -196,9 +201,11 @@ def decomposition_from_family(
         maximum = (max(xs), max(ys), max(zs))
         dimensions = tuple(maximum[index] - minimum[index] for index in range(3))
         position = tuple((minimum[index] + maximum[index]) / 2 for index in range(3))
+        base_name = re.sub(r"[^a-z0-9]+", "_", part.name.lower()).strip("_") or "part"
+        unique_name = f"{base_name}_{part_index}"
         components.append(
             ComponentSpec(
-                name=part.name.replace(" ", "_"),
+                name=unique_name,
                 shape=PrimitiveShape.BOX,
                 dimensions=dimensions,
                 position=position,
@@ -212,6 +219,42 @@ def decomposition_from_family(
         depth=bounds[1][1] - bounds[0][1],
         height=bounds[1][2] - bounds[0][2],
     )
+    scale = resolve_scale(
+        family,
+        width=bbox.width,
+        depth=bbox.depth,
+        height=bbox.height,
+        reference_dimension_m=reference_dimension_m,
+        reference_axis=reference_axis,
+        focal_length_mm=focal_length_mm,
+        subject_distance_m=subject_distance_m,
+    )
+    if scale.meters_per_unit is not None and scale.source in {
+        ScaleSource.USER_PROVIDED,
+        ScaleSource.EXIF_ESTIMATE,
+    }:
+        for component in components:
+            component.dimensions = tuple(
+                value * scale.meters_per_unit for value in component.dimensions
+            )
+            component.position = tuple(
+                value * scale.meters_per_unit for value in component.position
+            )
+        bbox = BoundingBox(
+            width=bbox.width * scale.meters_per_unit,
+            depth=bbox.depth * scale.meters_per_unit,
+            height=bbox.height * scale.meters_per_unit,
+        )
+    if (
+        reference_dimension_m is None
+        and focal_length_mm is None
+        and subject_distance_m is None
+    ):
+        scale = ScaleSpec(
+            source=ScaleSource.FAMILY_PARAMETERS,
+            meters_per_unit=1.0,
+            evidence="ShapeForge family parameters are metric.",
+        )
     return ObjectDecomposition(
         category=f"family/{family}",
         description=type(structure).__name__,
@@ -229,9 +272,5 @@ def decomposition_from_family(
             confidence=confidence,
             repaired=repaired,
         ),
-        scale=ScaleSpec(
-            source=ScaleSource.FAMILY_PARAMETERS,
-            meters_per_unit=1.0,
-            evidence="ShapeForge family parameters are metric.",
-        ),
+        scale=scale,
     )

@@ -1,82 +1,75 @@
 """Node representations and spatial element structures for the SceneBuilder DSL."""
 
 import math
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field
-
-from photo_to_3d.blender.bbox import BoundingBox3D
-from photo_to_3d.models.common import PrimitiveShape
+from shapeforge.bbox import BoundingBox3D
+from shapeforge.primitives import PrimitiveShape
 
 
 class OriginMode(str, Enum):
-    """Specifies the local origin alignment of a primitive."""
     CENTER = "center"
     BOTTOM = "bottom"
 
 
 class BooleanOperationType(str, Enum):
-    """Supported Constructive Solid Geometry (CSG) operations."""
     DIFFERENCE = "difference"
     UNION = "union"
     INTERSECT = "intersect"
 
 
-class BevelModifierSpec(BaseModel):
-    """Specification for chamfering/filleting edges safely."""
-
-    requested_radius: float = Field(gt=0.0)
-    effective_radius: float = Field(gt=0.0)
-    segments: int = Field(default=3, ge=1, le=16)
+@dataclass
+class BevelModifierSpec:
+    requested_radius: float
+    effective_radius: float
+    segments: int = 3
     clamped: bool = False
 
     @classmethod
     def create_safe(
-        cls, requested_radius: float, dimensions: tuple[float, float, float], segments: int = 3
+        cls,
+        requested_radius: float,
+        dimensions: tuple[float, float, float],
+        segments: int = 3,
     ) -> "BevelModifierSpec":
-        """Calculates safe bevel radius to prevent mesh self-intersection and inverted normals."""
-        # Maximum radius is 95% of half the minimum dimension
         min_dim = min(dimensions)
         max_safe_radius = max(0.0001, (min_dim / 2.0) * 0.95)
-
         clamped = requested_radius > max_safe_radius
-        effective_r = min(requested_radius, max_safe_radius)
         return cls(
             requested_radius=requested_radius,
-            effective_radius=effective_r,
+            effective_radius=min(requested_radius, max_safe_radius),
             segments=segments,
             clamped=clamped,
         )
 
 
-class BooleanModifierSpec(BaseModel):
-    """Specification for boolean cutout or union operations."""
-
+@dataclass
+class BooleanModifierSpec:
     operation: BooleanOperationType = BooleanOperationType.DIFFERENCE
-    cutter_name: str
+    cutter_name: str = ""
     delete_cutter: bool = True
 
 
-class GeometryNode(BaseModel):
-    """In-memory representation of a single geometric element in the scene."""
-
+@dataclass
+class GeometryNode:
     name: str
     shape: PrimitiveShape
     size: tuple[float, float, float]
     position: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)  # Euler angles in degrees
+    rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
     scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     origin: OriginMode = OriginMode.CENTER
     parent: Optional[str] = None
-    children: list[str] = Field(default_factory=list)
+    children: list[str] = field(default_factory=list)
     bevel: Optional[BevelModifierSpec] = None
-    booleans: list[BooleanModifierSpec] = Field(default_factory=list)
+    booleans: list[BooleanModifierSpec] = field(default_factory=list)
     is_cutter: bool = False
     color: Optional[str] = None
     roughness: float = 0.5
     metallic: float = 0.0
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def get_effective_center(self) -> tuple[float, float, float]:
         """Returns the world-space geometric center point of the primitive."""

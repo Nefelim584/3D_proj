@@ -206,3 +206,100 @@
 - [x] 19.5. Rewrite the comparison table to reflect explicit scale provenance and objective silhouette metrics.
 - [x] 19.6. Rewrite the architecture section to match the deterministic compiler, advisory Gatekeeper, and objective critic.
 - [x] 19.7. Replace the placeholder clone URL and add the `LICENSE` file referenced by the badge.
+
+---
+
+### Phase 20: Components Sharing a Name Are Silently Discarded
+*`DecompositionCompiler.compile` keys components by name in `all_comps` and marks `visited` by name, while `decomposition_from_family` copies ShapeForge part names verbatim. Families that repeat a part name lose most of their geometry and the run still reports success: `dining_set` emits 7 objects out of 41, `house` 4 out of 7, `room` 2 out of 5 — all four walls collapse into one `segment_1`.*
+- [x] 20.1. Make component identity unique at construction: assign stable unique names in `decomposition_from_family` (`models/families.py:201`) using the structure's part path, not the bare `part.name`.
+- [x] 20.2. Stop using the name as the deduplication key in `DecompositionCompiler.compile` (`coding/compiler.py:137-151`); order components by an index-based topological walk so identical names can never remove geometry.
+- [x] 20.3. Reject duplicate names at the schema boundary with an `ObjectDecomposition` model validator, so a malformed decomposition fails loudly instead of silently shrinking.
+- [x] 20.4. Make `parent` references resolve against the new unique identity, and fail validation when a parent name does not exist rather than dropping the link.
+- [x] 20.5. Add a regression test that compiles every registered family and asserts the number of emitted `builder.add_*` calls equals `len(decomposition.components)`.
+- [x] 20.6. Add a `dining_set` / `room` case to the Blender-marked smoke test so the object count is verified in a real scene, not only in the generated source.
+
+---
+
+### Phase 21: An Unhandled Primitive Shape Aborts the Whole Build
+*`_compile_component` has branches for BOX, CYLINDER, SPHERE and CONE, but `PrimitiveShape` also defines `plane`, and `sanitize_components` happily maps a model's `"shape": "plane"` onto it. No geometry line is emitted, yet the material line still is, so the script calls `set_material` on an object that was never created and Blender fails the entire session with `ObjectNotFoundError: Object 'wall' not found in scene`.*
+- [x] 21.1. Implement the `PLANE` branch in `_compile_component` (`coding/compiler.py:82-106`), or remove `PLANE` from `PrimitiveShape` if the builder has no counterpart.
+- [x] 21.2. Make the shape dispatch exhaustive: raise a typed compiler error on an unknown shape instead of falling through to the material block.
+- [x] 21.3. Emit the material, bevel and parent lines only when a geometry line was produced for that component.
+- [x] 21.4. Restrict `sanitize_components` to shapes the compiler can actually build, falling back to `BOX` for the rest, so one vision response cannot fail a run.
+- [x] 21.5. Add a parametrized test over every `PrimitiveShape` member asserting the compiled script both creates and materializes the object.
+
+---
+
+### Phase 22: Model-Controlled Strings Are Interpolated Into Executable Source
+*The compiler builds Python by f-string concatenation, and `name` and `parent` originate from the vision model. `sanitize_components` normalizes only spaces and hyphens (`agents/analyzer.py:88-99`) and passes `parent` through raw (`agents/analyzer.py:145`), so a name containing a quote breaks the script or injects statements: `name="leg'); import os; os.system('...'); builder.add_box('x"` compiles into live code. The README's "no LLM-generated Python is executed" guarantee does not hold for the data embedded in the fixed template.*
+- [x] 22.1. Decide with the user between escaping every interpolated literal with `repr()` and removing code generation entirely in favour of handing the decomposition to the Blender script as JSON.
+- [x] 22.2. Constrain `ComponentSpec.name` and `parent` with a strict pattern validator (`^[a-z0-9_]+$`) at the schema level, so an unsafe value cannot reach the compiler from any caller.
+- [x] 22.3. Sanitize `parent` on the same path as `name` in `sanitize_components`, including the uniquification applied in Phase 20.
+- [x] 22.4. Quote or reject every remaining string interpolated into the template, including `hex_color` and the scene name.
+- [x] 22.5. Add a test that feeds hostile names containing quotes, backslashes, newlines and comment markers, and asserts the compiled script is either rejected or parses to the expected AST with no extra statements.
+- [x] 22.6. Correct the README claim so it describes the actual boundary: a fixed template plus validated, escaped data.
+
+---
+
+### Phase 23: Critic Refinement Bypasses Schema Validation
+*`apply_critic_updates` assigns fields directly, and `ComponentSpec` does not enable `validate_assignment`, so the "all dimensions strictly positive" validator never runs on the refinement path. The critic can set zero or negative dimensions, out-of-range roughness, or a malformed hex colour. The bare `float(...)` conversions also raise on any non-numeric value from the model, and `family.parameters` is left untouched while the geometry it describes changes.*
+- [x] 23.1. Enable `validate_assignment` on `ComponentSpec` and `ColorSpec`, or rebuild the updated component through `model_validate` instead of mutating it (`coding/compiler.py:164-196`).
+- [x] 23.2. Guard every `float(...)` coercion over critic-supplied values and skip the individual update on failure rather than failing the stage.
+- [x] 23.3. Clamp proposed dimensions and positions to the same bounded ranges the family repair pass uses, so a refinement cannot produce degenerate geometry.
+- [x] 23.4. Keep the typed family authoritative: express critic updates as family parameter deltas and re-derive components, or mark `family` as stale and record that in the manifest.
+- [x] 23.5. Record rejected and clamped critic updates in the critic artifact so a bad refinement is visible rather than silent.
+- [x] 23.6. Add tests covering a zero dimension, a negative dimension, a non-numeric value and an invalid hex colour arriving from the critic.
+
+---
+
+### Phase 24: The User-Supplied Reference Dimension Never Reaches the Family Path
+*`VisionAnalyzerAgent.analyze` accepts `reference_dimension_m`, `reference_axis`, `focal_length_mm` and `subject_distance_m`, but the family branch returns `decomposition_from_family(...)` without passing any of them (`agents/analyzer.py:192-216`). Scale is hardcoded to `FAMILY_PARAMETERS` with `meters_per_unit=1.0`. Since the family branch is the primary path after Phase 10, `--reference-dimension` is accepted by the CLI and silently ignored; only the legacy fallback honours it.*
+- [x] 24.1. Thread the scale evidence arguments into `decomposition_from_family` and resolve scale through `resolve_scale` on the family path as well.
+- [x] 24.2. Define precedence explicitly: an explicit user dimension outranks metric family parameters, and record which one won in `ScaleSpec.evidence`.
+- [x] 24.3. Rescale the instantiated family so the referenced axis matches the supplied measurement, instead of only relabelling `meters_per_unit`.
+- [x] 24.4. Warn through the degradation list when a reference dimension is supplied but cannot be applied, rather than discarding it quietly.
+- [x] 24.5. Add a test asserting that `--reference-dimension 1.4 --reference-axis width` changes the resulting metric width on the family path.
+
+---
+
+### Phase 25: The Objective Metric Is Not Camera-Aligned yet Overrides the Critic
+*`SilhouetteMetrics._mask_from_image` thresholds on the mean of four corner pixels with a fixed tolerance of 20 (`imaging/silhouette.py:36-49`), and `iou` resizes the render mask onto the source size with NEAREST, ignoring aspect ratio, framing and field of view (`imaging/silhouette.py:73-84`). The resulting number then overwrites `overall_score` and `proportions_score` and is compared against a 0.85 threshold (`pipeline/stages/critic_stage.py:131-134`), so on real photographs refinement triggers almost every time and pays for an extra Blender run.*
+- [x] 25.1. Normalize both masks before comparison — crop to the mask bounding box and scale to a common canvas — so the IoU measures shape agreement rather than framing agreement.
+- [x] 25.2. Replace the corner-mean threshold with a segmentation that tolerates textured backgrounds, and report a confidence for the mask itself.
+- [x] 25.3. Treat a low-confidence mask the same way low pairing confidence is already treated: record a degradation and skip refinement instead of acting on a meaningless score.
+- [x] 25.4. Recalibrate `min_acceptable_score` against the Phase 13.8 benchmark set rather than keeping the inherited 0.85.
+- [x] 25.5. Stop overwriting `proportions_score` with the silhouette IoU; keep the objective metric and the categorical observations as separate fields.
+- [x] 25.6. Extend `tests/fixtures/silhouette_benchmark.json` with non-square renders and off-centre subjects, and assert the IoU is invariant to pure framing changes.
+
+---
+
+### Phase 26: The Sandbox Still Promises More Than It Delivers
+*Phase 18 re-scoped the sandbox to deterministic subprocess execution, but the code kept the old shape: `SelfHealingSandbox` loops `for attempt_idx in range(1, 2)` — exactly one iteration — and `SandboxResult.repair_failures` is never populated. The runner also hands Blender a full copy of `os.environ` (`blender/runner.py:116-123`), so provider API keys enter the child process for no reason.*
+- [x] 26.1. Rename `SelfHealingSandbox` to match what it does, keeping a deprecated alias if any caller depends on the old name.
+- [x] 26.2. Remove the single-iteration loop and the unused `repair_failures` field, or restore a real retry policy if one is wanted.
+- [x] 26.3. Pass Blender an explicit environment allowlist instead of the full parent environment, so credentials stay in the parent process.
+- [x] 26.4. Keep `PYTHONPATH` injection explicit and documented, since it is the one variable the child genuinely needs.
+- [x] 26.5. Add a test asserting that `PHOTO3D_API_KEY` and `OPENAI_API_KEY` are absent from the environment handed to the subprocess.
+
+---
+
+### Phase 27: Nothing Enforces Quality Automatically
+*There is no `.github` directory, no linter, no type checker and no pre-commit configuration. The coverage floor from Phase 2.6 lives in `addopts` (`pyproject.toml:33`), but the command the README documents is `pytest --no-cov`, which disables it. The test badge is maintained by hand. Every bug in Phases 20-25 survives the suite because the compiler has four tests and none of them count emitted objects.*
+- [x] 27.1. Add a CI workflow running the test suite with coverage enforced on every push and pull request.
+- [x] 27.2. Adopt `ruff` and `mypy` with a configuration committed to `pyproject.toml`, and fix or explicitly baseline the existing findings.
+- [x] 27.3. Stop documenting `--no-cov` as the standard command in the README; make the enforced invocation the documented one.
+- [x] 27.4. Run the Blender-marked suite in CI against a pinned Blender build, so the real execution path is exercised rather than skipped.
+- [x] 27.5. Generate the test badge from the CI result instead of hand-editing the count.
+- [x] 27.6. Add targeted tests for the compiler contract itself: object count, shape coverage, name escaping and parent ordering.
+
+---
+
+### Phase 28: Residual Coupling and Diagnostic Debt
+*Phase 15 made ShapeForge canonical, but `shapeforge/scene_builder/builder.py` still imports `photo_to_3d.blender.bbox`, `photo_to_3d.materials.*` and `photo_to_3d.models.common`, while `photo_to_3d/dsl/__init__.py` re-exports ShapeForge with a wildcard — the two packages now depend on each other in both directions. Around that, diagnostics stayed thin: `logging` is used in exactly one module, `except Exception: pass` still hides the `result.json` parse failure in the runner, and a new `httpx.AsyncClient` is built per request with no retry policy.*
+- [x] 28.1. Break the cycle: move `BoundingBox3D`, the colour and PBR helpers and `PrimitiveShape` into `shapeforge`, leaving `photo_to_3d` as the consumer.
+- [x] 28.2. Replace the wildcard re-export in `photo_to_3d/dsl/__init__.py` with an explicit `__all__`, so the compatibility surface is known.
+- [x] 28.3. Introduce module-level logging across the pipeline instead of `print` plus the session log file, and route stage diagnostics through it.
+- [x] 28.4. Replace the remaining silent `except Exception: pass` blocks — notably the `result.json` parse in `blender/runner.py:198-200` — with logged, typed handling.
+- [x] 28.5. Reuse a single `httpx.AsyncClient` per provider instance and add bounded retry with backoff for 429 and 5xx responses.
+- [x] 28.6. Truncate the response body carried in `ProviderAPIError`, which currently reaches the manifest in full.
+- [x] 28.7. Untrack `.coverage` and `.DS_Store`, which are committed despite being listed in `.gitignore`.

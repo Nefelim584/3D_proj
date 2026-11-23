@@ -13,6 +13,12 @@
       "expected_iou": 0.0,
       "source_shape": "left_rectangle",
       "render_shape": "right_rectangle"
+    },
+    {
+      "id": "off-centre-non-square",
+      "expected_iou": 1.0,
+      "source_shape": "off_centre_square",
+      "render_shape": "non_square_off_centre_square"
     }
   ]
 }

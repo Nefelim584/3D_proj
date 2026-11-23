@@ -1,8 +1,4 @@
-"""Lightweight bounding-box dataclass with zero heavy dependencies.
-
-Extracted so that the DSL layer can import it inside Blender's bundled
-Python without pulling in pydantic (which is not installed there).
-"""
+"""Compatibility wrapper for the ShapeForge bounding box."""
 
 import math
 from dataclasses import dataclass

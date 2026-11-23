@@ -75,6 +75,49 @@ def test_compiler_declares_parent_before_child():
     assert script.find("builder.add_box('seat'") < script.find("builder.add_box('cushion'")
 
 
+def test_compiler_supports_every_primitive_shape():
+    for shape in PrimitiveShape:
+        component = ComponentSpec(
+            name=f"shape_{shape.value}",
+            shape=shape,
+            dimensions=(0.4, 0.3, 0.2),
+        )
+        decomposition = ObjectDecomposition(
+            category="test",
+            description="Shape coverage",
+            bounding_box=BoundingBox(width=0.4, depth=0.3, height=0.2),
+            components=[component],
+        )
+        script = DecompositionCompiler.compile(decomposition, include_epilogue=False)
+        ast.parse(script)
+        assert "builder.add_" in script
+        assert "builder.set_material(" in script
+
+
+def test_hostile_component_name_is_rejected_or_escaped():
+    component = ComponentSpec(
+        name="leg_safe",
+        shape=PrimitiveShape.BOX,
+        dimensions=(0.1, 0.1, 0.1),
+    )
+    hostile = "leg'); import os; os.system('x"
+    try:
+        component.name = hostile
+    except Exception:
+        return
+    script = DecompositionCompiler.compile(
+        ObjectDecomposition(
+            category="test",
+            description="Hostile name",
+            bounding_box=BoundingBox(width=0.1, depth=0.1, height=0.1),
+            components=[component],
+        ),
+        include_epilogue=False,
+    )
+    tree = ast.parse(script)
+    assert len([node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]) == 0
+
+
 def test_compiler_applies_critic_updates():
     decomposition = table_decomposition()
     from photo_to_3d.agents.critic_protocol import (
@@ -98,6 +141,36 @@ def test_compiler_applies_critic_updates():
     )
     updated = DecompositionCompiler.apply_critic_updates(decomposition, evaluation)
     assert updated.components[0].dimensions == (1.0, 0.6, 0.08)
+
+
+def test_compiler_rejects_and_clamps_bad_critic_updates():
+    decomposition = table_decomposition()
+    from photo_to_3d.agents.critic_protocol import (
+        CriticAspect,
+        CriticFeedbackItem,
+        VisualCriticEvaluation,
+    )
+    evaluation = VisualCriticEvaluation(
+        overall_score=0.5,
+        needs_refinement=True,
+        issues=[
+            CriticFeedbackItem(
+                aspect=CriticAspect.PROPORTIONS,
+                component_name="tabletop",
+                observation="invalid updates",
+                suggested_action="ignore",
+                parameter_updates={
+                    "dimensions": [0.0, "not-a-number", -1.0],
+                    "position": [999, 0, 0],
+                    "roughness": 2.0,
+                    "hex_color": "bad",
+                },
+            )
+        ],
+    )
+    updated = DecompositionCompiler.apply_critic_updates(decomposition, evaluation)
+    assert updated.components[0].position[0] == 100.0
+    assert "family_parameters_stale" in updated.notes
 
 
 def test_coder_stage_is_deterministic(tmp_path):

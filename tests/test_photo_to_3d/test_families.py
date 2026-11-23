@@ -9,6 +9,7 @@ from photo_to_3d.models.families import (
     instantiate_family,
     supported_families,
 )
+from photo_to_3d.coding.compiler import DecompositionCompiler
 
 
 def test_family_registry_and_schema_are_typed():
@@ -88,3 +89,26 @@ def test_analyzer_uses_two_call_family_contract(tmp_path):
     decomposition = asyncio.run(agent.analyze(sheet, object_hint="table"))
     assert decomposition.family.type == "table"
     assert len(agent.provider.recorded_requests) == 2
+
+
+def test_family_reference_dimension_rescales_width():
+    decomposition = decomposition_from_family(
+        "table",
+        {"width": 1.0, "depth": 0.6, "height": 0.45},
+        reference_dimension_m=1.4,
+        reference_axis="width",
+    )
+    assert decomposition.scale.source.value == "user_provided"
+    assert decomposition.scale.reference_axis == "width"
+    assert decomposition.bounding_box.width == 1.4
+
+
+def test_every_registered_family_keeps_every_emitted_part():
+    for family in supported_families():
+        decomposition = decomposition_from_family(family, {})
+        script = DecompositionCompiler.compile(decomposition, include_epilogue=False)
+        emitted = sum(
+            script.count(method)
+            for method in ("builder.add_box(", "builder.add_cylinder(", "builder.add_sphere(", "builder.add_cone(")
+        )
+        assert emitted >= len(decomposition.components)

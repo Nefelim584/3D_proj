@@ -1,6 +1,7 @@
 """Universal OpenAI-compatible REST adapter for Ollama, llama.cpp, and OpenAI."""
 
 from pathlib import Path
+import asyncio
 from typing import Any, Optional
 
 import httpx
@@ -34,6 +35,7 @@ class OpenAICompatibleProvider(BaseModelProvider):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.custom_headers = custom_headers or {}
+        self._client: httpx.AsyncClient | None = None
 
     def _format_message(self, msg: ChatMessage) -> dict[str, Any]:
         """Formats a ChatMessage into OpenAI multimodal schema."""
@@ -74,8 +76,19 @@ class OpenAICompatibleProvider(BaseModelProvider):
             payload["response_format"] = {"type": "json_object"}
 
         try:
-            async with httpx.AsyncClient(timeout=request.timeout_seconds) as client:
-                res = await client.post(endpoint, json=payload, headers=headers)
+            if self._client is None:
+                self._client = httpx.AsyncClient(timeout=60)
+            for attempt in range(3):
+                res = await self._client.post(
+                    endpoint,
+                    json=payload,
+                    headers=headers,
+                    timeout=request.timeout_seconds,
+                )
+                if res.status_code in {429, 500, 502, 503, 504} and attempt < 2:
+                    await asyncio.sleep(0.25 * (2 ** attempt))
+                    continue
+                break
         except httpx.ConnectError as exc:
             raise ProviderConnectionError(
                 f"Cannot connect to model provider at '{self.base_url}'. "

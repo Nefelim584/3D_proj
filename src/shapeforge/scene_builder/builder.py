@@ -5,7 +5,8 @@ import math
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from photo_to_3d.blender.bbox import BoundingBox3D
+from shapeforge.bbox import BoundingBox3D
+from shapeforge.primitives import PrimitiveShape
 from .elements import (
     BevelModifierSpec,
     BooleanModifierSpec,
@@ -20,10 +21,6 @@ from .errors import (
     InvalidGeometryError,
     ObjectNotFoundError,
 )
-from photo_to_3d.materials.color import ColorConverter
-from photo_to_3d.materials.exporter import ExportFormat, SceneExporter
-from photo_to_3d.materials.pbr import PBRMaterial
-from photo_to_3d.models.common import PrimitiveShape
 
 try:
     import bpy
@@ -256,8 +253,9 @@ class SceneBuilder:
         roughness: float = 0.5,
         metallic: float = 0.0,
         transmission: float = 0.0,
-    ) -> PBRMaterial:
+    ) -> Any:
         """Assigns explicit physical PBR material values to an object."""
+        from shapeforge.pbr import PBRMaterial
         node = self.get_object(name)
         mat = PBRMaterial(
             name=f"{name}_material",
@@ -623,6 +621,7 @@ class SceneBuilder:
                 nodes = mat.node_tree.nodes
                 bsdf = nodes.get("Principled BSDF")
                 if bsdf:
+                    from shapeforge.color import ColorConverter
                     linear_rgba = ColorConverter.hex_to_linear_rgba(node.color)
                     bsdf.inputs["Base Color"].default_value = linear_rgba
                     bsdf.inputs["Roughness"].default_value = node.roughness
@@ -671,10 +670,13 @@ class SceneBuilder:
     def export_asset(
         self,
         output_path: Union[str, Path],
-        format_type: ExportFormat = ExportFormat.GLB,
+        format_type: Any = "glb",
         apply_modifiers: bool = True,
     ) -> Path:
         """Packages and exports the active Blender scene to a verified 3D asset file."""
+        from photo_to_3d.materials.exporter import ExportFormat, SceneExporter
+        if isinstance(format_type, str):
+            format_type = ExportFormat(format_type.lower())
         return SceneExporter.export(
             output_path=Path(output_path),
             format_type=format_type,

@@ -74,9 +74,32 @@ class SilhouetteMetrics:
     def iou(cls, source_mask_path: Path, render_path: Path) -> float:
         """Compare a source silhouette mask with a rendered image foreground mask."""
         with Image.open(source_mask_path).convert("L") as source, Image.open(render_path).convert("RGB") as render:
-            render_mask = cls._mask_from_image(render).resize(source.size, Image.Resampling.NEAREST)
-            source_binary = source.point(lambda value: 1 if value > 0 else 0)
-            render_binary = render_mask.point(lambda value: 1 if value > 0 else 0)
+            render_mask = cls._mask_from_image(render)
+            source_bbox = source.getbbox()
+            render_bbox = render_mask.getbbox()
+            if not source_bbox or not render_bbox:
+                return 1.0 if not source_bbox and not render_bbox else 0.0
+            source_crop = source.crop(source_bbox)
+            render_crop = render_mask.crop(render_bbox)
+            canvas_size = 256
+            source_scale = max(canvas_size / source_crop.width, canvas_size / source_crop.height)
+            render_scale = max(canvas_size / render_crop.width, canvas_size / render_crop.height)
+            source_crop = source_crop.resize(
+                (max(1, round(source_crop.width * source_scale)),
+                 max(1, round(source_crop.height * source_scale))),
+                Image.Resampling.NEAREST,
+            )
+            render_crop = render_crop.resize(
+                (max(1, round(render_crop.width * render_scale)),
+                 max(1, round(render_crop.height * render_scale))),
+                Image.Resampling.NEAREST,
+            )
+            source_canvas = Image.new("L", (canvas_size, canvas_size), 0)
+            render_canvas = Image.new("L", (canvas_size, canvas_size), 0)
+            source_canvas.paste(source_crop, ((canvas_size - source_crop.width) // 2, (canvas_size - source_crop.height) // 2))
+            render_canvas.paste(render_crop, ((canvas_size - render_crop.width) // 2, (canvas_size - render_crop.height) // 2))
+            source_binary = source_canvas.point(lambda value: 1 if value > 0 else 0)
+            render_binary = render_canvas.point(lambda value: 1 if value > 0 else 0)
             source_values = _pixel_data(source_binary)
             render_values = _pixel_data(render_binary)
         intersection = sum(a and b for a, b in zip(source_values, render_values))
@@ -87,3 +110,22 @@ class SilhouetteMetrics:
     def estimate_azimuth(view: ViewType) -> float:
         """Return the canonical relative azimuth used for a paired render."""
         return VIEW_AZIMUTH_DEGREES.get(view, 0.0)
+
+    @staticmethod
+    def confidence(mask_path: Path) -> float:
+        """Estimate foreground-mask reliability from occupied area and edge contrast."""
+        with Image.open(mask_path).convert("L") as mask:
+            binary = mask.point(lambda value: 1 if value > 32 else 0)
+            values = _pixel_data(binary)
+            if not values:
+                return 0.0
+            occupied = sum(values) / len(values)
+            bbox = binary.getbbox()
+            if bbox is None:
+                return 0.0
+            width, height = binary.size
+            box_width = bbox[2] - bbox[0]
+            box_height = bbox[3] - bbox[1]
+            framing = min(1.0, (box_width * box_height) / (width * height * 0.75))
+            area_confidence = max(0.0, 1.0 - abs(occupied - 0.18) / 0.18)
+            return round(max(0.0, min(1.0, 0.6 * framing + 0.4 * area_confidence)), 6)

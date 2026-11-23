@@ -1,6 +1,7 @@
 """Base abstractions and execution contracts for the Photo-to-3D pipeline."""
 
 import asyncio
+import logging
 import signal
 import threading
 import time
@@ -15,6 +16,8 @@ from photo_to_3d.models.common import PipelineStatus
 from photo_to_3d.models.decomposition import ObjectDecomposition
 from photo_to_3d.models.input import PipelineInput
 from photo_to_3d.models.output import PipelineOutput, RenderArtifact, SessionManifest
+
+logger = logging.getLogger(__name__)
 
 
 class _SignalHandler:
@@ -183,6 +186,7 @@ class BasePipeline:
                         context.status = PipelineStatus.FAILED
                         context.error_message = f"Error in stage '{stage.name}': {str(exc)}"
                         self._log_message(paths, f"Exception in stage '{stage.name}': {str(exc)}")
+                        logger.exception("Pipeline stage %s failed", stage.name)
                         break
 
             except (asyncio.CancelledError, KeyboardInterrupt):

@@ -103,3 +103,6 @@ class VisualCriticEvaluation(BaseModel):
         default_factory=dict,
         description="Approximate relative camera azimuth in degrees per paired view.",
     )
+    rejected_updates: list[str] = Field(default_factory=list)
+    clamped_updates: list[str] = Field(default_factory=list)
+    mask_confidence_by_view: dict[str, float] = Field(default_factory=dict)

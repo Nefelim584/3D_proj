@@ -3,7 +3,7 @@
 import re
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict
 
 from photo_to_3d.models.common import PrimitiveShape
 from photo_to_3d.models.scale import ScaleSpec
@@ -13,6 +13,7 @@ HEX_COLOR_REGEX = re.compile(r"^#?([0-9a-fA-F]{6})$")
 
 class ColorSpec(BaseModel):
     """PBR material color specification."""
+    model_config = ConfigDict(validate_assignment=True)
 
     hex_color: str = "#808080"
     roughness: float = Field(default=0.5, ge=0.0, le=1.0)
@@ -30,8 +31,9 @@ class ColorSpec(BaseModel):
 
 class ComponentSpec(BaseModel):
     """Specification of an individual geometric component of the 3D object."""
+    model_config = ConfigDict(validate_assignment=True)
 
-    name: str = Field(min_length=1)
+    name: str = Field(min_length=1, pattern=r"^[a-z0-9_]+$")
     shape: PrimitiveShape = PrimitiveShape.BOX
     dimensions: tuple[float, float, float] = Field(
         description="Normalized proportions: (width/X, depth/Y, height/Z); multiply by scale.meters_per_unit for meters."
@@ -52,7 +54,8 @@ class ComponentSpec(BaseModel):
     )
     parent: Optional[str] = Field(
         default=None,
-        description="Optional parent component name for hierarchical transformations."
+        description="Optional parent component name for hierarchical transformations.",
+        pattern=r"^[a-z0-9_]+$",
     )
 
     @field_validator("dimensions")
@@ -106,3 +109,19 @@ class ObjectDecomposition(BaseModel):
         default_factory=ScaleSpec,
         description="Explicit conversion metadata from normalized proportions to meters.",
     )
+
+    @model_validator(mode="after")
+    def validate_component_identity(self) -> "ObjectDecomposition":
+        names = [component.name for component in self.components]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(f"Duplicate component names: {', '.join(duplicates)}")
+        name_set = set(names)
+        missing = sorted({
+            component.parent
+            for component in self.components
+            if component.parent and component.parent not in name_set
+        })
+        if missing:
+            raise ValueError("Unknown component parent(s): " + ", ".join(missing))
+        return self

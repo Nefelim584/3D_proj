@@ -231,3 +231,36 @@ sys.exit(1)
     assert result.exit_code == 1
     assert result.error_category == BlenderErrorCategory.RUNTIME_EXCEPTION.value
     assert "ValueError: Bad dimensions" in (result.error_message or "")
+
+
+def test_runner_environment_excludes_api_credentials(tmp_path, monkeypatch):
+    executable = tmp_path / "blender"
+    executable.write_text("")
+    executable.chmod(0o755)
+    monkeypatch.setenv("PHOTO3D_API_KEY", "secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "secret")
+    captured = {}
+
+    class FakeProcess:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+        def poll(self):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        captured.update(kwargs["env"])
+        return FakeProcess()
+
+    monkeypatch.setattr("photo_to_3d.blender.runner.subprocess.Popen", fake_popen)
+    job = BlenderJobInput(
+        session_id="env-test",
+        script_path=tmp_path / "scene.py",
+        result_json_path=tmp_path / "result.json",
+    )
+    result = BlenderRunner(executable=executable).run(job)
+    assert result.success is False
+    assert "PHOTO3D_API_KEY" not in captured
+    assert "OPENAI_API_KEY" not in captured

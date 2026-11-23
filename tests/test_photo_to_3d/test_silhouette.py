@@ -42,3 +42,19 @@ def test_bounded_family_optimizer_improves_scalar_objective():
     )
     assert params["width"] == 0.685
     assert score > 0.98
+
+
+def test_silhouette_iou_normalizes_off_centre_and_non_square_framing(tmp_path):
+    source_mask = tmp_path / "source_mask.png"
+    render = tmp_path / "render.png"
+    Image.new("L", (200, 120), 0).save(source_mask)
+    source = Image.open(source_mask).convert("L")
+    ImageDraw.Draw(source).rectangle((20, 30, 80, 90), fill=255)
+    source.save(source_mask)
+    Image.new("RGB", (320, 180), "white").save(render)
+    rendered = Image.open(render).convert("RGB")
+    draw = ImageDraw.Draw(rendered)
+    draw.rectangle((180, 50, 260, 130), fill="black")
+    rendered.save(render)
+
+    assert SilhouetteMetrics.iou(source_mask, render) > 0.99

@@ -1,6 +1,7 @@
 """Vision Analyzer Agent deconstructing photographs into structured 3D decompositions."""
 
 from pathlib import Path
+import re
 from typing import Any, Optional
 
 from photo_to_3d.agents.analyzer_prompts import (
@@ -83,10 +84,11 @@ class VisionAnalyzerAgent:
         """Validates component names, resolves duplicates, and enforces primitive shape types."""
         sanitized: list[ComponentSpec] = []
         seen_names: set[str] = set()
+        name_map: dict[str, str] = {}
 
         for idx, item in enumerate(raw_components):
             raw_name = str(item.get("name", f"part_{idx + 1}")).strip().lower()
-            clean_name = raw_name.replace(" ", "_").replace("-", "_")
+            clean_name = re.sub(r"[^a-z0-9]+", "_", raw_name).strip("_")
             if not clean_name:
                 clean_name = f"part_{idx + 1}"
 
@@ -97,6 +99,8 @@ class VisionAnalyzerAgent:
                 unique_name = f"{clean_name}_{counter}"
                 counter += 1
             seen_names.add(unique_name)
+            name_map[raw_name] = unique_name
+            name_map[clean_name] = unique_name
 
             # Validate shape
             shape_val = str(item.get("shape", "box")).lower().strip()
@@ -133,6 +137,17 @@ class VisionAnalyzerAgent:
             else:
                 color_spec = ColorSpec()
 
+            raw_parent = item.get("parent")
+            if raw_parent is not None:
+                raw_parent_clean = str(raw_parent).strip().lower()
+                parent_name = name_map.get(raw_parent_clean)
+                if parent_name is None:
+                    parent_name = re.sub(r"[^a-z0-9]+", "_", raw_parent_clean).strip("_")
+                    if parent_name not in seen_names:
+                        parent_name = None
+            else:
+                parent_name = None
+
             sanitized.append(
                 ComponentSpec(
                     name=unique_name,
@@ -142,7 +157,7 @@ class VisionAnalyzerAgent:
                     rotation=(float(rot[0]), float(rot[1]), float(rot[2])),
                     color=color_spec,
                     bevel_radius=item.get("bevel_radius"),
-                    parent=item.get("parent"),
+                    parent=parent_name,
                 )
             )
 
@@ -213,6 +228,10 @@ class VisionAnalyzerAgent:
                     family=family,
                     parameters=parameters,
                     confidence=float(classification.get("confidence", 1.0)),
+                    reference_dimension_m=reference_dimension_m,
+                    reference_axis=reference_axis,
+                    focal_length_mm=focal_length_mm,
+                    subject_distance_m=subject_distance_m,
                 )
 
         prompt = build_analyzer_prompt(

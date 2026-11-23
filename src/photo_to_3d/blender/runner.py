@@ -1,6 +1,7 @@
 """Runner for orchestrating headless Blender processes with timeout and partial salvage."""
 
 import os
+import logging
 import signal
 import subprocess
 import time
@@ -12,6 +13,7 @@ from photo_to_3d.blender.log_parser import BlenderLogParser
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
 
 RENDER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+logger = logging.getLogger(__name__)
 
 
 class BlenderRunner:
@@ -113,9 +115,20 @@ class BlenderRunner:
             str(job.result_json_path),
         ]
 
-        env = os.environ.copy()
+        allowed_keys = (
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "USER",
+            "SYSTEMROOT",
+        )
+        env = {key: os.environ[key] for key in allowed_keys if os.environ.get(key)}
         if environment:
-            env.update(environment)
+            for key, value in environment.items():
+                if key in {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "SYSTEMROOT"}:
+                    env[key] = value
 
         # Include repository src in PYTHONPATH so scripts inside Blender can import photo_to_3d
         repo_src = Path(__file__).resolve().parent.parent.parent
@@ -196,8 +209,8 @@ class BlenderRunner:
                 if not disk_result.renders and salvaged_renders:
                     disk_result.renders = salvaged_renders
                 return disk_result
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to parse Blender result.json %s: %s", job.result_json_path, exc)
 
         # If result.json missing or process failed, parse logs
         category, err_msg = BlenderLogParser.classify_error(stdout, stderr, exit_code, timed_out=False)

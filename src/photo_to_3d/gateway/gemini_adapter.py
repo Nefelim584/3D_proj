@@ -1,6 +1,7 @@
 """Google Gemini REST API adapter supporting Vision and text generation."""
 
 import base64
+import asyncio
 import mimetypes
 from pathlib import Path
 from typing import Any, Optional
@@ -30,6 +31,7 @@ class GeminiProvider(BaseModelProvider):
             raise ValueError("GeminiProvider requires a valid api_key.")
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
+        self._client: httpx.AsyncClient | None = None
 
     def _format_parts(self, msg: ChatMessage) -> list[dict[str, Any]]:
         parts: list[dict[str, Any]] = [{"text": msg.content}]
@@ -71,8 +73,19 @@ class GeminiProvider(BaseModelProvider):
         }
 
         try:
-            async with httpx.AsyncClient(timeout=request.timeout_seconds) as client:
-                res = await client.post(endpoint, json=payload, headers=headers)
+            if self._client is None:
+                self._client = httpx.AsyncClient(timeout=60)
+            for attempt in range(3):
+                res = await self._client.post(
+                    endpoint,
+                    json=payload,
+                    headers=headers,
+                    timeout=request.timeout_seconds,
+                )
+                if res.status_code in {429, 500, 502, 503, 504} and attempt < 2:
+                    await asyncio.sleep(0.25 * (2 ** attempt))
+                    continue
+                break
         except httpx.ConnectError as exc:
             raise ProviderConnectionError(
                 f"Failed to connect to Google Gemini API at '{self.base_url}'."

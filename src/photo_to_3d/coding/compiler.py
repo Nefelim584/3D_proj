@@ -1,5 +1,9 @@
 """Deterministic compiler translating ObjectDecomposition into clean SceneBuilder Python scripts."""
 
+import re
+import math
+from typing import Any
+
 from photo_to_3d.models.common import PrimitiveShape
 from photo_to_3d.models.decomposition import ComponentSpec, ObjectDecomposition
 from photo_to_3d.agents.critic_protocol import VisualCriticEvaluation
@@ -78,49 +82,65 @@ class DecompositionCompiler:
         name = comp.name
         pos = tuple(comp.position)
         rot = tuple(comp.rotation)
+        geometry_added = False
 
         if comp.shape == PrimitiveShape.BOX:
             sx, sy, sz = comp.dimensions
             lines.append(
-                f"    builder.add_box('{name}', size=({sx}, {sy}, {sz}), "
+                f"    builder.add_box({name!r}, size=({sx}, {sy}, {sz}), "
                 f"position={pos}, rotation={rot}, origin='center')"
             )
+            geometry_added = True
         elif comp.shape == PrimitiveShape.CYLINDER:
             r = comp.dimensions[0] / 2.0
             h = comp.dimensions[2]
             lines.append(
-                f"    builder.add_cylinder('{name}', radius={r}, height={h}, "
+                f"    builder.add_cylinder({name!r}, radius={r}, height={h}, "
                 f"position={pos}, rotation={rot}, origin='center')"
             )
+            geometry_added = True
         elif comp.shape == PrimitiveShape.SPHERE:
             r = comp.dimensions[0] / 2.0
             lines.append(
-                f"    builder.add_sphere('{name}', radius={r}, position={pos}, origin='center')"
+                f"    builder.add_sphere({name!r}, radius={r}, position={pos}, origin='center')"
             )
+            geometry_added = True
         elif comp.shape == PrimitiveShape.CONE:
             r = comp.dimensions[0] / 2.0
             h = comp.dimensions[2]
             lines.append(
-                f"    builder.add_cone('{name}', radius={r}, height={h}, "
+                f"    builder.add_cone({name!r}, radius={r}, height={h}, "
                 f"position={pos}, rotation={rot}, origin='center')"
             )
+            geometry_added = True
+        elif comp.shape == PrimitiveShape.PLANE:
+            sx, sy, _ = comp.dimensions
+            lines.append(
+                f"    builder.add_box({name!r}, size=({sx}, {sy}, 0.001), "
+                f"position={pos}, rotation={rot}, origin='center')"
+            )
+            geometry_added = True
+        else:
+            raise ValueError(f"Unsupported primitive shape: {comp.shape!s}")
 
+        if not geometry_added:
+            return lines
         # Material assignment
         if comp.color:
             hex_c = comp.color.hex_color
             rough = comp.color.roughness
             metal = comp.color.metallic
             lines.append(
-                f"    builder.set_material('{name}', color_hex='{hex_c}', roughness={rough}, metallic={metal})"
+                f"    builder.set_material({name!r}, color_hex={hex_c!r}, roughness={rough}, metallic={metal})"
             )
 
         # Bevel modifier
         if comp.bevel_radius and comp.bevel_radius > 0:
-            lines.append(f"    builder.apply_bevel('{name}', radius={comp.bevel_radius})")
+            lines.append(f"    builder.apply_bevel({name!r}, radius={comp.bevel_radius})")
 
         # Parent hierarchy
         if comp.parent:
-            lines.append(f"    builder.set_parent('{name}', '{comp.parent}')")
+            lines.append(f"    builder.set_parent({name!r}, {comp.parent!r})")
 
         return lines
 
@@ -133,22 +153,25 @@ class DecompositionCompiler:
         """Assembles a complete executable script for SceneBuilder and Blender."""
         component_lines: list[str] = []
 
-        # Sort components so parent nodes are declared before child nodes
-        all_comps = {c.name: c for c in decomposition.components}
+        # Sort by index while honoring parent dependencies; never deduplicate by name.
+        all_comps = {index: c for index, c in enumerate(decomposition.components)}
         ordered: list[ComponentSpec] = []
-        visited: set[str] = set()
+        visited: set[int] = set()
+        name_to_index = {c.name: index for index, c in all_comps.items()}
 
-        def visit(name: str):
-            if name in visited or name not in all_comps:
+        def visit(index: int):
+            if index in visited:
                 return
-            parent = all_comps[name].parent
-            if parent and parent in all_comps:
-                visit(parent)
-            visited.add(name)
-            ordered.append(all_comps[name])
+            component = all_comps[index]
+            if component.parent:
+                parent_index = name_to_index.get(component.parent)
+                if parent_index is not None:
+                    visit(parent_index)
+            visited.add(index)
+            ordered.append(component)
 
-        for c in decomposition.components:
-            visit(c.name)
+        for index in all_comps:
+            visit(index)
 
         for comp in ordered:
             component_lines.extend(cls._compile_component(comp))
@@ -180,17 +203,71 @@ class DecompositionCompiler:
 
             component = comp_map[target_name]
             if "dimensions" in params and isinstance(params["dimensions"], (list, tuple)):
-                component.dimensions = tuple(float(value) for value in params["dimensions"][:3])
+                try:
+                    raw_dimensions = [float(value) for value in params["dimensions"][:3]]
+                    if len(raw_dimensions) != 3 or not all(math.isfinite(v) and v > 0 for v in raw_dimensions):
+                        raise ValueError
+                    clamped = tuple(min(100.0, max(0.0001, value)) for value in raw_dimensions)
+                    if clamped != tuple(raw_dimensions):
+                        evaluation.clamped_updates.append(f"{target_name}.dimensions")
+                    component.dimensions = clamped
+                except (TypeError, ValueError, OverflowError):
+                    evaluation.rejected_updates.append(f"{target_name}.dimensions")
             if component.color:
                 if "hex_color" in params:
-                    component.color.hex_color = str(params["hex_color"])
+                    try:
+                        component.color.hex_color = str(params["hex_color"])
+                    except (TypeError, ValueError):
+                        evaluation.rejected_updates.append(f"{target_name}.color.hex_color")
                 if "roughness" in params:
-                    component.color.roughness = float(params["roughness"])
+                    try:
+                        value = float(params["roughness"])
+                        if not math.isfinite(value):
+                            raise ValueError
+                        clamped = min(1.0, max(0.0, value))
+                        if clamped != value:
+                            evaluation.clamped_updates.append(f"{target_name}.color.roughness")
+                        component.color.roughness = clamped
+                    except (TypeError, ValueError, OverflowError):
+                        evaluation.rejected_updates.append(f"{target_name}.color.roughness")
                 if "metallic" in params:
-                    component.color.metallic = float(params["metallic"])
+                    try:
+                        value = float(params["metallic"])
+                        if not math.isfinite(value):
+                            raise ValueError
+                        clamped = min(1.0, max(0.0, value))
+                        if clamped != value:
+                            evaluation.clamped_updates.append(f"{target_name}.color.metallic")
+                        component.color.metallic = clamped
+                    except (TypeError, ValueError, OverflowError):
+                        evaluation.rejected_updates.append(f"{target_name}.color.metallic")
             if "position" in params and isinstance(params["position"], (list, tuple)):
-                component.position = tuple(float(value) for value in params["position"][:3])
+                try:
+                    raw_position = [float(value) for value in params["position"][:3]]
+                    if len(raw_position) != 3 or not all(math.isfinite(v) for v in raw_position):
+                        raise ValueError
+                    clamped = tuple(min(100.0, max(-100.0, value)) for value in raw_position)
+                    if clamped != tuple(raw_position):
+                        evaluation.clamped_updates.append(f"{target_name}.position")
+                    component.position = clamped
+                except (TypeError, ValueError, OverflowError):
+                    evaluation.rejected_updates.append(f"{target_name}.position")
             if "bevel_radius" in params:
-                component.bevel_radius = float(params["bevel_radius"])
+                try:
+                    value = float(params["bevel_radius"])
+                    if not math.isfinite(value):
+                        raise ValueError
+                    clamped = min(100.0, max(0.0, value))
+                    if clamped != value:
+                        evaluation.clamped_updates.append(f"{target_name}.bevel_radius")
+                    component.bevel_radius = clamped
+                except (TypeError, ValueError, OverflowError):
+                    evaluation.rejected_updates.append(f"{target_name}.bevel_radius")
+
+        if any(issue.parameter_updates for issue in evaluation.issues):
+            if updated.family:
+                updated.family.repaired = True
+            if "family_parameters_stale" not in updated.notes:
+                updated.notes.append("family_parameters_stale")
 
         return updated

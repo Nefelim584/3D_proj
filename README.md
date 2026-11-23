@@ -6,7 +6,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Blender](https://img.shields.io/badge/Blender-4.0%2B-E87D0D?logo=blender&logoColor=white)](https://www.blender.org/)
-[![Tests](https://img.shields.io/badge/tests-260%20passed%20%7C%201%20skipped-2EA44F?logo=pytest&logoColor=white)](#development)
+[![CI](https://github.com/Nefelim584/3D_proj/actions/workflows/ci.yml/badge.svg)](https://github.com/Nefelim584/3D_proj/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-6E7781.svg)](LICENSE)
 
 <a href="#overview">Overview</a> |
@@ -232,15 +232,15 @@ authoring.
 Run the complete test suite:
 
 ```bash
-.venv/bin/pytest --no-cov -q
+.venv/bin/pytest -q
 ```
 
 Run focused suites:
 
 ```bash
-.venv/bin/pytest --no-cov -q tests/test_photo_to_3d/test_silhouette.py
-.venv/bin/pytest --no-cov -q tests/test_photo_to_3d/test_gatekeeper.py
-.venv/bin/pytest --no-cov -q tests/test_photo_to_3d/test_e2e_pipeline.py
+.venv/bin/pytest -q tests/test_photo_to_3d/test_silhouette.py
+.venv/bin/pytest -q tests/test_photo_to_3d/test_gatekeeper.py
+.venv/bin/pytest -q tests/test_photo_to_3d/test_e2e_pipeline.py
 ```
 
 Additional checks:

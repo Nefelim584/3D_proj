@@ -25,7 +25,8 @@ class ProviderAPIError(ModelGatewayError):
     """Raised when the provider returns a non-200 HTTP status code."""
 
     def __init__(self, status_code: int, message: str) -> None:
-        super().__init__(f"Provider API returned HTTP {status_code}: {message}")
+        truncated = message[:500]
+        super().__init__(f"Provider API returned HTTP {status_code}: {truncated}")
         self.status_code = status_code
         self.message = message
 

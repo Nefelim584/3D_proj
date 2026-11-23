@@ -41,10 +41,7 @@ class SandboxResult:
     final_code: Optional[str] = None
     error_message: Optional[str] = None
     salvaged: bool = False
-    repair_failures: list[str] = field(default_factory=list)
-
-
-class SelfHealingSandbox:
+class DeterministicBlenderExecutor:
     """Executes trusted compiler output in a temporary attempt directory.
 
     The directory separates intermediate artifacts and the Blender process is
@@ -105,7 +102,8 @@ class SelfHealingSandbox:
         scratch_base = session_dir / "scratch"
         scratch_base.mkdir(parents=True, exist_ok=True)
 
-        for attempt_idx in range(1, 2):
+        # Deliberately one deterministic attempt; no retry loop remains.
+        for attempt_idx in (1,):
             attempt_dir = scratch_base / f"attempt_{attempt_idx}"
             attempt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -283,3 +281,7 @@ class SelfHealingSandbox:
                 return model, blend, renders, True
 
         return None, None, [], False
+
+
+# Backward-compatible name for existing integrations.
+SelfHealingSandbox = DeterministicBlenderExecutor

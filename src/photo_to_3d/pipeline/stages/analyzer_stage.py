@@ -70,6 +70,14 @@ class AnalyzerStage(PipelineStage):
             focal_length_mm=context.input.exif_focal_length_mm,
             subject_distance_m=context.input.subject_distance_m,
         )
+        if context.input.reference_dimension_m is not None:
+            if (
+                decomposition.scale.source.value != "user_provided"
+                or decomposition.scale.reference_axis != context.input.reference_axis
+            ):
+                context.degradations.append(
+                    "AnalyzerStage:reference_dimension_not_applied"
+                )
 
         # Material colors are measured from the original-color references, not
         # inferred from the vision response or contrast-normalized pixels.

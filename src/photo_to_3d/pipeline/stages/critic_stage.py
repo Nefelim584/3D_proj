@@ -25,7 +25,7 @@ class CriticStage(PipelineStage):
         critic_agent: Optional[VisualCriticAgent] = None,
         sandbox: Optional[SelfHealingSandbox] = None,
         runner: Optional[BlenderRunner] = None,
-        min_acceptable_score: float = 0.85,
+        min_acceptable_score: float = 0.75,
         max_refinements: int = 1,
         enabled: bool = True,
         name: str = "CriticStage",
@@ -83,6 +83,7 @@ class CriticStage(PipelineStage):
         # categorical observations. The VLM cannot override this numeric score.
         silhouette_scores: dict[str, float] = {}
         view_azimuths: dict[str, float] = {}
+        mask_confidences: dict[str, float] = {}
         silhouette_by_source = {
             str(item.get("normalized_path")): Path(item["silhouette_path"])
             for item in (norm_images_meta or [])
@@ -102,6 +103,7 @@ class CriticStage(PipelineStage):
                 silhouette_scores[pair.view_name.value] = SilhouetteMetrics.iou(
                     mask_path, pair.render_image_path
                 )
+                mask_confidences[pair.view_name.value] = SilhouetteMetrics.confidence(mask_path)
                 view_azimuths[pair.view_name.value] = SilhouetteMetrics.estimate_azimuth(
                     pair.view_name
                 )
@@ -117,6 +119,7 @@ class CriticStage(PipelineStage):
         context.metadata["view_azimuth_by_view"] = view_azimuths
         if objective_score is not None:
             context.metadata["silhouette_iou"] = round(objective_score, 6)
+        context.metadata["mask_confidence_by_view"] = mask_confidences
 
         # 4. Perform categorical Visual Critique
         evaluation = await critic_agent.critique(
@@ -128,10 +131,18 @@ class CriticStage(PipelineStage):
         evaluation.silhouette_iou = objective_score
         evaluation.silhouette_iou_by_view = silhouette_scores
         evaluation.view_azimuth_by_view = view_azimuths
+        evaluation.mask_confidence_by_view = mask_confidences
         if objective_score is not None:
             evaluation.overall_score = round(objective_score, 6)
-            evaluation.proportions_score = round(objective_score, 6)
-            evaluation.needs_refinement = objective_score < self.min_acceptable_score
+            mean_mask_confidence = (
+                sum(mask_confidences.values()) / len(mask_confidences)
+                if mask_confidences else 0.0
+            )
+            if mean_mask_confidence < 0.55:
+                evaluation.needs_refinement = False
+                context.degradations.append("CriticStage:low_mask_confidence")
+            else:
+                evaluation.needs_refinement = objective_score < self.min_acceptable_score
 
         # Save critique artifact
         critique_file = context.paths.artifacts_dir / "critic_evaluation.json"

@@ -3,12 +3,7 @@
 from enum import Enum
 
 
-class PrimitiveShape(str, Enum):
-    BOX = "box"
-    CYLINDER = "cylinder"
-    SPHERE = "sphere"
-    CONE = "cone"
-    PLANE = "plane"
+from shapeforge.primitives import PrimitiveShape
 
 
 class RenderEngine(str, Enum):
