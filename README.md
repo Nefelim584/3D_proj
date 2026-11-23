@@ -1,242 +1,257 @@
 <div align="center">
 
-# 🧊 AI Photo-to-3D Studio
+# Photo-to-3D Studio
 
-**Autonomous agentic pipeline reconstructing clean, parametric 3D assets from casual photos.**
+**Turn a small set of reference photos into an editable, parametric 3D asset.**
 
-[![Python](https://img.shields.io/badge/Python-3.12%2B-blue?logo=python&logoColor=white)](https://python.org)
-[![Blender](https://img.shields.io/badge/Blender-4.0%2B-orange?logo=blender&logoColor=white)](https://blender.org)
-[![Tests](https://img.shields.io/badge/Tests-260%20Passed%2C%201%20Skipped-brightgreen?logo=pytest&logoColor=white)](#testing)
-[![Architecture](https://img.shields.io/badge/Engine-CPU--First%20Headless-lightgrey)](#key-advantages)
-[![License](https://img.shields.io/badge/License-Apache%202.0-purple.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Blender](https://img.shields.io/badge/Blender-4.0%2B-E87D0D?logo=blender&logoColor=white)](https://www.blender.org/)
+[![Tests](https://img.shields.io/badge/tests-260%20passed%20%7C%201%20skipped-2EA44F?logo=pytest&logoColor=white)](#development)
+[![License](https://img.shields.io/badge/license-Apache%202.0-6E7781.svg)](LICENSE)
 
-<p align="center">
-  <a href="#-quickstart">Quickstart</a> •
-  <a href="#-architecture">Architecture</a> •
-  <a href="#-cli-usage">CLI Reference</a> •
-  <a href="#-interactive-inspection-report">Interactive Report</a> •
-  <a href="#-key-advantages">Why Procedural 3D?</a>
-</p>
-
----
+<a href="#overview">Overview</a> |
+<a href="#quickstart">Quickstart</a> |
+<a href="#architecture">Architecture</a> |
+<a href="#cli">CLI</a> |
+<a href="#development">Development</a>
 
 </div>
 
-## 💡 Overview
+## Overview
 
-**AI Photo-to-3D Studio** converts 2–4 casual smartphone snapshots into clean, production-ready `.glb` and `.blend` 3D assets.
+Photo-to-3D Studio reconstructs rigid, furniture-like and architectural subjects
+from casual multi-view photographs. It combines vision-language analysis with a
+deterministic compiler and headless Blender execution.
 
-Geometry from uncalibrated photos is stored as normalized proportions. Metric dimensions are emitted only when a user reference, EXIF estimate, family parameters, or labelled category prior supplies a scale; otherwise the manifest reports `proportion_only`.
+The result is a clean `.glb` asset, a `.blend` scene, rendered preview views,
+and a session manifest containing diagnostics, scale provenance, material
+validation, and objective silhouette metrics.
 
-Unlike 3D diffusion or NeRF models that produce heavy, uneditable, non-manifold point clouds requiring high-end GPUs, this studio operates on an **Agentic Procedural Paradigm**:
-1. Multimodal AI decomposes objects into semantic components and dimensions; material colors and finish statistics are measured from the source pixels.
-2. A deterministic compiler translates the structured decomposition into an internal **Geometric DSL** script.
-3. A headless Blender engine executes geometry generation, automated camera auto-framing, studio lighting, and multi-view rendering with a CPU-first path.
-4. An iterative **Visual Critic** evaluates rendered views against the source photos to self-correct proportions and fine-tune materials.
+> **Scope:** The system is designed for constructive, parametric subjects.
+> Organic forms, faces, animals, cloth, and unstructured landscapes are
+> rejected or reported as unsupported.
+
+## Highlights
+
+- **Typed parametric families** for tables, chairs, shelves, walls, rooms,
+  stairs, roofs, houses, and related subjects.
+- **Deterministic compilation:** the model produces structured data; only a
+  fixed application template is executed.
+- **Objective image evaluation:** CPU silhouette segmentation and per-view
+  silhouette IoU complement categorical visual feedback.
+- **Measured materials:** dominant colors and surface statistics are sampled
+  from source image regions where possible.
+- **Explicit scale semantics:** outputs distinguish metric scale from
+  proportion-only reconstruction.
+- **Editable output:** generated components remain editable through ShapeForge
+  and Blender rather than being a frozen neural mesh.
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    Photos["📸 Input Photos"] --> Gatekeeper["🛡️ Gatekeeper Agent"]
-    Gatekeeper --> Analyzer["📐 Vision Analyzer"]
-    Analyzer --> Compiler["🧩 Deterministic Compiler (DSL)"]
-    Compiler --> Sandbox["⚙️ Blender Execution (CPU)"]
-    Sandbox --> Critic["🔍 Visual Critic Agent"]
-    Critic -- "Structured Refinement (score < 0.85)" --> Compiler
-    Critic -- "Approved" --> Output["📦 GLB + BLEND + HTML Report"]
+    A[Reference photos] --> B[Preprocessing]
+    B --> C[Gatekeeper]
+    C --> D[Family analyzer]
+    D --> E[Deterministic compiler]
+    E --> F[Blender execution]
+    F --> G[Silhouette critic]
+    G -->|Objective refinement| E
+    F --> H[GLB + BLEND + report]
 ```
 
----
+### Pipeline stages
 
-## ⚡ Key Advantages
+1. **Preprocessing** normalizes images, creates contact sheets, estimates
+   subject bounds, and writes CPU silhouette masks.
+2. **Gatekeeper** checks whether the subject is suitable for a supported
+   parametric family. Missing viewpoints are reported as recommendations rather
+   than treated as an automatic rejection.
+3. **Analyzer** selects a family and fills its typed parameter schema. A
+   constrained primitive representation remains available as an explicit,
+   lower-confidence fallback.
+4. **Compiler** validates and repairs structured parameters, then emits a
+   fixed ShapeForge scene-building script. No LLM-generated Python is executed.
+5. **Blender execution** runs the deterministic script once, writes `.glb`,
+   `.blend`, renders, and structured result data.
+6. **Critic** pairs source photos with matching renders, computes silhouette IoU,
+   obtains categorical observations, and can apply one bounded refinement pass.
 
-| Metric | Traditional 3D Diffusion / NeRF | AI Photo-to-3D Studio |
-| :--- | :--- | :--- |
-| **Mesh Topology** | Noisy, non-manifold, dense voxel meshes | **Clean, lightweight parametric CAD primitives** |
-| **File Footprint** | 50 MB – 500 MB | **50 KB – 500 KB (.glb)** |
-| **Compute Profile** | 16 GB – 48 GB VRAM GPU clusters | **Standard CPU (Zero GPU required)** |
-| **Editability** | Frozen, triangular soup (nearly impossible to edit) | **Parametric components editable through ShapeForge / Blender hierarchy** |
-| **Geometry Safety** | Glitches, self-intersections, inverted normals | **Auto-clamped bevels, automated CSG cutter lifecycles** |
-| **Metric Scale** | Often unavailable or implicit | **Explicit scale source in the manifest; proportion-only fallback when uncalibrated** |
-| **Image Evaluation** | Often optimized perceptually or implicitly | **Per-view CPU silhouette IoU plus categorical visual feedback** |
-| **Model Portability** | Custom neural runtimes or heavy textures | **Universal `.glb` / `.gltf` with PBR materials** |
+ShapeForge is the canonical scene-construction layer. The historical
+`photo_to_3d.dsl` import path remains available as a compatibility wrapper.
 
----
+## Quickstart
 
-## 🚀 Quickstart
+### Requirements
 
-### 1. Prerequisites & Installation
+- Python 3.12 or newer
+- Blender 4.0 or newer
+- Ollama with the configured local models, or an OpenAI/Gemini API key
 
-- **Python 3.12+**
-- **Blender 4.0+** (accessible in system `PATH` or `/Applications/Blender.app`)
-- Local LLM via [Ollama](https://ollama.com) (`qwen2-vl`, `qwen2.5-coder`) **or** Cloud API keys (`OPENAI_API_KEY`, `GEMINI_API_KEY`)
+### Install
 
 ```bash
-# Clone repository
 git clone https://github.com/Nefelim584/3D_proj.git
-cd 3Dmodelling
+cd 3D_proj
 
-# Install dependencies in virtual environment
 python -m venv .venv
 source .venv/bin/activate
 pip install -e .
-pip install --group dev
 ```
 
-### 2. Verify Your Environment
-
-Check Blender detection, local AI gateway connectivity, and storage permissions with a single command:
+Install development dependencies when working on the project:
 
 ```bash
-photo-to-3d doctor
+pip install pytest pytest-cov
 ```
 
-```text
-============================================================
-             Photo-to-3D Studio Doctor Diagnostic          
-============================================================
--- Runtime --
-  [✓] Python Runtime: Python 3.12 on Darwin (arm64)
--- Dependencies --
-  [✓] Core Dependencies: All required packages available (pydantic, pillow, httpx)
--- Engines --
-  [✓] Blender 3D Engine: Headless Blender detected (v5.2.0)
--- AI Models --
-  [✓] Local Ollama Gateway: Ollama server reachable (v0.5.1)
--- Storage --
-  [✓] Storage Access: Storage directory writable: /out/sessions
-------------------------------------------------------------
-OVERALL STATUS: READY
-```
-
-### Supported environment variables
-
-| Variable | Purpose |
-|---|---|
-| `PHOTO3D_MODEL_PROVIDER` | `local`/`ollama`, `openai`, `gemini`, or `mock` |
-| `PHOTO3D_API_KEY` | Explicit API key override for the selected cloud provider |
-| `OPENAI_API_KEY` / `GEMINI_API_KEY` | Provider-specific cloud credentials |
-| `PHOTO3D_BASE_URL` | OpenAI-compatible or local gateway base URL |
-| `PHOTO3D_VISION_MODEL` / `PHOTO3D_CODER_MODEL` | Requested model identifiers |
-| `OLLAMA_HOST` | Ollama server used by the doctor and local gateway |
-| `PHOTO3D_BLENDER` / `SHAPEFORGE_BLENDER` / `BLENDER_PATH` | Blender executable override |
-| `PHOTO3D_STORAGE_DIR` | Session output directory |
-
-`photo-to-3d doctor` checks the provider selected by `PHOTO3D_MODEL_PROVIDER`,
-including credentials and gateway/model availability; it does not treat an
-unselected provider's key as pipeline readiness.
-
-### 3. Reconstruct a 3D Model
+### Run a reconstruction
 
 ```bash
-# Reconstruct from casual snapshots
 photo-to-3d build photos/front.jpg photos/side.jpg \
   --prompt "mid-century wooden coffee table" \
   --enable-critic
 ```
 
----
+The command writes a session directory under `out/sessions/` unless
+`--output-dir` is supplied.
 
-## 🛠️ CLI Reference
-
-### `photo-to-3d build`
-Executes the full reconstruction pipeline.
+### Check the environment
 
 ```bash
-photo-to-3d build <image_paths...> [options]
+photo-to-3d doctor
 ```
 
-| Flag | Description | Default |
-| :--- | :--- | :--- |
-| `-o, --output-dir` | Target directory for session artifacts | `out/sessions/<session_id>` |
-| `-p, --prompt` | Textual hint describing the object category and details | `None` |
-| `--engine` | Headless render engine: `WORKBENCH`, `EEVEE`, `CYCLES` | `WORKBENCH` |
-| `--provider` | AI Model Provider: `local`, `ollama`, `openai`, `gemini` | `local` |
-| `--vision-model` | Multimodal Vision model identifier | `qwen2-vl:7b` |
-| `--coder-model` | Code generation model identifier | `qwen2.5-coder:7b` |
-| `--enable-critic` | Activate Visual Critic comparison and iterative refinement | `False` |
-| `--no-report` | Skip generating the interactive HTML inspection report | `False` |
-| `--json` | Output machine-readable JSON payload to stdout | `False` |
+The doctor checks the selected provider, credentials, configured model
+availability, Blender, dependencies, and storage access.
 
-### `photo-to-3d inspect`
-Inspects an existing generation session and opens its diagnostic report.
+## Configuration
+
+The pipeline uses the following environment variables:
+
+| Variable | Description |
+| --- | --- |
+| `PHOTO3D_MODEL_PROVIDER` | `local`, `ollama`, `openai`, `gemini`, or `mock` |
+| `PHOTO3D_API_KEY` | Explicit API-key override for the selected cloud provider |
+| `OPENAI_API_KEY` | OpenAI credential when the provider is `openai` |
+| `GEMINI_API_KEY` | Gemini credential when the provider is `gemini` |
+| `PHOTO3D_BASE_URL` | Custom OpenAI-compatible or local gateway URL |
+| `PHOTO3D_VISION_MODEL` | Vision model identifier |
+| `PHOTO3D_CODER_MODEL` | Coder model identifier |
+| `OLLAMA_HOST` | Ollama server URL used by local operation and diagnostics |
+| `PHOTO3D_BLENDER` | Preferred Blender executable path |
+| `SHAPEFORGE_BLENDER` | Alternate Blender executable path |
+| `BLENDER_PATH` | Legacy Blender executable path |
+| `PHOTO3D_STORAGE_DIR` | Default session output directory |
+
+`PHOTO3D_API_KEY` takes precedence over provider-specific cloud keys.
+
+## CLI
+
+### Build
+
+```text
+photo-to-3d build <images...> [options]
+```
+
+Common options:
+
+| Option | Purpose |
+| --- | --- |
+| `-o, --output-dir PATH` | Session output directory |
+| `-p, --prompt TEXT` | Subject or category hint |
+| `--provider NAME` | Override the configured model provider |
+| `--vision-model NAME` | Override the vision model |
+| `--coder-model NAME` | Override the coder model |
+| `--engine NAME` | `WORKBENCH`, `EEVEE`, or `CYCLES` |
+| `--reference-dimension METERS` | Supply one known physical dimension |
+| `--reference-axis AXIS` | `width`, `depth`, or `height` |
+| `--enable-critic` | Enable objective critic and refinement |
+| `--no-report` | Skip HTML report generation |
+| `--json` | Emit a machine-readable result |
+
+### Inspect
 
 ```bash
-# Display summary in terminal
-photo-to-3d inspect out/sessions/session_abc123
-
-# Launch interactive 3D report in your default browser
-photo-to-3d inspect out/sessions/session_abc123 --open
+photo-to-3d inspect out/sessions/<session-id>
+photo-to-3d inspect out/sessions/<session-id> --open
 ```
 
-### `photo-to-3d doctor`
-Audits runtime dependencies, Blender availability, and AI API endpoints.
+### Doctor
 
 ```bash
-photo-to-3d doctor [--json]
+photo-to-3d doctor
+photo-to-3d doctor --json
 ```
 
----
+## Session output
 
-## 🔍 Interactive Inspection Report
+A successful session may contain:
 
-Every build session automatically generates an interactive HTML dashboard (`report.html`).
-The report embeds session assets using relative paths, but the 3D viewer runtime is
-loaded from Google's CDN, so offline or restrictive `file://` environments may
-show the report without an interactive model viewer.
+```text
+session/
+├── model.glb
+├── scene.blend
+├── report.html
+├── session_manifest.json
+├── inputs/
+├── renders/
+├── artifacts/
+│   ├── critic/
+│   ├── silhouettes/
+│   └── decomposition.json
+└── logs/
+```
 
-- **Interactive 3D Viewer:** Orbit, pan, and zoom the generated `.glb` asset directly in the browser via `<model-viewer>`.
-- **Render Gallery:** Multi-angle canonical projections (Front, Right, Top, Isometric) and 360° turntable animations.
-- **Visual Critic Inspection:** Side-by-side comparisons `[ Photo | 3D Render ]` alongside component-level evaluation scores.
-- **Source Breakdown:** Normalized photos, silhouette masks, IoU metrics, scale evidence, stage timings, and generated ShapeForge scripts.
+The manifest records `scale_source`, `silhouette_iou`,
+`silhouette_iou_by_view`, stage timings, degradations, and artifact paths.
 
----
+The HTML report uses relative session assets, but its interactive
+`<model-viewer>` runtime is loaded from Google's CDN. Offline or restrictive
+`file://` environments may therefore display the report without an interactive
+3D viewer.
 
-## 🏛️ Autonomous Agent Architecture
+## ShapeForge
 
-The studio combines three model-driven stages with deterministic compilation and execution:
+ShapeForge is the measurement-driven scene layer used by the compiler and also
+provides a standalone Python API:
 
-ShapeForge is the canonical scene-construction package. Its Blender add-on remains
-supported for measurement-driven authoring; `photo_to_3d.dsl` is now a compatibility
-import surface for existing integrations and generated scenes.
+```python
+from shapeforge import Scene
+from shapeforge.structures import Table
 
-1. **🛡️ Gatekeeper Agent (`GatekeeperStage`)**  
-   Pre-generation suitability filter. Checks whether the subject is compatible with a supported parametric family and detects unsupported organic/fluid geometries (e.g. human faces, animals). Viewpoint limitations are reported as actionable advisories for fitting.
+scene = Scene(name="Example")
+scene.add(Table(width="1.2m", depth="0.7m", height="0.75m"))
+```
 
-2. **📐 Vision Analyzer Agent (`AnalyzerStage`)**  
-   Spatial reasoning model. First classifies the subject into a supported typed family (table, chair, shelf, architectural elements, and more), then fills that family's generated parameter schema. Unsupported categories use the explicit generic primitive fallback with lower confidence.
+Its Blender add-on remains in scope for interactive, measurement-driven scene
+authoring.
 
-3. **🧩 Deterministic Compiler (`CoderStage`)**
-   Validates family constraints, repairs bounded parameter violations, and translates the resulting decomposition into a fixed Python template powered by ShapeForge's canonical `SceneBuilder` boundary. No LLM-generated Python is executed. The legacy `photo_to_3d.dsl` import remains a compatibility shim during migration.
+## Development
 
-4. **⚙️ Blender Execution (`SandboxStage`)**
-   Executes the deterministic script once in a temporary attempt directory and reports Blender failures explicitly; identical scripts are not retried through an LLM repair loop.
-
-   This subprocess boundary is for timeout control and artifact isolation only,
-   not a security sandbox. The executed script is fixed application-generated
-   compiler output; untrusted user-authored Python is not accepted as input.
-
-5. **🔍 Visual Critic Agent (`CriticStage`)**  
-   Performs closed-loop quality control. Pairs rendered camera projections with matching source photos, computes objective silhouette IoU per view, uses the VLM for categorical observations, and executes a targeted single-turn refinement pass when needed.
-
----
-
-## 🧪 Testing
-
-The codebase maintains rigorous unit and end-to-end integration coverage across all pipeline stages:
+Run the complete test suite:
 
 ```bash
-# Run all photo-to-3d tests
-pytest tests/test_photo_to_3d/
-
-# Run specific stage test suites
-pytest tests/test_photo_to_3d/test_e2e_pipeline.py -v   # Full E2E Orchestrator
-pytest tests/test_photo_to_3d/test_critic.py -v         # Visual Critic & Refinement
-pytest tests/test_photo_to_3d/test_silhouette.py -v     # Objective silhouette IoU benchmark
-pytest tests/test_photo_to_3d/test_cli.py -v            # CLI & HTML Report Generator
+.venv/bin/pytest --no-cov -q
 ```
 
----
+Run focused suites:
 
-## 📄 License
+```bash
+.venv/bin/pytest --no-cov -q tests/test_photo_to_3d/test_silhouette.py
+.venv/bin/pytest --no-cov -q tests/test_photo_to_3d/test_gatekeeper.py
+.venv/bin/pytest --no-cov -q tests/test_photo_to_3d/test_e2e_pipeline.py
+```
+
+Additional checks:
+
+```bash
+.venv/bin/python -m compileall -q src/photo_to_3d src/shapeforge
+git diff --check
+```
+
+## License
+
+Copyright (c) 2026 Nefelim584.
 
 Distributed under the [Apache License 2.0](LICENSE).
