@@ -1,6 +1,5 @@
 """Factory for instantiating model providers according to application configuration."""
 
-from typing import Optional
 
 from photo_to_3d.config import ModelGatewayConfig
 from photo_to_3d.gateway.base import BaseModelProvider
@@ -55,6 +54,7 @@ class ModelGatewayFactory:
                 raise ValueError(
                     "Model provider 'openai' requires OPENAI_API_KEY or PHOTO3D_API_KEY."
                 )
+            config.resolve_vision_model()
             base_url = config.base_url or "https://api.openai.com/v1"
             return OpenAICompatibleProvider(
                 name="OpenAI",
@@ -65,6 +65,7 @@ class ModelGatewayFactory:
         elif provider_type == "gemini":
             if not config.api_key:
                 raise ValueError("Model provider 'gemini' requires an api_key in configuration.")
+            config.resolve_vision_model()
             return GeminiProvider(api_key=config.api_key)
 
         elif provider_type == "mock":

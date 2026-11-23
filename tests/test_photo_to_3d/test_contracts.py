@@ -1,6 +1,7 @@
 """Unit tests for Photo-to-3D Pydantic data schemas and contracts."""
 
 from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -19,7 +20,6 @@ from photo_to_3d.models.decomposition import (
 from photo_to_3d.models.input import (
     ImageInput,
     PipelineInput,
-    RenderSettings,
 )
 from photo_to_3d.models.output import (
     PipelineOutput,
@@ -86,6 +86,42 @@ class TestDecompositionContracts:
                 dimensions=(0.05, 0.05, -0.5),  # negative height
             )
 
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_component_spec_rejects_non_finite_dimensions(self, bad):
+        with pytest.raises(ValidationError):
+            ComponentSpec(name="leg", dimensions=(bad, 0.1, 0.4))
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_component_spec_rejects_non_finite_position(self, bad):
+        with pytest.raises(ValidationError):
+            ComponentSpec(name="leg", dimensions=(0.1, 0.1, 0.4), position=(bad, 0.0, 0.0))
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_component_spec_rejects_non_finite_rotation(self, bad):
+        with pytest.raises(ValidationError):
+            ComponentSpec(name="leg", dimensions=(0.1, 0.1, 0.4), rotation=(0.0, bad, 0.0))
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+    def test_component_spec_rejects_non_finite_bevel(self, bad):
+        with pytest.raises(ValidationError):
+            ComponentSpec(name="leg", dimensions=(0.1, 0.1, 0.4), bevel_radius=bad)
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+    def test_color_spec_rejects_non_finite_roughness(self, bad):
+        with pytest.raises(ValidationError):
+            ColorSpec(hex_color="#808080", roughness=bad)
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+    def test_bounding_box_rejects_non_finite(self, bad):
+        with pytest.raises(ValidationError):
+            BoundingBox(width=bad, depth=0.8, height=0.75)
+
+    def test_non_finite_assignment_is_rejected_after_construction(self):
+        comp = ComponentSpec(name="leg", dimensions=(0.1, 0.1, 0.4))
+        with pytest.raises(ValidationError):
+            comp.dimensions = (float("nan"), 0.1, 0.4)
+        assert comp.dimensions == (0.1, 0.1, 0.4)
+
     def test_bounding_box(self):
         bbox = BoundingBox(width=1.0, depth=0.8, height=0.75)
         assert bbox.dimensions == (1.0, 0.8, 0.75)
@@ -110,6 +146,59 @@ class TestDecompositionContracts:
         )
         assert decomp.category == "furniture/table"
         assert len(decomp.components) == 1
+
+    def test_object_decomposition_rejects_unknown_parent(self):
+        with pytest.raises(ValidationError) as exc:
+            ObjectDecomposition(
+                category="furniture/table",
+                description="Leg parented to a component that does not exist",
+                bounding_box=BoundingBox(width=1.0, depth=1.0, height=1.0),
+                components=[
+                    ComponentSpec(name="leg", dimensions=(0.1, 0.1, 0.4), parent="ghost"),
+                ],
+            )
+        assert "Unknown component parent" in str(exc.value)
+
+    def test_object_decomposition_rejects_parent_cycle(self):
+        with pytest.raises(ValidationError) as exc:
+            ObjectDecomposition(
+                category="furniture/table",
+                description="Two components parented to each other",
+                bounding_box=BoundingBox(width=1.0, depth=1.0, height=1.0),
+                components=[
+                    ComponentSpec(name="alpha", dimensions=(1.0, 1.0, 1.0), parent="beta"),
+                    ComponentSpec(name="beta", dimensions=(1.0, 1.0, 1.0), parent="alpha"),
+                ],
+            )
+        assert "Cyclic component parent chain" in str(exc.value)
+
+    def test_object_decomposition_rejects_self_parent(self):
+        with pytest.raises(ValidationError) as exc:
+            ObjectDecomposition(
+                category="furniture/table",
+                description="Component parented to itself",
+                bounding_box=BoundingBox(width=1.0, depth=1.0, height=1.0),
+                components=[
+                    ComponentSpec(name="alpha", dimensions=(1.0, 1.0, 1.0), parent="alpha"),
+                ],
+            )
+        assert "Cyclic component parent chain" in str(exc.value)
+
+    def test_object_decomposition_accepts_deep_parent_chain(self):
+        decomp = ObjectDecomposition(
+            category="furniture/shelf",
+            description="Long but acyclic parent chain",
+            bounding_box=BoundingBox(width=1.0, depth=1.0, height=1.0),
+            components=[
+                ComponentSpec(
+                    name=f"part_{index}",
+                    dimensions=(0.1, 0.1, 0.1),
+                    parent=f"part_{index - 1}" if index else None,
+                )
+                for index in range(50)
+            ],
+        )
+        assert len(decomp.components) == 50
 
 
 class TestOutputContracts:

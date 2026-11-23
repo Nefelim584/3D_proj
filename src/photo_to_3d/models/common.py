@@ -1,28 +1,36 @@
 """Common enums and value objects for the 3D generation pipeline."""
 
-from enum import Enum
-
+from enum import StrEnum
 
 from shapeforge.primitives import PrimitiveShape
 
+__all__ = [
+    "BackgroundStyle",
+    "CameraProjection",
+    "PipelineStatus",
+    "PrimitiveShape",
+    "RenderEngine",
+    "ViewType",
+]
 
-class RenderEngine(str, Enum):
+
+class RenderEngine(StrEnum):
     WORKBENCH = "WORKBENCH"
     EEVEE = "BLENDER_EEVEE_NEXT"
     CYCLES = "CYCLES"
 
 
-class CameraProjection(str, Enum):
+class CameraProjection(StrEnum):
     PERSPECTIVE = "perspective"
     ORTHOGRAPHIC = "orthographic"
 
 
-class BackgroundStyle(str, Enum):
+class BackgroundStyle(StrEnum):
     STUDIO = "studio"
     TRANSPARENT = "transparent"
 
 
-class ViewType(str, Enum):
+class ViewType(StrEnum):
     FRONT = "front"
     BACK = "back"
     LEFT = "left"
@@ -34,7 +42,7 @@ class ViewType(str, Enum):
     UNKNOWN = "unknown"
 
 
-class PipelineStatus(str, Enum):
+class PipelineStatus(StrEnum):
     PENDING = "pending"
     PROCESSING = "processing"
     SUCCESS = "success"

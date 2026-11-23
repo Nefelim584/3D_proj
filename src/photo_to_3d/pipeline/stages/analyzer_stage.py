@@ -1,13 +1,11 @@
 """Pipeline stage deconstructing input images into an ObjectDecomposition."""
 
 from pathlib import Path
-from typing import Optional
 
 from photo_to_3d.agents.analyzer import DecompositionGranularity, VisionAnalyzerAgent
 from photo_to_3d.gateway.factory import ModelGatewayFactory
 from photo_to_3d.imaging.contact_sheet import ContactSheetBuilder
 from photo_to_3d.materials.sampler import MaterialSampler
-from photo_to_3d.models.decomposition import ObjectDecomposition
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
 
 
@@ -16,7 +14,7 @@ class AnalyzerStage(PipelineStage):
 
     def __init__(
         self,
-        agent: Optional[VisionAnalyzerAgent] = None,
+        agent: VisionAnalyzerAgent | None = None,
         granularity: DecompositionGranularity = DecompositionGranularity.MACRO,
         name: str = "AnalyzerStage",
     ) -> None:
@@ -26,15 +24,24 @@ class AnalyzerStage(PipelineStage):
 
     async def execute(self, context: StageContext) -> StageContext:
         agent = self.agent
-        if not agent:
-            provider = ModelGatewayFactory.create(context.config.models)
-            agent = VisionAnalyzerAgent(
-                provider=provider,
-                vision_model=context.config.models.vision_model,
-                granularity=self.granularity,
-                timeout_seconds=context.config.models.timeout_seconds,
-            )
+        if agent:
+            return await self._analyze(context, agent)
 
+        provider = ModelGatewayFactory.create(context.config.models)
+        try:
+            return await self._analyze(
+                context,
+                VisionAnalyzerAgent(
+                    provider=provider,
+                    vision_model=context.config.models.resolve_vision_model(),
+                    granularity=self.granularity,
+                    timeout_seconds=context.config.models.timeout_seconds,
+                ),
+            )
+        finally:
+            await provider.aclose()
+
+    async def _analyze(self, context: StageContext, agent: VisionAnalyzerAgent) -> StageContext:
         # 1. Locate or synthesize contact sheet grid
         contact_sheet_path = context.metadata.get("contact_sheet_path")
         if not contact_sheet_path or not Path(contact_sheet_path).is_file():

@@ -42,7 +42,9 @@ def _property(name: str, spec: ParamSpec, default: Any) -> Any:
     if spec.kind == "angle":
         return bpy.props.FloatProperty(name=label, description=doc, default=math.radians(default), subtype="ANGLE")
     if spec.kind == "integer":
-        return bpy.props.IntProperty(name=label, description=doc, default=int(default), min=int(spec.min or 0), soft_max=64)
+        return bpy.props.IntProperty(
+            name=label, description=doc, default=int(default), min=int(spec.min or 0), soft_max=64
+        )
     if spec.kind == "number":
         return bpy.props.FloatProperty(name=label, description=doc, default=float(default))
     if spec.kind == "flag":
@@ -131,7 +133,9 @@ def _make_operator(type_name: str, cls: type[Structure]) -> type:
         {
             "bl_idname": f"shapeforge.add_{type_name}",
             "bl_label": _title(type_name),
-            "bl_description": (cls.description() or f"Add a {_title(type_name).lower()} from measurements").splitlines()[0],
+            "bl_description": (
+                cls.description() or f"Add a {_title(type_name).lower()} from measurements"
+            ).splitlines()[0],
             "bl_options": {"REGISTER", "UNDO"},
             "__annotations__": annotations,
             "invoke": invoke,

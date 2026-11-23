@@ -4,6 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 from PIL import Image, ImageDraw
 
@@ -12,7 +13,6 @@ from photo_to_3d.agents.critic_protocol import (
     CriticAspect,
     CriticFeedbackItem,
     CriticSeverity,
-    ViewPair,
     VisualCriticEvaluation,
 )
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
@@ -21,7 +21,6 @@ from photo_to_3d.coding.compiler import DecompositionCompiler
 from photo_to_3d.config import AppConfig, StorageConfig
 from photo_to_3d.gateway.factory import MockModelProvider
 from photo_to_3d.imaging.critic_pairing import ViewPairer
-from photo_to_3d.imaging.preprocessor import NormalizedImage
 from photo_to_3d.models.common import PipelineStatus, PrimitiveShape, ViewType
 from photo_to_3d.models.decomposition import (
     BoundingBox,
@@ -37,9 +36,7 @@ from photo_to_3d.pipeline.stages.analyzer_stage import AnalyzerStage
 from photo_to_3d.pipeline.stages.coder_stage import CoderStage
 from photo_to_3d.pipeline.stages.critic_stage import CriticStage
 from photo_to_3d.pipeline.stages.gatekeeper_stage import GatekeeperStage
-from photo_to_3d.pipeline.stages.preprocessing_stage import PreprocessingStage
 from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
-from photo_to_3d.sandbox.execution_sandbox import SelfHealingSandbox
 
 
 @pytest.fixture
@@ -210,7 +207,9 @@ class TestVisualCriticAgent:
         assert ev.issues[0].aspect == CriticAspect.PROPORTIONS
         assert ev.issues[0].severity == CriticSeverity.MINOR
 
-    def test_critic_agent_approves_high_fidelity(self, tmp_path, sample_source_photos, mock_render_artifacts, sample_table_decomposition):
+    def test_critic_agent_approves_high_fidelity(
+        self, tmp_path, sample_source_photos, mock_render_artifacts, sample_table_decomposition
+    ):
         pairs = ViewPairer.pair_views(sample_source_photos, mock_render_artifacts)
 
         mock_vlm_json = json.dumps({
@@ -232,7 +231,9 @@ class TestVisualCriticAgent:
         assert evaluation.needs_refinement is False
         assert len(evaluation.issues) == 0
 
-    def test_critic_agent_flags_refinement_needed(self, sample_source_photos, mock_render_artifacts, sample_table_decomposition):
+    def test_critic_agent_flags_refinement_needed(
+        self, sample_source_photos, mock_render_artifacts, sample_table_decomposition
+    ):
         pairs = ViewPairer.pair_views(sample_source_photos, mock_render_artifacts)
 
         mock_vlm_json = json.dumps({
@@ -468,6 +469,123 @@ class TestCriticStageLifecycle:
         # Status remains PROCESSING (not crashed) and retains valid original GLB
         assert updated_ctx.status == PipelineStatus.PROCESSING
         assert updated_ctx.model_path.is_file()
+
+    def test_failed_refinement_does_not_overwrite_published_artifacts(self, stage_context):
+        """A refinement that dies after writing a partial GLB must not replace the good one."""
+        paths = stage_context.paths
+        paths.model_file.parent.mkdir(parents=True, exist_ok=True)
+        paths.model_file.write_bytes(b"ORIGINAL_VALID_GLB")
+        paths.script_file.parent.mkdir(parents=True, exist_ok=True)
+        paths.script_file.write_text("# original script", encoding="utf-8")
+        original_decomposition = stage_context.decomposition.model_copy(deep=True)
+
+        mock_critic = MagicMock(spec=VisualCriticAgent)
+        mock_critic.critique = AsyncMock(
+            return_value=VisualCriticEvaluation(
+                overall_score=0.40,
+                needs_refinement=True,
+                summary="Tabletop proportions are wrong",
+                issues=[
+                    CriticFeedbackItem(
+                        aspect=CriticAspect.PROPORTIONS,
+                        component_name="tabletop",
+                        observation="Too thin",
+                        suggested_action="Thicken the tabletop",
+                        parameter_updates={"dimensions": [1.0, 0.6, 0.08]},
+                    )
+                ],
+            )
+        )
+
+        mock_runner = MagicMock(spec=BlenderRunner)
+
+        def crashing_run(job: BlenderJobInput, timeout=None):
+            # Blender flushed a truncated GLB before dying, which the sandbox salvages.
+            job.output_glb_path.parent.mkdir(parents=True, exist_ok=True)
+            job.output_glb_path.write_bytes(b"TRUNCATED_GLB")
+            return BlenderJobResult(
+                success=False,
+                exit_code=1,
+                error_message="Blender crashed mid-export",
+                salvaged_partial_results=True,
+                model_path=job.output_glb_path,
+            )
+
+        mock_runner.run.side_effect = crashing_run
+
+        stage = CriticStage(
+            critic_agent=mock_critic,
+            runner=mock_runner,
+            min_acceptable_score=0.85,
+        )
+
+        updated_ctx = asyncio.run(stage.execute(stage_context))
+
+        assert updated_ctx.metadata["refinement_success"] is False
+        assert "CriticStage:refinement_failed" in updated_ctx.degradations
+        assert paths.model_file.read_bytes() == b"ORIGINAL_VALID_GLB"
+        assert paths.script_file.read_text(encoding="utf-8") == "# original script"
+        assert updated_ctx.decomposition == original_decomposition
+
+    def test_refinement_scratch_is_isolated_from_the_session(self, stage_context):
+        """Refinement must not reuse the first pass's scratch directory."""
+        paths = stage_context.paths
+        first_pass_scratch = paths.session_dir / "scratch" / "attempt_1"
+        first_pass_scratch.mkdir(parents=True, exist_ok=True)
+        (first_pass_scratch / "model.glb").write_bytes(b"FIRST_PASS_GLB")
+
+        mock_critic = MagicMock(spec=VisualCriticAgent)
+        mock_critic.critique = AsyncMock(
+            return_value=VisualCriticEvaluation(
+                overall_score=0.40,
+                needs_refinement=True,
+                summary="Needs refinement",
+            )
+        )
+
+        mock_runner = MagicMock(spec=BlenderRunner)
+        observed_scratch: list[Path] = []
+
+        def recording_run(job: BlenderJobInput, timeout=None):
+            observed_scratch.append(job.script_path.parent)
+            return BlenderJobResult(success=False, exit_code=1, error_message="failed")
+
+        mock_runner.run.side_effect = recording_run
+
+        stage = CriticStage(
+            critic_agent=mock_critic,
+            runner=mock_runner,
+            min_acceptable_score=0.85,
+        )
+        asyncio.run(stage.execute(stage_context))
+
+        assert observed_scratch and observed_scratch[0] != first_pass_scratch
+        assert (first_pass_scratch / "model.glb").read_bytes() == b"FIRST_PASS_GLB"
+
+    def test_refinement_is_skipped_without_a_decomposition(self, stage_context):
+        """Refinement recompiles structured parameters, so it needs a decomposition."""
+        stage_context.decomposition = None
+
+        mock_critic = MagicMock(spec=VisualCriticAgent)
+        mock_critic.critique = AsyncMock(
+            return_value=VisualCriticEvaluation(
+                overall_score=0.40,
+                needs_refinement=True,
+                summary="Needs refinement",
+            )
+        )
+        mock_runner = MagicMock(spec=BlenderRunner)
+
+        stage = CriticStage(
+            critic_agent=mock_critic,
+            runner=mock_runner,
+            min_acceptable_score=0.85,
+        )
+        updated_ctx = asyncio.run(stage.execute(stage_context))
+
+        assert updated_ctx.metadata["refinement_applied"] is False
+        assert "CriticStage:no_decomposition_to_refine" in updated_ctx.degradations
+        mock_runner.run.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

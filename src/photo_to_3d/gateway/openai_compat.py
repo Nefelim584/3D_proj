@@ -1,16 +1,12 @@
 """Universal OpenAI-compatible REST adapter for Ollama, llama.cpp, and OpenAI."""
 
 from pathlib import Path
-import asyncio
-from typing import Any, Optional
-
-import httpx
+from typing import Any
 
 from photo_to_3d.gateway.base import (
-    BaseModelProvider,
+    HttpModelProvider,
     ProviderAPIError,
-    ProviderConnectionError,
-    ProviderTimeoutError,
+    post_with_retries,
 )
 from photo_to_3d.gateway.protocol import (
     ChatMessage,
@@ -21,21 +17,20 @@ from photo_to_3d.gateway.protocol import (
 )
 
 
-class OpenAICompatibleProvider(BaseModelProvider):
+class OpenAICompatibleProvider(HttpModelProvider):
     """Adapter executing requests against any OpenAI-compatible /v1/chat/completions endpoint."""
 
     def __init__(
         self,
         name: str = "OpenAICompatible",
         base_url: str = "http://localhost:11434/v1",
-        api_key: Optional[str] = None,
-        custom_headers: Optional[dict[str, str]] = None,
+        api_key: str | None = None,
+        custom_headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(name=name)
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.custom_headers = custom_headers or {}
-        self._client: httpx.AsyncClient | None = None
 
     def _format_message(self, msg: ChatMessage) -> dict[str, Any]:
         """Formats a ChatMessage into OpenAI multimodal schema."""
@@ -75,31 +70,21 @@ class OpenAICompatibleProvider(BaseModelProvider):
         if request.json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        try:
-            if self._client is None:
-                self._client = httpx.AsyncClient(timeout=60)
-            for attempt in range(3):
-                res = await self._client.post(
-                    endpoint,
-                    json=payload,
-                    headers=headers,
-                    timeout=request.timeout_seconds,
-                )
-                if res.status_code in {429, 500, 502, 503, 504} and attempt < 2:
-                    await asyncio.sleep(0.25 * (2 ** attempt))
-                    continue
-                break
-        except httpx.ConnectError as exc:
-            raise ProviderConnectionError(
+        client = self._ensure_client(request.timeout_seconds)
+        res = await post_with_retries(
+            client,
+            endpoint,
+            payload=payload,
+            headers=headers,
+            timeout_seconds=request.timeout_seconds,
+            connection_message=(
                 f"Cannot connect to model provider at '{self.base_url}'. "
                 f"Please ensure the server (Ollama / llama.cpp / API gateway) is running."
-            ) from exc
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeoutError(
+            ),
+            timeout_message=(
                 f"Request to '{self.base_url}' timed out after {request.timeout_seconds} seconds."
-            ) from exc
-        except Exception as exc:
-            raise ProviderConnectionError(f"Unexpected network error: {str(exc)}") from exc
+            ),
+        )
 
         if res.status_code != 200:
             raise ProviderAPIError(status_code=res.status_code, message=res.text)

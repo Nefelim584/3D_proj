@@ -1,9 +1,9 @@
 """Image preprocessing, EXIF orientation correction, and resolution normalization."""
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence
 
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
 
 from photo_to_3d.models.common import ViewType
@@ -27,9 +27,9 @@ class NormalizedImage(BaseModel):
     original_size: tuple[int, int]
     normalized_size: tuple[int, int]
     view_hint: ViewType = ViewType.UNKNOWN
-    color_reference_path: Optional[Path] = None
+    color_reference_path: Path | None = None
     contrast_applied: bool = False
-    silhouette_path: Optional[Path] = None
+    silhouette_path: Path | None = None
     was_resized: bool = False
     was_reoriented: bool = False
 
@@ -105,7 +105,7 @@ class ImagePreprocessor:
         item: ImageInput,
         output_dir: Path,
         index: int,
-        config: Optional[ImageNormalizationConfig] = None,
+        config: ImageNormalizationConfig | None = None,
     ) -> NormalizedImage:
         """Executes full normalization pipeline on a single input image."""
         cfg = config or ImageNormalizationConfig()
@@ -125,7 +125,7 @@ class ImagePreprocessor:
         out_name = f"norm_{index:02d}_{view_tag}.{cfg.output_format.lower()}"
         out_path = output_dir / out_name
 
-        color_reference_path: Optional[Path] = None
+        color_reference_path: Path | None = None
         if cfg.normalize_contrast:
             color_reference_path = output_dir / f"color_{index:02d}_{view_tag}.{cfg.output_format.lower()}"
             img.save(color_reference_path, format=cfg.output_format)
@@ -150,7 +150,7 @@ class ImagePreprocessor:
         cls,
         items: Sequence[ImageInput],
         output_dir: Path,
-        config: Optional[ImageNormalizationConfig] = None,
+        config: ImageNormalizationConfig | None = None,
     ) -> list[NormalizedImage]:
         """Preprocesses an entire collection of input photographs."""
         results: list[NormalizedImage] = []

@@ -1,9 +1,9 @@
 """Unit tests for the AI Model Gateway, adapters, and JSON extraction."""
 
 import asyncio
-from pathlib import Path
-import pytest
+
 import httpx
+import pytest
 
 from photo_to_3d.config import ModelGatewayConfig
 from photo_to_3d.gateway.base import (
@@ -55,6 +55,179 @@ class TestJSONExtractor:
 
         with pytest.raises(JSONExtractionError):
             JSONExtractor.extract("Just text without any braces or json at all.")
+
+    @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+    def test_extract_rejects_non_finite_literals(self, literal):
+        """json accepts these literals, but they compile into undefined names downstream."""
+        with pytest.raises(JSONExtractionError):
+            JSONExtractor.extract(f'{{"dimensions": [{literal}, 1.0, 1.0]}}')
+
+    @pytest.mark.parametrize("literal", ["NaN", "Infinity"])
+    def test_extract_rejects_non_finite_literals_in_markdown(self, literal):
+        raw = f'```json\n{{"height": {literal}}}\n```'
+        with pytest.raises(JSONExtractionError):
+            JSONExtractor.extract(raw)
+
+
+class TestProviderLifecycle:
+    @staticmethod
+    def _patched_async_client(monkeypatch_ctx, handler):
+        orig = httpx.AsyncClient
+        monkeypatch_ctx.setattr(
+            httpx,
+            "AsyncClient",
+            lambda *a, **kw: orig(transport=httpx.MockTransport(handler), **kw),
+        )
+
+    def test_http_client_is_closed_by_aclose(self):
+        def handler(request: httpx.Request):
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+        provider = OpenAICompatibleProvider(base_url="http://mock-server/v1")
+        req = ModelRequest(messages=[ChatMessage(role="user", content="hi")], model="m")
+
+        async def scenario():
+            await provider.generate(req)
+            assert provider._client is not None
+            opened = provider._client
+            await provider.aclose()
+            return opened
+
+        with pytest.MonkeyPatch.context() as mp:
+            self._patched_async_client(mp, handler)
+            opened = asyncio.run(scenario())
+
+        assert opened.is_closed
+        assert provider._client is None
+
+    def test_async_context_manager_closes_the_client(self):
+        def handler(request: httpx.Request):
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+        req = ModelRequest(messages=[ChatMessage(role="user", content="hi")], model="m")
+
+        async def scenario():
+            async with OpenAICompatibleProvider(base_url="http://mock-server/v1") as provider:
+                await provider.generate(req)
+                opened = provider._client
+            assert provider._client is None
+            return opened
+
+        with pytest.MonkeyPatch.context() as mp:
+            self._patched_async_client(mp, handler)
+            opened = asyncio.run(scenario())
+
+        assert opened.is_closed
+
+    def test_aclose_is_safe_before_any_request(self):
+        provider = OpenAICompatibleProvider(base_url="http://mock-server/v1")
+        asyncio.run(provider.aclose())
+        assert provider._client is None
+
+    def test_transient_connect_error_is_retried(self):
+        attempts = {"count": 0}
+
+        def flaky_handler(request: httpx.Request):
+            attempts["count"] += 1
+            if attempts["count"] < 3:
+                raise httpx.ConnectError("connection refused", request=request)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "recovered"}}]})
+
+        provider = OpenAICompatibleProvider(base_url="http://mock-server/v1")
+        req = ModelRequest(messages=[ChatMessage(role="user", content="hi")], model="m")
+
+        with pytest.MonkeyPatch.context() as mp:
+            self._patched_async_client(mp, flaky_handler)
+            res = asyncio.run(provider.generate(req))
+
+        assert res.content == "recovered"
+        assert attempts["count"] == 3
+
+    def test_transient_read_timeout_is_retried(self):
+        attempts = {"count": 0}
+
+        def flaky_handler(request: httpx.Request):
+            attempts["count"] += 1
+            if attempts["count"] < 2:
+                raise httpx.ReadTimeout("too slow", request=request)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "recovered"}}]})
+
+        provider = OpenAICompatibleProvider(base_url="http://mock-server/v1")
+        req = ModelRequest(messages=[ChatMessage(role="user", content="hi")], model="m")
+
+        with pytest.MonkeyPatch.context() as mp:
+            self._patched_async_client(mp, flaky_handler)
+            res = asyncio.run(provider.generate(req))
+
+        assert res.content == "recovered"
+        assert attempts["count"] == 2
+
+    def test_persistent_connect_error_still_raises_after_retries(self):
+        attempts = {"count": 0}
+
+        def failing_handler(request: httpx.Request):
+            attempts["count"] += 1
+            raise httpx.ConnectError("connection refused", request=request)
+
+        provider = OpenAICompatibleProvider(base_url="http://mock-server/v1")
+        req = ModelRequest(messages=[ChatMessage(role="user", content="hi")], model="m")
+
+        with pytest.MonkeyPatch.context() as mp:
+            self._patched_async_client(mp, failing_handler)
+            with pytest.raises(ProviderConnectionError):
+                asyncio.run(provider.generate(req))
+
+        assert attempts["count"] == 3
+
+    def test_persistent_timeout_raises_timeout_error(self):
+        def failing_handler(request: httpx.Request):
+            raise httpx.ReadTimeout("too slow", request=request)
+
+        provider = OpenAICompatibleProvider(base_url="http://mock-server/v1")
+        req = ModelRequest(messages=[ChatMessage(role="user", content="hi")], model="m")
+
+        with pytest.MonkeyPatch.context() as mp:
+            self._patched_async_client(mp, failing_handler)
+            with pytest.raises(ProviderTimeoutError):
+                asyncio.run(provider.generate(req))
+
+    def test_gemini_client_is_closable(self):
+        def handler(request: httpx.Request):
+            return httpx.Response(200, json={"candidates": []})
+
+        provider = GeminiProvider(api_key="fake")
+        req = ModelRequest(messages=[ChatMessage(role="user", content="hi")], model="m")
+
+        async def scenario():
+            await provider.generate(req)
+            opened = provider._client
+            await provider.aclose()
+            return opened
+
+        with pytest.MonkeyPatch.context() as mp:
+            self._patched_async_client(mp, handler)
+            opened = asyncio.run(scenario())
+
+        assert opened.is_closed
+        assert provider._client is None
+
+
+class TestFactoryModelSelection:
+    @pytest.mark.parametrize("provider", ["openai", "gemini"])
+    def test_cloud_provider_without_explicit_model_is_rejected(self, provider):
+        config = ModelGatewayConfig(provider=provider, api_key="secret")
+        with pytest.raises(ValueError, match="has no default vision model"):
+            ModelGatewayFactory.create(config)
+
+    @pytest.mark.parametrize("provider", ["openai", "gemini"])
+    def test_cloud_provider_with_explicit_model_is_accepted(self, provider):
+        config = ModelGatewayConfig(
+            provider=provider, api_key="secret", vision_model="vision-model-1"
+        )
+        assert ModelGatewayFactory.create(config) is not None
+
+    def test_local_provider_needs_no_explicit_model(self):
+        assert ModelGatewayFactory.create(ModelGatewayConfig(provider="ollama")) is not None
 
 
 class TestOpenAICompatibleProvider:

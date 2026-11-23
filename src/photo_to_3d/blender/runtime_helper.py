@@ -3,7 +3,6 @@
 import argparse
 import sys
 from pathlib import Path
-from typing import Optional
 
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
 
@@ -36,10 +35,10 @@ def load_job_input() -> BlenderJobInput:
 
 def write_job_result(
     success: bool,
-    model_path: Optional[Path] = None,
-    blend_path: Optional[Path] = None,
-    renders: Optional[list[Path]] = None,
-    error_message: Optional[str] = None,
+    model_path: Path | None = None,
+    blend_path: Path | None = None,
+    renders: list[Path] | None = None,
+    error_message: str | None = None,
 ) -> Path:
     """Serializes execution result to the path specified in --result-json."""
     _, result_path = parse_job_cli_args()

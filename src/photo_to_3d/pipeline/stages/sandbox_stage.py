@@ -1,10 +1,8 @@
 """Pipeline stage executing the deterministic SceneBuilder script in Blender."""
 
 from pathlib import Path
-from typing import Optional
 
 from photo_to_3d.blender.runner import BlenderRunner
-from photo_to_3d.gateway.factory import ModelGatewayFactory
 from photo_to_3d.materials.sampler import MaterialSampler
 from photo_to_3d.models.common import PipelineStatus, ViewType
 from photo_to_3d.models.output import RenderArtifact
@@ -17,8 +15,8 @@ class SandboxStage(PipelineStage):
 
     def __init__(
         self,
-        sandbox: Optional[SelfHealingSandbox] = None,
-        runner: Optional[BlenderRunner] = None,
+        sandbox: SelfHealingSandbox | None = None,
+        runner: BlenderRunner | None = None,
         name: str = "SandboxStage",
     ) -> None:
         super().__init__(name=name)

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from enum import Enum
-from typing import Optional
+from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
-class ScaleSource(str, Enum):
+class ScaleSource(StrEnum):
     """Evidence source for the conversion from normalized units to meters."""
 
     PROPORTION_ONLY = "proportion_only"
@@ -21,10 +20,12 @@ class ScaleSource(str, Enum):
 class ScaleSpec(BaseModel):
     """Scale metadata; absent metric evidence is represented explicitly."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     source: ScaleSource = ScaleSource.PROPORTION_ONLY
-    meters_per_unit: Optional[float] = Field(default=None, gt=0.0)
-    reference_axis: Optional[str] = None
-    evidence: Optional[str] = None
+    meters_per_unit: float | None = Field(default=None, gt=0.0)
+    reference_axis: str | None = None
+    evidence: str | None = None
 
 
 CATEGORY_HEIGHT_PRIORS_M: dict[str, float] = {
@@ -59,10 +60,10 @@ def resolve_scale(
     width: float,
     depth: float,
     height: float,
-    reference_dimension_m: Optional[float] = None,
+    reference_dimension_m: float | None = None,
     reference_axis: str = "height",
-    focal_length_mm: Optional[float] = None,
-    subject_distance_m: Optional[float] = None,
+    focal_length_mm: float | None = None,
+    subject_distance_m: float | None = None,
     sensor_width_mm: float = 36.0,
 ) -> ScaleSpec:
     """Resolve metric scale from strongest available evidence."""

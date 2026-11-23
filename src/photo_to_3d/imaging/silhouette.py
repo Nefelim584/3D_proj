@@ -7,8 +7,8 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageOps
 
 from photo_to_3d.imaging.focal_crop import BoundingBox2D, FocalCropper
+from photo_to_3d.imaging.pixels import luminance
 from photo_to_3d.models.common import ViewType
-
 
 VIEW_AZIMUTH_DEGREES: dict[ViewType, float] = {
     ViewType.FRONT: 0.0,
@@ -27,7 +27,7 @@ def _pixel_data(image: Image.Image) -> list[int]:
     get_flattened_data = getattr(image, "get_flattened_data", None)
     if get_flattened_data is not None:
         return list(get_flattened_data())
-    return list(image.getdata())
+    return [int(value) for value in image.getdata()]  # type: ignore[attr-defined]
 
 
 class SilhouetteMetrics:
@@ -38,10 +38,10 @@ class SilhouetteMetrics:
         gray = image.convert("L")
         width, height = gray.size
         corners = [
-            gray.getpixel((0, 0)),
-            gray.getpixel((width - 1, 0)),
-            gray.getpixel((0, height - 1)),
-            gray.getpixel((width - 1, height - 1)),
+            luminance(gray, (0, 0)),
+            luminance(gray, (width - 1, 0)),
+            luminance(gray, (0, height - 1)),
+            luminance(gray, (width - 1, height - 1)),
         ]
         background = sum(corners) / len(corners)
         mask = gray.point(lambda value: 255 if abs(value - background) > 20 else 0)
@@ -82,8 +82,11 @@ class SilhouetteMetrics:
             source_crop = source.crop(source_bbox)
             render_crop = render_mask.crop(render_bbox)
             canvas_size = 256
-            source_scale = max(canvas_size / source_crop.width, canvas_size / source_crop.height)
-            render_scale = max(canvas_size / render_crop.width, canvas_size / render_crop.height)
+            # Fit each silhouette inside the canvas: scaling by the larger ratio would
+            # push the longer axis past the canvas and silently crop it, which makes
+            # every convex shape normalize to a full square and IoU collapse to 1.0.
+            source_scale = min(canvas_size / source_crop.width, canvas_size / source_crop.height)
+            render_scale = min(canvas_size / render_crop.width, canvas_size / render_crop.height)
             source_crop = source_crop.resize(
                 (max(1, round(source_crop.width * source_scale)),
                  max(1, round(source_crop.height * source_scale))),
@@ -96,8 +99,14 @@ class SilhouetteMetrics:
             )
             source_canvas = Image.new("L", (canvas_size, canvas_size), 0)
             render_canvas = Image.new("L", (canvas_size, canvas_size), 0)
-            source_canvas.paste(source_crop, ((canvas_size - source_crop.width) // 2, (canvas_size - source_crop.height) // 2))
-            render_canvas.paste(render_crop, ((canvas_size - render_crop.width) // 2, (canvas_size - render_crop.height) // 2))
+            source_canvas.paste(
+                source_crop,
+                ((canvas_size - source_crop.width) // 2, (canvas_size - source_crop.height) // 2),
+            )
+            render_canvas.paste(
+                render_crop,
+                ((canvas_size - render_crop.width) // 2, (canvas_size - render_crop.height) // 2),
+            )
             source_binary = source_canvas.point(lambda value: 1 if value > 0 else 0)
             render_binary = render_canvas.point(lambda value: 1 if value > 0 else 0)
             source_values = _pixel_data(source_binary)

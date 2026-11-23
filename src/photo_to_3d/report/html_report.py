@@ -2,8 +2,27 @@
 
 import html
 import json
+import math
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
+
+def format_metric(value: Any, digits: int = 2, fallback: str = "N/A") -> str:
+    """Format a manifest number defensively.
+
+    Manifests are read from disk and may legitimately carry nulls, or text written
+    by an older version, so a missing metric must not abort report generation.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return fallback
+    if not math.isfinite(value):
+        return fallback
+    return f"{value:.{digits}f}"
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    """Return a manifest field as a mapping, tolerating unexpected shapes."""
+    return value if isinstance(value, dict) else {}
 
 
 class HtmlReportGenerator:
@@ -13,7 +32,7 @@ class HtmlReportGenerator:
     def generate(
         cls,
         session_dir: Path,
-        output_file: Optional[Path] = None,
+        output_file: Path | None = None,
     ) -> Path:
         """Reads session manifest and artifacts, producing an interactive HTML report."""
         if not session_dir.is_dir():
@@ -27,18 +46,16 @@ class HtmlReportGenerator:
             except Exception:
                 pass
 
-        session_id = manifest_data.get("session_id", session_dir.name)
-        status = manifest_data.get("status", "unknown").upper()
+        session_id = str(manifest_data.get("session_id") or session_dir.name)
+        status = str(manifest_data.get("status") or "unknown").upper()
         exec_time = manifest_data.get("execution_time_seconds", 0.0)
         error_msg = manifest_data.get("error_message")
-        stage_timings = manifest_data.get("stage_timings", {})
-        stages_executed = manifest_data.get("stages_executed", [])
-        models_used = manifest_data.get("models_used", {})
-        metadata = manifest_data.get("metadata", {})
-        degradations = manifest_data.get("degradations", [])
-        artifacts = manifest_data.get("artifacts", {})
+        stage_timings = _mapping(manifest_data.get("stage_timings"))
+        stages_executed = manifest_data.get("stages_executed") or []
+        metadata = _mapping(manifest_data.get("metadata"))
+        degradations = manifest_data.get("degradations") or []
         silhouette_iou = manifest_data.get("silhouette_iou")
-        silhouette_iou_by_view = manifest_data.get("silhouette_iou_by_view", {})
+        silhouette_iou_by_view = _mapping(manifest_data.get("silhouette_iou_by_view"))
 
         # Status badge color
         badge_class = "badge-success"
@@ -65,7 +82,7 @@ class HtmlReportGenerator:
                     input_images.append(f"inputs/{f.name}")
 
         # Critic details
-        critic_eval = metadata.get("critic_evaluation")
+        critic_eval = _mapping(metadata.get("critic_evaluation")) or None
         critic_comparisons = []
         critic_dir = session_dir / "artifacts" / "critic"
         if critic_dir.is_dir():
@@ -150,8 +167,10 @@ class HtmlReportGenerator:
             text-transform: uppercase;
             letter-spacing: 0.05em;
         }}
-        .badge-success {{ background: rgba(16, 185, 129, 0.2); color: var(--success); border: 1px solid var(--success); }}
-        .badge-warning {{ background: rgba(245, 158, 11, 0.2); color: var(--warning); border: 1px solid var(--warning); }}
+        .badge-success {{ background: rgba(16, 185, 129, 0.2); color: var(--success);
+                          border: 1px solid var(--success); }}
+        .badge-warning {{ background: rgba(245, 158, 11, 0.2); color: var(--warning);
+                          border: 1px solid var(--warning); }}
         .badge-danger {{ background: rgba(239, 68, 68, 0.2); color: var(--danger); border: 1px solid var(--danger); }}
         .metrics-grid {{
             display: grid;
@@ -288,14 +307,14 @@ class HtmlReportGenerator:
 
         # Top Key Metrics
         total_renders_count = len(render_images)
-        critic_score_str = f"{critic_eval.get('overall_score', 0.0):.2f}" if critic_eval else "N/A"
-        silhouette_iou_str = f"{silhouette_iou:.2f}" if silhouette_iou is not None else "N/A"
+        critic_score_str = format_metric(critic_eval.get("overall_score")) if critic_eval else "N/A"
+        silhouette_iou_str = format_metric(silhouette_iou)
 
         html_content += f"""
         <div class="metrics-grid">
             <div class="card">
                 <div class="metric-title">Execution Time</div>
-                <div class="metric-val">{exec_time}s</div>
+                <div class="metric-val">{format_metric(exec_time, digits=3, fallback="—")}s</div>
             </div>
             <div class="card">
                 <div class="metric-title">Stages Executed</div>
@@ -327,7 +346,7 @@ class HtmlReportGenerator:
                 html_content += f"""
                 <div>
                     <model-viewer
-                        src="{model_rel}"
+                        src="{html.escape(model_rel)}"
                         alt="3D Reconstructed Model"
                         auto-rotate
                         camera-controls
@@ -341,7 +360,8 @@ class HtmlReportGenerator:
 """
             else:
                 html_content += """
-                <div style="display:flex; align-items:center; justify-content:center; height:300px; background:#141722; border-radius:6px;">
+                <div style="display:flex; align-items:center; justify-content:center;
+                            height:300px; background:#141722; border-radius:6px;">
                     <p style="color:var(--text-secondary)">No 3D GLB model file was generated for this session.</p>
                 </div>
 """
@@ -349,15 +369,18 @@ class HtmlReportGenerator:
             # Render gallery column
             html_content += """
                 <div>
-                    <h3 style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 0.75rem;">Rendered Views</h3>
+                    <h3 style="font-size: 0.9rem; color: var(--text-secondary);
+                               margin-bottom: 0.75rem;">Rendered Views</h3>
                     <div class="gallery">
 """
             for r_path in render_images:
                 label = Path(r_path).stem.replace("render_", "").replace("_", " ").title()
+                safe_path = html.escape(r_path)
+                safe_label = html.escape(label)
                 html_content += f"""
                         <div class="gallery-item">
-                            <img src="{r_path}" alt="{label}" loading="lazy">
-                            <span>{label}</span>
+                            <img src="{safe_path}" alt="{safe_label}" loading="lazy">
+                            <span>{safe_label}</span>
                         </div>
 """
             html_content += """
@@ -369,31 +392,31 @@ class HtmlReportGenerator:
 
         # Section 2: Visual Critic Feedback & Side-by-Side Comparisons
         if critic_eval or critic_comparisons:
-            html_content += f"""
+            html_content += """
         <div class="card" style="margin-bottom: 2rem;">
             <h2>Visual Critic Evaluation</h2>
 """
             if critic_eval:
-                summary = critic_eval.get("summary", "")
-                prop_s = critic_eval.get("proportions_score", 1.0)
-                col_s = critic_eval.get("color_fidelity_score", 1.0)
-                det_s = critic_eval.get("detail_score", 1.0)
+                summary = str(critic_eval.get("summary") or "")
+                prop_s = format_metric(critic_eval.get("proportions_score"))
+                col_s = format_metric(critic_eval.get("color_fidelity_score"))
+                det_s = format_metric(critic_eval.get("detail_score"))
                 ref_applied = metadata.get("refinement_applied", False)
 
                 html_content += f"""
             <div style="background: #141722; padding: 1rem; border-radius: 6px; margin-bottom: 1.25rem;">
                 <p><strong>Critic Summary:</strong> {html.escape(summary)}</p>
                 <div style="display: flex; gap: 1.5rem; margin-top: 0.75rem; font-size: 0.85rem;">
-                    <span>Proportions: <strong>{prop_s:.2f}</strong></span>
-                    <span>Color Fidelity: <strong>{col_s:.2f}</strong></span>
-                    <span>Detail: <strong>{det_s:.2f}</strong></span>
+                    <span>Proportions: <strong>{prop_s}</strong></span>
+                    <span>Color Fidelity: <strong>{col_s}</strong></span>
+                    <span>Detail: <strong>{det_s}</strong></span>
                     <span>Refinement Applied: <strong>{'Yes' if ref_applied else 'No'}</strong></span>
                 </div>
             </div>
 """
                 if silhouette_iou_by_view:
                     view_rows = "".join(
-                        f"<li>{html.escape(str(view))}: {score:.3f}</li>"
+                        f"<li>{html.escape(str(view))}: {format_metric(score, digits=3)}</li>"
                         for view, score in sorted(silhouette_iou_by_view.items())
                     )
                     html_content += f"""
@@ -405,13 +428,14 @@ class HtmlReportGenerator:
             # Comparisons gallery
             if critic_comparisons:
                 html_content += """
-            <h3 style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 0.75rem;">Side-by-Side Photo vs 3D Comparisons</h3>
+            <h3 style="font-size: 0.9rem; color: var(--text-secondary);
+                       margin-bottom: 0.75rem;">Side-by-Side Photo vs 3D Comparisons</h3>
             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 1rem;">
 """
                 for c_path in critic_comparisons:
                     html_content += f"""
                 <div>
-                    <img class="comparison-img" src="{c_path}" alt="Comparison" loading="lazy">
+                    <img class="comparison-img" src="{html.escape(c_path)}" alt="Comparison" loading="lazy">
                 </div>
 """
                 html_content += """
@@ -429,11 +453,12 @@ class HtmlReportGenerator:
             <div class="gallery" style="grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));">
 """
             for in_path in input_images:
-                label = Path(in_path).name
+                safe_path = html.escape(in_path)
+                safe_label = html.escape(Path(in_path).name)
                 html_content += f"""
                 <div class="gallery-item">
-                    <img src="{in_path}" alt="{label}" loading="lazy" style="height: 180px;">
-                    <span>{label}</span>
+                    <img src="{safe_path}" alt="{safe_label}" loading="lazy" style="height: 180px;">
+                    <span>{safe_label}</span>
                 </div>
 """
             html_content += """
@@ -459,8 +484,8 @@ class HtmlReportGenerator:
             for idx, (st_name, st_time) in enumerate(stage_timings.items(), start=1):
                 html_content += f"""
                     <tr>
-                        <td><strong>{html.escape(st_name)}</strong></td>
-                        <td>{st_time:.3f}s</td>
+                        <td><strong>{html.escape(str(st_name))}</strong></td>
+                        <td>{format_metric(st_time, digits=3)}s</td>
                         <td>#{idx}</td>
                     </tr>
 """

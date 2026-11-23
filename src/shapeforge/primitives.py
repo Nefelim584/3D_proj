@@ -1,9 +1,9 @@
 """Primitive shape identifiers owned by ShapeForge."""
 
-from enum import Enum
+from enum import StrEnum
 
 
-class PrimitiveShape(str, Enum):
+class PrimitiveShape(StrEnum):
     BOX = "box"
     CYLINDER = "cylinder"
     SPHERE = "sphere"

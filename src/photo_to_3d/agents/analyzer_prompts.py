@@ -1,11 +1,11 @@
 """Vision geometry analyzer prompts and granularity specifications."""
 
-from enum import Enum
+from enum import StrEnum
 
 from photo_to_3d.models.families import family_schema, supported_families
 
 
-class DecompositionGranularity(str, Enum):
+class DecompositionGranularity(StrEnum):
     """Level of structural detail extracted during VLM decomposition."""
     MACRO = "macro"        # 4-10 major constructive solids (default)
     DETAILED = "detailed"  # Includes secondary trim, bevels, handles, slats

@@ -22,8 +22,9 @@ from __future__ import annotations
 import difflib
 import inspect
 import math
-from dataclasses import MISSING, Field, asdict, dataclass, field, fields, is_dataclass
-from typing import Any, Callable, ClassVar, Iterable, Sequence, TypeVar, dataclass_transform
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import MISSING, asdict, dataclass, field, fields, is_dataclass
+from typing import Any, ClassVar, TypeVar, cast, dataclass_transform
 
 from . import geometry
 from .geometry import Mesh, Vec3
@@ -318,10 +319,10 @@ def structure(type_name: str) -> Callable[[S], S]:
     """Class decorator: make a keyword-only dataclass and register it under ``type_name``."""
 
     def decorate(cls: S) -> S:
-        cls = dataclass(kw_only=True)(cls)
-        cls.type_name = type_name  # type: ignore[attr-defined]
-        REGISTRY[type_name] = cls  # type: ignore[assignment]
-        return cls
+        transformed = cast(S, dataclass(kw_only=True)(cls))
+        transformed.type_name = type_name  # type: ignore[attr-defined]
+        REGISTRY[type_name] = transformed  # type: ignore[assignment]
+        return transformed
 
     return decorate
 
@@ -330,7 +331,7 @@ def structure(type_name: str) -> Callable[[S], S]:
     kw_only_default=True,
     field_specifiers=(field, length, angle, integer, number, flag, choice, material, text, items, vector, rotation),
 )
-def nested(cls: S) -> S:
+def nested[S: type](cls: S) -> S:
     """Class decorator for nested parameter objects (not structures)."""
     return dataclass(kw_only=True)(cls)  # type: ignore[return-value]
 

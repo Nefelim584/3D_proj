@@ -4,7 +4,6 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Optional
 
 from photo_to_3d.config import BlenderConfig
 
@@ -15,7 +14,7 @@ class BlenderDetector:
     """Discovers and validates Blender executable installations."""
 
     @classmethod
-    def find_executable(cls, custom_path: Optional[Path] = None) -> Optional[Path]:
+    def find_executable(cls, custom_path: Path | None = None) -> Path | None:
         """Finds the Blender binary across custom path, env vars, PATH, and standard OS dirs."""
         return BlenderConfig(executable=Path(custom_path).expanduser() if custom_path else None).resolve_executable()
 

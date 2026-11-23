@@ -2,13 +2,10 @@
 
 import os
 import platform
-import shutil
 import subprocess
 import sys
-import tempfile
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
-from typing import Optional
 
 import httpx
 from pydantic import BaseModel, Field
@@ -17,7 +14,7 @@ from photo_to_3d.blender.detector import BlenderDetector
 from photo_to_3d.config import AppConfig
 
 
-class CheckStatus(str, Enum):
+class CheckStatus(StrEnum):
     PASSED = "passed"
     WARNING = "warning"
     FAILED = "failed"
@@ -30,8 +27,8 @@ class DiagnosticItem(BaseModel):
     category: str
     status: CheckStatus
     message: str
-    details: Optional[str] = None
-    remedy: Optional[str] = None
+    details: str | None = None
+    remedy: str | None = None
 
 
 class DoctorReport(BaseModel):
@@ -89,7 +86,7 @@ class EnvironmentDoctor:
         )
 
     @classmethod
-    def check_blender(cls, config: Optional[AppConfig] = None) -> DiagnosticItem:
+    def check_blender(cls, config: AppConfig | None = None) -> DiagnosticItem:
         cfg_exec = config.blender.executable if config and config.blender else None
         blender_bin = cfg_exec or BlenderDetector.find_executable()
 
@@ -139,7 +136,7 @@ class EnvironmentDoctor:
             )
 
     @classmethod
-    def check_ai_gateways(cls, config: Optional[AppConfig] = None) -> list[DiagnosticItem]:
+    def check_ai_gateways(cls, config: AppConfig | None = None) -> list[DiagnosticItem]:
         results: list[DiagnosticItem] = []
         config = config or AppConfig.from_env()
         provider = config.models.provider.lower().strip()
@@ -159,7 +156,8 @@ class EnvironmentDoctor:
                         for item in tags.json().get("models", [])
                         if item.get("name")
                     }
-                    requested = {config.models.vision_model, config.models.coder_model}
+                    # Only the vision model is ever requested; compilation is deterministic.
+                    requested = {config.models.vision_model}
                     missing = sorted(requested - names) if names else sorted(requested)
                     status = CheckStatus.WARNING if missing else CheckStatus.PASSED
                     results.append(
@@ -169,7 +167,7 @@ class EnvironmentDoctor:
                             status=status,
                             message=(
                                 f"Ollama reachable at {ollama_url}; "
-                                f"requested models: {config.models.vision_model}, {config.models.coder_model}"
+                                f"requested vision model: {config.models.vision_model}"
                             ),
                             remedy=(
                                 f"Pull missing Ollama models: {', '.join(missing)}."
@@ -187,12 +185,26 @@ class EnvironmentDoctor:
                     DiagnosticItem(
                         name="Configured AI Gateway",
                         category="AI Models",
-                        status=CheckStatus.WARNING,
+                        # The gateway is the only source of analysis: without it no
+                        # session can run, so this is a blocker rather than a warning.
+                        status=CheckStatus.FAILED,
                         message=f"Ollama gateway check failed: {exc}",
-                        remedy="Run 'ollama serve' and pull the configured vision/coder models.",
+                        remedy="Run 'ollama serve' and pull the configured vision model.",
                     )
                 )
         elif provider in {"openai", "gemini"}:
+            try:
+                config.models.resolve_vision_model()
+            except ValueError as exc:
+                results.append(
+                    DiagnosticItem(
+                        name="Configured Vision Model",
+                        category="AI Models",
+                        status=CheckStatus.FAILED,
+                        message=str(exc),
+                        remedy="Set PHOTO3D_VISION_MODEL or pass --vision-model.",
+                    )
+                )
             if not config.models.api_key:
                 results.append(
                     DiagnosticItem(
@@ -229,8 +241,8 @@ class EnvironmentDoctor:
                             category="AI Models",
                             status=CheckStatus.PASSED,
                             message=(
-                                f"Provider '{provider}' reachable; requested models: "
-                                f"{config.models.vision_model}, {config.models.coder_model}."
+                                f"Provider '{provider}' reachable; requested vision model: "
+                                f"{config.models.vision_model}."
                             ),
                         )
                     )
@@ -239,9 +251,9 @@ class EnvironmentDoctor:
                         DiagnosticItem(
                             name="Configured AI Gateway",
                             category="AI Models",
-                            status=CheckStatus.WARNING,
+                            status=CheckStatus.FAILED,
                             message=f"Provider '{provider}' credential probe failed: {exc}",
-                            remedy="Verify the API key, endpoint, and requested model identifiers.",
+                            remedy="Verify the API key, endpoint, and requested vision model identifier.",
                         )
                     )
         else:
@@ -258,7 +270,7 @@ class EnvironmentDoctor:
         return results
 
     @classmethod
-    def check_storage_permissions(cls, config: Optional[AppConfig] = None) -> DiagnosticItem:
+    def check_storage_permissions(cls, config: AppConfig | None = None) -> DiagnosticItem:
         base_dir = config.storage.base_dir if config and config.storage else Path("out/sessions")
         try:
             base_dir.mkdir(parents=True, exist_ok=True)
@@ -281,7 +293,7 @@ class EnvironmentDoctor:
             )
 
     @classmethod
-    def run_diagnostics(cls, config: Optional[AppConfig] = None) -> DoctorReport:
+    def run_diagnostics(cls, config: AppConfig | None = None) -> DoctorReport:
         """Executes full diagnostic suite and returns DoctorReport."""
         checks: list[DiagnosticItem] = []
 
@@ -292,11 +304,13 @@ class EnvironmentDoctor:
         checks.append(cls.check_storage_permissions(config))
 
         has_failed = any(c.status == CheckStatus.FAILED for c in checks)
-        summary = (
-            "Environment is healthy and ready for 3D generation."
-            if not has_failed
-            else "One or more critical dependencies failed verification."
-        )
+        has_warnings = any(c.status == CheckStatus.WARNING for c in checks)
+        if has_failed:
+            summary = "One or more critical dependencies failed verification."
+        elif has_warnings:
+            summary = "Environment is usable, but some checks reported warnings."
+        else:
+            summary = "Environment is healthy and ready for 3D generation."
 
         return DoctorReport(
             all_passed=not has_failed,

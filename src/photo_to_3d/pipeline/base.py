@@ -7,7 +7,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -16,8 +16,14 @@ from photo_to_3d.models.common import PipelineStatus
 from photo_to_3d.models.decomposition import ObjectDecomposition
 from photo_to_3d.models.input import PipelineInput
 from photo_to_3d.models.output import PipelineOutput, RenderArtifact, SessionManifest
+from photo_to_3d.models.scale import ScaleSource
 
 logger = logging.getLogger(__name__)
+
+
+def _existing_path(path: Path | None) -> str | None:
+    """Record a path in the manifest only when it actually points at a file on disk."""
+    return str(path) if path and path.exists() else None
 
 
 class _SignalHandler:
@@ -61,14 +67,14 @@ class StageContext(BaseModel):
     input: PipelineInput
     config: AppConfig
     paths: SessionPaths
-    decomposition: Optional[ObjectDecomposition] = None
-    generated_code: Optional[str] = None
+    decomposition: ObjectDecomposition | None = None
+    generated_code: str | None = None
     renders: list[RenderArtifact] = Field(default_factory=list)
-    model_path: Optional[Path] = None
-    blend_path: Optional[Path] = None
+    model_path: Path | None = None
+    blend_path: Path | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     status: PipelineStatus = PipelineStatus.PROCESSING
-    error_message: Optional[str] = None
+    error_message: str | None = None
     degradations: list[str] = Field(default_factory=list)
     start_time: float = Field(default_factory=time.time)
 
@@ -78,7 +84,7 @@ class StageContext(BaseModel):
 class PipelineStage(ABC):
     """Abstract processing unit in the 3D generation lifecycle."""
 
-    def __init__(self, name: Optional[str] = None) -> None:
+    def __init__(self, name: str | None = None) -> None:
         self.name = name or self.__class__.__name__
 
     @abstractmethod
@@ -95,8 +101,8 @@ class BasePipeline:
 
     def __init__(
         self,
-        config: Optional[AppConfig] = None,
-        stages: Optional[list[PipelineStage]] = None,
+        config: AppConfig | None = None,
+        stages: list[PipelineStage] | None = None,
     ) -> None:
         self.config = config or AppConfig()
         self.stages: list[PipelineStage] = stages or []
@@ -223,13 +229,17 @@ class BasePipeline:
                 stage_timings=stage_timings,
                 stages_executed=stages_executed,
                 artifacts={
-                    "model_glb": str(context.model_path) if context.model_path and context.model_path.exists() else None,
-                    "scene_blend": str(context.blend_path) if context.blend_path and context.blend_path.exists() else None,
-                    "script_py": str(paths.script_file) if paths.script_file and paths.script_file.exists() else None,
-                    "decomposition_json": str(paths.decomposition_file) if paths.decomposition_file and paths.decomposition_file.exists() else None,
-                    "contact_sheet": str(context.metadata.get("contact_sheet_path")) if context.metadata.get("contact_sheet_path") else None,
+                    "model_glb": _existing_path(context.model_path),
+                    "scene_blend": _existing_path(context.blend_path),
+                    "script_py": _existing_path(paths.script_file),
+                    "decomposition_json": _existing_path(paths.decomposition_file),
+                    "contact_sheet": (
+                        str(context.metadata["contact_sheet_path"])
+                        if context.metadata.get("contact_sheet_path")
+                        else None
+                    ),
                     "manifest_json": str(manifest_path),
-                    "log_file": str(paths.log_file) if paths.log_file and paths.log_file.exists() else None,
+                    "log_file": _existing_path(paths.log_file),
                 },
                 models_used={
                     "provider": getattr(self.config.models, "provider", "unknown"),
@@ -241,7 +251,7 @@ class BasePipeline:
                 scale_source=(
                     context.decomposition.scale.source
                     if context.decomposition
-                    else "proportion_only"
+                    else ScaleSource.PROPORTION_ONLY
                 ),
                 meters_per_unit=(
                     context.decomposition.scale.meters_per_unit
@@ -283,7 +293,7 @@ class BasePipeline:
             scale_source=(
                 context.decomposition.scale.source
                 if context.decomposition
-                else "proportion_only"
+                else ScaleSource.PROPORTION_ONLY
             ),
             meters_per_unit=(
                 context.decomposition.scale.meters_per_unit

@@ -86,9 +86,9 @@ def cmd_describe(args: argparse.Namespace) -> int:
     print(f"{args.type} ({cls.category})")
     if doc:
         print(textwrap.indent(doc, "  ") + "\n")
-    rows = [(name, spec.kind, _format_default(spec.kind, default), spec) for name, spec, default in params]
-    widths = [max(len(row[i]) for row in rows) for i in range(3)]
-    for name, kind, default, spec in rows:
+    columns = [(name, spec.kind, _format_default(spec.kind, default)) for name, spec, default in params]
+    widths = [max(len(column[i]) for column in columns) for i in range(3)]
+    for (name, kind, default), (_, spec, _default) in zip(columns, params):
         options = f" [{'|'.join(spec.options)}]" if spec.options else ""
         print(f"  {name:<{widths[0]}}  {kind:<{widths[1]}}  {default:<{widths[2]}}  {spec.doc}{options}".rstrip())
     return 0
@@ -108,7 +108,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         group = obj.build()
         parts = sum(1 for _ in group.walk())
         (x0, y0, z0), (x1, y1, z1) = group.world_bounds()
-        print(f"  - {group.name} [{obj.type_name}] {parts} part(s), size {x1 - x0:.3f} x {y1 - y0:.3f} x {z1 - z0:.3f} m")
+        size = f"{x1 - x0:.3f} x {y1 - y0:.3f} x {z1 - z0:.3f} m"
+        print(f"  - {group.name} [{obj.type_name}] {parts} part(s), size {size}")
         for key, value in obj.info().items():
             print(f"      {key}: {value}")
     return 0
@@ -148,7 +149,7 @@ def cmd_install_addon(_args: argparse.Namespace) -> int:
     out = subprocess.run(
         [blender, "--background", "--factory-startup", "--python-expr", probe], capture_output=True, text=True
     ).stdout
-    line = next((l for l in out.splitlines() if l.startswith("ADDONS=")), None)
+    line = next((entry for entry in out.splitlines() if entry.startswith("ADDONS=")), None)
     if line is None:
         raise SystemExit("Could not determine Blender's add-on directory")
     target = Path(line.removeprefix("ADDONS=")) / "shapeforge"
@@ -166,7 +167,10 @@ def cmd_install_addon(_args: argparse.Namespace) -> int:
     )
     code = subprocess.call([blender, "--background", "--python-exit-code", "1", "--python-expr", enable])
     if code == 0:
-        print("Enabled. In Blender: 3D Viewport > Add (Shift+A) > ShapeForge, or the ShapeForge tab in the sidebar (N).")
+        print(
+            "Enabled. In Blender: 3D Viewport > Add (Shift+A) > ShapeForge, "
+            "or the ShapeForge tab in the sidebar (N)."
+        )
     return code
 
 
@@ -198,7 +202,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("scene", nargs="?")
     p.set_defaults(func=cmd_open)
 
-    sub.add_parser("install-addon", help="Install the ShapeForge add-on into Blender").set_defaults(func=cmd_install_addon)
+    sub.add_parser(
+        "install-addon", help="Install the ShapeForge add-on into Blender"
+    ).set_defaults(func=cmd_install_addon)
 
     args = parser.parse_args(argv)
     return args.func(args)

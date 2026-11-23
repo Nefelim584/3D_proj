@@ -1,8 +1,7 @@
 """Scene packaging and glTF/GLB asset exporter."""
 
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
-from typing import Optional
 
 from photo_to_3d.materials.verifier import GLBValidationResult, GLBVerifier
 
@@ -14,7 +13,7 @@ except ImportError:
     BPY_AVAILABLE = False
 
 
-class ExportFormat(str, Enum):
+class ExportFormat(StrEnum):
     """Supported 3D asset packaging formats."""
     GLB = "glb"    # Single binary container (default)
     GLTF = "gltf"  # Separate JSON + .bin + textures

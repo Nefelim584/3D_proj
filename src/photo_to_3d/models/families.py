@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import MISSING
+import math
 import re
+from dataclasses import MISSING
 from typing import Any
-
-from shapeforge import REGISTRY, Structure, StructureError, create
-from shapeforge.materials import Material
 
 from photo_to_3d.models.common import PrimitiveShape
 from photo_to_3d.models.decomposition import (
@@ -18,7 +16,8 @@ from photo_to_3d.models.decomposition import (
     ParametricFamily,
 )
 from photo_to_3d.models.scale import ScaleSource, ScaleSpec, resolve_scale
-
+from shapeforge import REGISTRY, Structure, StructureError, create
+from shapeforge.materials import Material
 
 FAMILY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "table": ("table", "desk", "coffee table", "dining table"),
@@ -100,6 +99,22 @@ def family_schema(family: str) -> dict[str, Any]:
     }
 
 
+def _finite_fallback(spec: Any, default: Any, minimum: float) -> float | int:
+    """Resolve a declared default into a finite number usable as a repair value.
+
+    Length defaults are declared as unit strings such as '1.6m', so they have to go
+    through the spec's coercion before they can replace a numeric parameter.
+    """
+    if default is not MISSING and default is not None:
+        try:
+            coerced = spec.coerce(default) if spec.coerce else default
+        except (TypeError, ValueError):
+            coerced = None
+        if isinstance(coerced, (int, float)) and math.isfinite(coerced):
+            return int(coerced) if spec.kind == "integer" else float(coerced)
+    return int(minimum) if spec.kind == "integer" else minimum
+
+
 def repair_family_parameters(family: str, parameters: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """Clamp scalar parameters to declared bounds and repair common relational violations."""
     structure_cls = REGISTRY.get(family)
@@ -118,7 +133,12 @@ def repair_family_parameters(family: str, parameters: dict[str, Any]) -> tuple[d
                 if spec.min is not None
                 else (1 if spec.kind == "integer" else 0.001)
             )
-            if value < minimum:
+            if isinstance(value, float) and not math.isfinite(value):
+                # NaN and infinity pass every ordering comparison below, so they would
+                # otherwise reach the compiler and emit an undefined name into the script.
+                repaired[name] = _finite_fallback(spec, default, minimum)
+                changed = True
+            elif value < minimum:
                 repaired[name] = int(minimum) if spec.kind == "integer" else minimum
                 changed = True
         if spec.options and value not in spec.options:
@@ -167,6 +187,14 @@ def instantiate_family(
             if default is not MISSING
         }
         return create({"type": family, **defaults}), defaults, True
+
+
+def _scaled_triplet(
+    values: tuple[float, float, float], factor: float
+) -> tuple[float, float, float]:
+    """Multiply exactly three values, preserving the fixed-length tuple type."""
+    x, y, z = values
+    return (x * factor, y * factor, z * factor)
 
 
 def _material_to_color(material: Material | None) -> ColorSpec:
@@ -234,12 +262,8 @@ def decomposition_from_family(
         ScaleSource.EXIF_ESTIMATE,
     }:
         for component in components:
-            component.dimensions = tuple(
-                value * scale.meters_per_unit for value in component.dimensions
-            )
-            component.position = tuple(
-                value * scale.meters_per_unit for value in component.position
-            )
+            component.dimensions = _scaled_triplet(component.dimensions, scale.meters_per_unit)
+            component.position = _scaled_triplet(component.position, scale.meters_per_unit)
         bbox = BoundingBox(
             width=bbox.width * scale.meters_per_unit,
             depth=bbox.depth * scale.meters_per_unit,

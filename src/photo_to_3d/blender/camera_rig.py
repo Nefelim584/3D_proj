@@ -1,8 +1,7 @@
 """Camera rig, auto-framing math, and multi-view rendering engine for Blender."""
 
-import math
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence
 
 from photo_to_3d.blender.bbox import BoundingBox3D  # noqa: F401 — re-exported
 from photo_to_3d.models.common import (

@@ -1,8 +1,8 @@
 """Composite contact sheet and grid builder for multi-view Vision LLM prompting."""
 
 import math
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence, Union
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -13,9 +13,9 @@ class ContactSheetBuilder:
     @classmethod
     def create_grid(
         cls,
-        images: Sequence[Union[Path, Image.Image]],
+        images: Sequence[Path | Image.Image],
         output_path: Path,
-        labels: Optional[Sequence[str]] = None,
+        labels: Sequence[str] | None = None,
         tile_size: tuple[int, int] = (512, 512),
         columns: int = 2,
     ) -> Path:

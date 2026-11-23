@@ -2,14 +2,12 @@
 
 import asyncio
 import json
-from pathlib import Path
+
 import pytest
 
 from photo_to_3d.agents.gatekeeper import GatekeeperAgent
 from photo_to_3d.agents.gatekeeper_protocol import (
     GatekeeperErrorCode,
-    ObjectSuitabilityResult,
-    ViewpointSufficiencyResult,
 )
 from photo_to_3d.config import AppConfig, StorageConfig
 from photo_to_3d.gateway.base import BaseModelProvider

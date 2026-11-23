@@ -2,6 +2,7 @@
 
 import ast
 import asyncio
+import sys
 
 from photo_to_3d.coding.compiler import DecompositionCompiler
 from photo_to_3d.config import AppConfig, StorageConfig
@@ -73,6 +74,43 @@ def test_compiler_declares_parent_before_child():
     )
     script = DecompositionCompiler.compile(decomposition, include_epilogue=False)
     assert script.find("builder.add_box('seat'") < script.find("builder.add_box('cushion'")
+
+
+def test_compiler_terminates_on_parent_cycle_that_bypassed_validation():
+    """The model validator rejects cycles; the compiler must not recurse if one slips through."""
+    decomposition = ObjectDecomposition.model_construct(
+        category="furniture/table",
+        description="Cyclic parents",
+        bounding_box=BoundingBox(width=1.0, depth=1.0, height=1.0),
+        components=[
+            ComponentSpec(name="alpha", dimensions=(1.0, 1.0, 1.0), parent="beta"),
+            ComponentSpec(name="beta", dimensions=(1.0, 1.0, 1.0), parent="alpha"),
+        ],
+        notes=[],
+        family=None,
+    )
+    script = DecompositionCompiler.compile(decomposition, include_epilogue=False)
+    ast.parse(script)
+    assert script.count("builder.add_box(") == 2
+
+
+def test_compiler_handles_hierarchy_deeper_than_recursion_limit():
+    depth = sys.getrecursionlimit() + 50
+    decomposition = ObjectDecomposition(
+        category="furniture/shelf",
+        description="Very deep acyclic parent chain",
+        bounding_box=BoundingBox(width=1.0, depth=1.0, height=1.0),
+        components=[
+            ComponentSpec(
+                name=f"part_{index}",
+                dimensions=(0.1, 0.1, 0.1),
+                parent=f"part_{index - 1}" if index else None,
+            )
+            for index in range(depth)
+        ],
+    )
+    script = DecompositionCompiler.compile(decomposition, include_epilogue=False)
+    assert script.find("builder.add_box('part_0'") < script.find(f"builder.add_box('part_{depth - 1}'")
 
 
 def test_compiler_supports_every_primitive_shape():

@@ -2,7 +2,6 @@
 
 import os
 import sys
-from typing import Optional
 
 from photo_to_3d.models.common import PipelineStatus
 from photo_to_3d.models.output import PipelineOutput
@@ -11,7 +10,7 @@ from photo_to_3d.models.output import PipelineOutput
 class TerminalUI:
     """Provides formatted colored output, progress steps, and summary banners."""
 
-    def __init__(self, use_color: Optional[bool] = None) -> None:
+    def __init__(self, use_color: bool | None = None) -> None:
         if use_color is None:
             # Auto-detect terminal color support
             self.use_color = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -52,19 +51,18 @@ class TerminalUI:
         icon = self.green("✓") if status == "ok" else self.yellow("⚠")
         print(f"  {icon} {stage_name} done in {elapsed_seconds:.2f}s\n")
 
-    def print_result_summary(self, output: PipelineOutput, report_path: Optional[str] = None) -> None:
+    def print_result_summary(self, output: PipelineOutput, report_path: str | None = None) -> None:
         bar = "------------------------------------------------------------"
         print(bar)
 
-        status_str = output.status.value.upper()
         if output.status == PipelineStatus.SUCCESS:
-            badge = self.green(f"[✓ SUCCESS]")
+            badge = self.green("[✓ SUCCESS]")
         elif output.status == PipelineStatus.REJECTED:
-            badge = self.yellow(f"[⚠ REJECTED]")
+            badge = self.yellow("[⚠ REJECTED]")
         elif output.status == PipelineStatus.CANCELLED:
-            badge = self.yellow(f"[⚠ CANCELLED]")
+            badge = self.yellow("[⚠ CANCELLED]")
         else:
-            badge = self.red(f"[✗ FAILED]")
+            badge = self.red("[✗ FAILED]")
 
         print(f"Session:   {output.session_id}")
         print(f"Status:    {badge}")

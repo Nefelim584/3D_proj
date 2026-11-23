@@ -1,8 +1,7 @@
 """Parser and error classifier for Blender execution logs."""
 
 import re
-from enum import Enum
-from typing import Optional
+from enum import StrEnum
 
 TRACEBACK_PATTERN = re.compile(
     r"(Traceback \(most recent call last\):.*?(?:\n\s*[A-Za-z0-9_.]*(?:Error|Exception):[^\n]*))",
@@ -21,7 +20,7 @@ IGNORABLE_LOG_LINES = [
 ]
 
 
-class BlenderErrorCategory(str, Enum):
+class BlenderErrorCategory(StrEnum):
     SYNTAX_ERROR = "syntax_error"
     RUNTIME_EXCEPTION = "runtime_exception"
     TIMEOUT = "timeout"
@@ -33,7 +32,7 @@ class BlenderLogParser:
     """Parses Blender console outputs, extracts tracebacks, and classifies failure modes."""
 
     @classmethod
-    def extract_traceback(cls, combined_text: str) -> Optional[str]:
+    def extract_traceback(cls, combined_text: str) -> str | None:
         """Extracts the innermost Python traceback from Blender log output."""
         matches = list(TRACEBACK_PATTERN.finditer(combined_text))
         if matches:

@@ -1,10 +1,11 @@
 """Lightweight focal cropping and subject boundary estimation on CPU."""
 
 from pathlib import Path
-from typing import Optional, Union
 
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image
 from pydantic import BaseModel, Field
+
+from photo_to_3d.imaging.pixels import luminance
 
 
 class BoundingBox2D(BaseModel):
@@ -45,10 +46,10 @@ class FocalCropper:
 
         # Sample background luminance from the 4 corners
         corners = [
-            gray.getpixel((0, 0)),
-            gray.getpixel((w - 1, 0)),
-            gray.getpixel((0, h - 1)),
-            gray.getpixel((w - 1, h - 1)),
+            luminance(gray, (0, 0)),
+            luminance(gray, (w - 1, 0)),
+            luminance(gray, (0, h - 1)),
+            luminance(gray, (w - 1, h - 1)),
         ]
         bg_val = sum(corners) / 4.0
 
@@ -82,8 +83,8 @@ class FocalCropper:
     def crop_to_focal_area(
         cls,
         img: Image.Image,
-        bounds: Optional[BoundingBox2D] = None,
-        output_path: Optional[Path] = None,
+        bounds: BoundingBox2D | None = None,
+        output_path: Path | None = None,
     ) -> Image.Image:
         """Crops image to the estimated or supplied subject bounding box."""
         box = bounds or cls.estimate_subject_bounds(img)

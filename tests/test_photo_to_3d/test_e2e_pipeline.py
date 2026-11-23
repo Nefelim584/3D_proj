@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 from PIL import Image
 
+from photo_to_3d.agents.analyzer import VisionAnalyzerAgent
 from photo_to_3d.agents.gatekeeper import GatekeeperAgent
 from photo_to_3d.agents.gatekeeper_protocol import (
     GatekeeperAssessment,
@@ -15,12 +17,10 @@ from photo_to_3d.agents.gatekeeper_protocol import (
     ObjectSuitabilityResult,
     ViewpointSufficiencyResult,
 )
-from photo_to_3d.agents.analyzer import VisionAnalyzerAgent
 from photo_to_3d.blender.detector import BlenderDetector
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
 from photo_to_3d.blender.runner import BlenderRunner
 from photo_to_3d.config import AppConfig, BlenderConfig, StorageConfig
-from photo_to_3d.gateway.factory import MockModelProvider
 from photo_to_3d.models.common import PipelineStatus, PrimitiveShape, ViewType
 from photo_to_3d.models.decomposition import (
     BoundingBox,
@@ -29,7 +29,6 @@ from photo_to_3d.models.decomposition import (
     ObjectDecomposition,
 )
 from photo_to_3d.models.input import ImageInput, PipelineInput
-from photo_to_3d.models.output import SessionManifest
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
 from photo_to_3d.pipeline.orchestrator import PhotoTo3DPipeline
 from photo_to_3d.pipeline.stages.analyzer_stage import AnalyzerStage
@@ -37,7 +36,6 @@ from photo_to_3d.pipeline.stages.coder_stage import CoderStage
 from photo_to_3d.pipeline.stages.gatekeeper_stage import GatekeeperStage
 from photo_to_3d.pipeline.stages.preprocessing_stage import PreprocessingStage
 from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
-from photo_to_3d.sandbox.execution_sandbox import SelfHealingSandbox
 
 
 @pytest.fixture
@@ -247,7 +245,10 @@ def test_pipeline_e2e_rejection_path(tmp_path, sample_images):
                 reason="Detected human face or organic biological form.",
             ),
             primary_error_code=GatekeeperErrorCode.ERR_ORGANIC_SHAPE,
-            diagnostic_message="Detected organic biological form (human/animal), which cannot be built via geometric DSL.",
+            diagnostic_message=(
+                "Detected organic biological form (human/animal), "
+                "which cannot be built via geometric DSL."
+            ),
         )
     )
 

@@ -70,7 +70,10 @@ class Scene:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "scene": {"name": self.name, "units": "m", "camera": self.camera, "lights": self.lights, "ground": self.ground},
+            "scene": {
+                "name": self.name, "units": "m", "camera": self.camera,
+                "lights": self.lights, "ground": self.ground,
+            },
             "objects": [obj.to_dict() for obj in self.objects],
         }
 

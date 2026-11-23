@@ -33,6 +33,44 @@ def test_silhouette_benchmark_fixture_is_present():
     assert fixture["cases"][1]["expected_iou"] == 0.0
 
 
+def test_silhouette_iou_penalizes_rotated_proportions(tmp_path):
+    """A 90-degree different subject must not score as a perfect match."""
+    source = tmp_path / "tall.png"
+    render = tmp_path / "wide.png"
+    mask = tmp_path / "mask.png"
+    _shape(source, (40, 10, 60, 90))
+    _shape(render, (10, 40, 90, 60))
+
+    SilhouetteMetrics.segment(source, mask)
+    assert SilhouetteMetrics.iou(mask, render) < 0.25
+
+
+def test_silhouette_iou_penalizes_wrong_aspect_ratio(tmp_path):
+    """A subject twice as squat as the source must score well below a match."""
+    source = tmp_path / "slender.png"
+    render = tmp_path / "squat.png"
+    mask = tmp_path / "mask.png"
+    _shape(source, (40, 10, 60, 90))
+    _shape(render, (40, 25, 60, 75))
+
+    SilhouetteMetrics.segment(source, mask)
+    score = SilhouetteMetrics.iou(mask, render)
+    assert 0.5 < score < 0.75
+
+
+def test_silhouette_iou_preserves_aspect_ratio_during_normalization(tmp_path):
+    """Normalization must fit the silhouette inside the canvas, never crop it."""
+    source = tmp_path / "source.png"
+    render = tmp_path / "render.png"
+    mask = tmp_path / "mask.png"
+    _shape(source, (40, 10, 60, 90))
+    _shape(render, (40, 10, 60, 90))
+
+    SilhouetteMetrics.segment(source, mask)
+    # Identical subjects still match perfectly once scaling is corrected.
+    assert SilhouetteMetrics.iou(mask, render) == 1.0
+
+
 def test_bounded_family_optimizer_improves_scalar_objective():
     params, score = optimize_parameters(
         {"width": 0.2},

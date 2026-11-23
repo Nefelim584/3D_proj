@@ -1,7 +1,7 @@
 """Unit tests for camera auto-framing, bounding box mathematics, and turntable compilation."""
 
 import math
-from pathlib import Path
+
 import pytest
 from PIL import Image
 

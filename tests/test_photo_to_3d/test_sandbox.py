@@ -1,7 +1,6 @@
 """Tests for the deterministic Blender execution sandbox."""
 
 import asyncio
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest

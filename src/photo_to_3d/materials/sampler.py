@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 from PIL import Image
 
 from photo_to_3d.materials.color import ColorConverter
 from photo_to_3d.models.decomposition import ColorSpec, ComponentSpec, ObjectDecomposition
-
 
 CATEGORY_PRIORS: dict[str, tuple[float, float]] = {
     "wood": (0.65, 0.0),

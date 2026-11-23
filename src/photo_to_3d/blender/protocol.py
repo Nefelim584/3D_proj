@@ -1,8 +1,7 @@
 """Input and output protocols for communication between host Python and headless Blender."""
 
-import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -15,9 +14,9 @@ class BlenderJobInput(BaseModel):
     session_id: str
     script_path: Path
     result_json_path: Path
-    output_glb_path: Optional[Path] = None
-    output_blend_path: Optional[Path] = None
-    render_output_dir: Optional[Path] = None
+    output_glb_path: Path | None = None
+    output_blend_path: Path | None = None
+    render_output_dir: Path | None = None
     render_settings: RenderSettings = Field(default_factory=RenderSettings)
     extra_params: dict[str, Any] = Field(default_factory=dict)
 
@@ -41,13 +40,13 @@ class BlenderJobResult(BaseModel):
     exit_code: int
     timed_out: bool = False
     salvaged_partial_results: bool = False
-    model_path: Optional[Path] = None
-    blend_path: Optional[Path] = None
+    model_path: Path | None = None
+    blend_path: Path | None = None
     renders: list[Path] = Field(default_factory=list)
     stdout: str = ""
     stderr: str = ""
-    error_message: Optional[str] = None
-    error_category: Optional[str] = None
+    error_message: str | None = None
+    error_category: str | None = None
     duration_seconds: float = Field(default=0.0, ge=0.0)
 
     def save_to_json(self, destination: Path) -> Path:

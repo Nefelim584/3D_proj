@@ -1,21 +1,22 @@
 """Main command line interface (CLI) for Photo-to-3D Studio."""
 
 import argparse
-import asyncio
 import json
-import os
 import sys
 import webbrowser
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence
 
 from photo_to_3d.cli.doctor import EnvironmentDoctor
 from photo_to_3d.cli.terminal import TerminalUI
-from photo_to_3d.config import AppConfig, BlenderConfig, ModelGatewayConfig, StorageConfig
+from photo_to_3d.config import (
+    CODER_MODEL_DEPRECATION,
+    AppConfig,
+)
 from photo_to_3d.models.common import PipelineStatus, RenderEngine, ViewType
 from photo_to_3d.models.input import ImageInput, PipelineInput, RenderSettings
 from photo_to_3d.pipeline.orchestrator import PhotoTo3DPipeline
-from photo_to_3d.report.html_report import HtmlReportGenerator
+from photo_to_3d.report.html_report import HtmlReportGenerator, format_metric
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -86,7 +87,7 @@ def create_parser() -> argparse.ArgumentParser:
         "--coder-model",
         type=str,
         default=None,
-        help="Coder LLM model identifier (default: qwen2.5-coder:7b).",
+        help="Deprecated and ignored; scene scripts come from the deterministic compiler.",
     )
     build_parser.add_argument(
         "--enable-critic",
@@ -145,6 +146,35 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse_image_spec(spec: str) -> tuple[Path, ViewType, str | None]:
+    """Split an optional ':view' suffix off an image argument.
+
+    Paths legitimately contain colons (Windows drive letters, colons in directory
+    names), so the suffix is only treated as a view when it names a known ViewType.
+    A suffix that looks like a mistyped view is reported rather than silently
+    folded back into the path.
+
+    Returns the path, the resolved view hint, and an error message when the spec
+    is malformed.
+    """
+    path_text, separator, view_text = spec.rpartition(":")
+    if separator and path_text:
+        try:
+            return Path(path_text), ViewType(view_text.lower()), None
+        except ValueError:
+            prefix_is_file = Path(path_text).expanduser().is_file()
+            whole_is_file = Path(spec).expanduser().is_file()
+            if prefix_is_file and not whole_is_file:
+                valid = ", ".join(view.value for view in ViewType)
+                return (
+                    Path(spec),
+                    ViewType.UNKNOWN,
+                    f"Unknown view '{view_text}' in '{spec}'. Valid views: {valid}.",
+                )
+
+    return Path(spec), ViewType.UNKNOWN, None
+
+
 def handle_build(args: argparse.Namespace) -> int:
     """Executes the 3D reconstruction pipeline on the provided images."""
     ui = TerminalUI()
@@ -154,19 +184,14 @@ def handle_build(args: argparse.Namespace) -> int:
     # Validate image paths exist
     valid_images: list[ImageInput] = []
     for image_spec in args.images:
-        raw_path, raw_view = str(image_spec), ViewType.UNKNOWN
-        if ":" in raw_path:
-            path_text, view_text = raw_path.rsplit(":", 1)
-            try:
-                raw_view = ViewType(view_text.lower())
-            except ValueError:
-                if args.json:
-                    print(json.dumps({"error": f"Unknown view '{view_text}' in '{raw_path}'"}))
-                else:
-                    print(ui.red(f"Error: Unknown view '{view_text}' in '{raw_path}'"))
-                return 1
-            raw_path = path_text
-        path = Path(raw_path).resolve()
+        raw_path, raw_view, spec_error = parse_image_spec(str(image_spec))
+        if spec_error:
+            if args.json:
+                print(json.dumps({"error": spec_error}))
+            else:
+                print(ui.red(f"Error: {spec_error}"))
+            return 1
+        path = raw_path.expanduser().resolve()
         if not path.is_file():
             if args.json:
                 print(json.dumps({"error": f"Image file not found: {path}"}))
@@ -181,8 +206,21 @@ def handle_build(args: argparse.Namespace) -> int:
         config.models.provider = args.provider
     if args.vision_model:
         config.models.vision_model = args.vision_model
+    warnings_emitted: list[str] = []
     if args.coder_model:
         config.models.coder_model = args.coder_model
+        warnings_emitted.append(CODER_MODEL_DEPRECATION)
+        if not args.json:
+            print(ui.yellow(f"Warning: --coder-model is ignored. {CODER_MODEL_DEPRECATION}"))
+
+    try:
+        config.models.resolve_vision_model()
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}))
+        else:
+            print(ui.red(f"Error: {exc}"))
+        return 1
 
     engine_enum = RenderEngine.WORKBENCH
     if args.engine == "EEVEE":
@@ -215,7 +253,7 @@ def handle_build(args: argparse.Namespace) -> int:
     output = pipeline.run_sync(pipeline_input)
 
     # Generate HTML report if not disabled
-    report_path_str: Optional[str] = None
+    report_path_str: str | None = None
     if not args.no_report:
         session_dir = output.manifest_path.parent if output.manifest_path else (
             args.output_dir or (config.storage.base_dir / output.session_id)
@@ -232,6 +270,8 @@ def handle_build(args: argparse.Namespace) -> int:
         payload = output.model_dump(mode="json")
         if report_path_str:
             payload["report_path"] = report_path_str
+        if warnings_emitted:
+            payload["warnings"] = warnings_emitted
         print(json.dumps(payload, indent=2))
     else:
         ui.print_result_summary(output, report_path=report_path_str)
@@ -263,7 +303,14 @@ def handle_inspect(args: argparse.Namespace) -> int:
         print(ui.red(f"Error: session_manifest.json not found in {session_dir}"))
         return 1
 
-    manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    try:
+        manifest_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(ui.red(f"Error: Cannot read session manifest '{manifest_file}': {exc}"))
+        return 1
+    if not isinstance(manifest_data, dict):
+        print(ui.red(f"Error: Session manifest '{manifest_file}' is not a JSON object."))
+        return 1
 
     if args.json:
         print(json.dumps(manifest_data, indent=2))
@@ -278,11 +325,11 @@ def handle_inspect(args: argparse.Namespace) -> int:
             print(ui.yellow(f"Warning: Could not generate HTML report: {exc}"))
 
     ui.header(f"Session Inspection: {session_dir.name}")
-    status = manifest_data.get("status", "unknown").upper()
-    exec_time = manifest_data.get("execution_time_seconds", 0.0)
+    status = str(manifest_data.get("status") or "unknown").upper()
+    exec_time = manifest_data.get("execution_time_seconds")
 
     print(f"Status:       {status}")
-    print(f"Duration:     {exec_time:.2f}s")
+    print(f"Duration:     {format_metric(exec_time)}s")
     if manifest_data.get("error_message"):
         print(f"Message:      {ui.red(manifest_data['error_message'])}")
 
@@ -317,7 +364,7 @@ def handle_doctor(args: argparse.Namespace) -> int:
     return 0 if report.all_passed else 1
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Top-level CLI execution entry point."""
     parser = create_parser()
     args = parser.parse_args(argv)

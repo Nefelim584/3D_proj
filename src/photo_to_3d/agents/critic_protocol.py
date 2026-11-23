@@ -1,15 +1,15 @@
 """Visual Critic data schemas, feedback contracts, and evaluation results."""
 
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from photo_to_3d.models.common import ViewType
 
 
-class CriticAspect(str, Enum):
+class CriticAspect(StrEnum):
     """Specific visual dimension evaluated by the Critic agent."""
 
     PROPORTIONS = "proportions"
@@ -19,7 +19,7 @@ class CriticAspect(str, Enum):
     GENERAL = "general"
 
 
-class CriticSeverity(str, Enum):
+class CriticSeverity(StrEnum):
     """Impact level of a detected discrepancy."""
 
     MINOR = "minor"
@@ -31,16 +31,19 @@ class CriticFeedbackItem(BaseModel):
     """Targeted modification advice for a single component or aspect."""
 
     aspect: CriticAspect
-    component_name: Optional[str] = Field(
+    component_name: str | None = Field(
         default=None,
         description="Name of the affected component (e.g. 'tabletop', 'leg_1') if applicable",
     )
     severity: CriticSeverity = CriticSeverity.MODERATE
     observation: str = Field(description="Description of visual discrepancy with the photo")
     suggested_action: str = Field(description="Actionable instruction on how to fix or adjust")
-    parameter_updates: Optional[dict[str, Any]] = Field(
+    parameter_updates: dict[str, Any] | None = Field(
         default=None,
-        description="Optional structured parameter diff, e.g. {'dimensions': [1.0, 0.6, 0.08]} or {'hex_color': '#332211'}",
+        description=(
+            "Optional structured parameter diff, "
+            "e.g. {'dimensions': [1.0, 0.6, 0.08]} or {'hex_color': '#332211'}"
+        ),
     )
 
 
@@ -50,7 +53,7 @@ class ViewPair(BaseModel):
     view_name: ViewType
     source_photo_path: Path
     render_image_path: Path
-    comparison_image_path: Optional[Path] = None
+    comparison_image_path: Path | None = None
     similarity_score: float = 1.0
 
 
@@ -79,17 +82,17 @@ class VisualCriticEvaluation(BaseModel):
         default=False,
         description="Whether the critic failed and this evaluation must be excluded from scoring",
     )
-    failure_reason: Optional[str] = Field(
+    failure_reason: str | None = Field(
         default=None,
         description="Reason the critic could not produce an evaluation",
     )
-    pairing_confidence: Optional[float] = Field(
+    pairing_confidence: float | None = Field(
         default=None,
         ge=0.0,
         le=1.0,
         description="Lowest confidence among source-photo/render pairings used for this evaluation",
     )
-    silhouette_iou: Optional[float] = Field(
+    silhouette_iou: float | None = Field(
         default=None,
         ge=0.0,
         le=1.0,

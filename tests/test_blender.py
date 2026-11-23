@@ -104,7 +104,10 @@ def test_build_command_writes_files(tmp_path):
     env = os.environ.copy()
     env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
     code = subprocess.call(
-        [sys.executable, "-m", "shapeforge.cli", "build", str(EXAMPLES / "living_room.toml"), "-o", str(blend), "--glb", str(glb)],
+        [
+            sys.executable, "-m", "shapeforge.cli", "build",
+            str(EXAMPLES / "living_room.toml"), "-o", str(blend), "--glb", str(glb),
+        ],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         env=env,
     )

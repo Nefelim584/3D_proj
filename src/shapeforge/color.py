@@ -1,7 +1,7 @@
 """sRGB and linear color conversion helpers owned by ShapeForge."""
 
 import re
-from typing import Sequence
+from collections.abc import Sequence
 
 HEX_PATTERN = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
 
@@ -15,7 +15,8 @@ class ColorConverter:
         digits = match.group(1)
         if len(digits) == 3:
             digits = "".join(character * 2 for character in digits)
-        return tuple(int(digits[index:index + 2], 16) / 255.0 for index in (0, 2, 4))
+        red, green, blue = (int(digits[index:index + 2], 16) / 255.0 for index in (0, 2, 4))
+        return (red, green, blue)
 
     @classmethod
     def srgb_channel_to_linear(cls, value: float) -> float:

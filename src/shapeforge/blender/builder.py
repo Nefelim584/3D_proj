@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Iterable
+from collections.abc import Iterable
 
 import bpy
 from mathutils import Vector
@@ -122,7 +122,9 @@ def _world_bounds(objects: Iterable[bpy.types.Object]) -> tuple[Vector, Vector] 
     return lo, hi
 
 
-def setup_scene(collection: bpy.types.Collection, camera: bool = True, lights: bool = True, ground: bool = False) -> None:
+def setup_scene(
+    collection: bpy.types.Collection, camera: bool = True, lights: bool = True, ground: bool = False
+) -> None:
     bpy.context.view_layer.update()
     bounds = _world_bounds(collection.all_objects)
     if bounds is None:
@@ -155,7 +157,8 @@ def setup_scene(collection: bpy.types.Collection, camera: bool = True, lights: b
         world.color = (0.6, 0.65, 0.72)
         if getattr(world, "node_tree", None) is None and hasattr(world, "use_nodes"):
             world.use_nodes = True
-        background = next((n for n in world.node_tree.nodes if n.type == "BACKGROUND"), None) if world.node_tree else None
+        nodes = world.node_tree.nodes if world.node_tree else ()
+        background = next((n for n in nodes if n.type == "BACKGROUND"), None)
         if background is not None:
             background.inputs["Color"].default_value = (0.6, 0.65, 0.72, 1)
             background.inputs["Strength"].default_value = 0.8

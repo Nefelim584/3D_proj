@@ -1,7 +1,7 @@
 """Unit tests for the base pipeline orchestrator and stage lifecycle."""
 
 import asyncio
-from pathlib import Path
+
 import pytest
 
 from photo_to_3d.config import AppConfig, StorageConfig

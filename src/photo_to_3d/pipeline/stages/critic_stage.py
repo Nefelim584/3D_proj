@@ -1,8 +1,8 @@
 """Pipeline stage evaluating rendered 3D models and performing single-turn refinement."""
 
-import json
+import shutil
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional
 
 from photo_to_3d.agents.critic import VisualCriticAgent
 from photo_to_3d.blender.runner import BlenderRunner
@@ -12,9 +12,11 @@ from photo_to_3d.imaging.critic_pairing import ViewPairer
 from photo_to_3d.imaging.preprocessor import NormalizedImage
 from photo_to_3d.imaging.silhouette import SilhouetteMetrics
 from photo_to_3d.models.common import PipelineStatus
+from photo_to_3d.models.decomposition import ObjectDecomposition
+from photo_to_3d.models.input import ImageInput
 from photo_to_3d.pipeline.base import PipelineStage, StageContext
 from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
-from photo_to_3d.sandbox.execution_sandbox import SelfHealingSandbox
+from photo_to_3d.sandbox.execution_sandbox import SandboxResult, SelfHealingSandbox
 
 
 class CriticStage(PipelineStage):
@@ -22,9 +24,9 @@ class CriticStage(PipelineStage):
 
     def __init__(
         self,
-        critic_agent: Optional[VisualCriticAgent] = None,
-        sandbox: Optional[SelfHealingSandbox] = None,
-        runner: Optional[BlenderRunner] = None,
+        critic_agent: VisualCriticAgent | None = None,
+        sandbox: SelfHealingSandbox | None = None,
+        runner: BlenderRunner | None = None,
         min_acceptable_score: float = 0.75,
         max_refinements: int = 1,
         enabled: bool = True,
@@ -48,19 +50,29 @@ class CriticStage(PipelineStage):
         if not context.renders or not context.generated_code:
             return context
 
-        # 1. Instantiate agents if not injected
-        critic_agent = self.critic_agent
-        if not critic_agent:
-            provider = ModelGatewayFactory.create(context.config.models)
-            if not critic_agent:
-                critic_agent = VisualCriticAgent(
-                    provider=provider,
-                    vision_model=context.config.models.vision_model,
-                    timeout_seconds=context.config.models.timeout_seconds,
-                )
+        # 1. Instantiate agents if not injected, owning the provider lifetime.
+        if self.critic_agent:
+            return await self._critique(context, self.critic_agent)
 
+        provider = ModelGatewayFactory.create(context.config.models)
+        try:
+            return await self._critique(
+                context,
+                VisualCriticAgent(
+                    provider=provider,
+                    vision_model=context.config.models.resolve_vision_model(),
+                    timeout_seconds=context.config.models.timeout_seconds,
+                ),
+            )
+        finally:
+            await provider.aclose()
+
+    async def _critique(
+        self, context: StageContext, critic_agent: VisualCriticAgent
+    ) -> StageContext:
         # 2. Pair source photos with rendered views
         norm_images_meta = context.metadata.get("normalized_images")
+        source_candidates: Sequence[NormalizedImage | ImageInput]
         if norm_images_meta:
             source_candidates = [
                 NormalizedImage.model_validate(item) for item in norm_images_meta
@@ -177,6 +189,12 @@ class CriticStage(PipelineStage):
             context.metadata["refinement_applied"] = False
             return context
 
+        if context.decomposition is None:
+            # Refinement recompiles structured parameters; there is nothing to adjust.
+            context.degradations.append("CriticStage:no_decomposition_to_refine")
+            context.metadata["refinement_applied"] = False
+            return context
+
         # 6. Execute Single-Turn Refinement Cycle
         updated_decomp = DecompositionCompiler.apply_critic_updates(
             context.decomposition, evaluation
@@ -184,16 +202,10 @@ class CriticStage(PipelineStage):
         refined_code = DecompositionCompiler.compile(updated_decomp)
         gen_type = "deterministic_compiler_refinement"
 
-        # Save refined script
+        # Keep the refined script as a diagnostic artifact, but leave the published
+        # script, decomposition and model untouched until the refinement succeeds.
         refined_script_dest = context.paths.artifacts_dir / "scene_refined.py"
         refined_script_dest.write_text(refined_code, encoding="utf-8")
-        context.paths.script_file.write_text(refined_code, encoding="utf-8")
-
-        if updated_decomp:
-            context.decomposition = updated_decomp
-            context.paths.decomposition_file.write_text(
-                updated_decomp.model_dump_json(indent=2), encoding="utf-8"
-            )
 
         # Re-run sandbox with refined code
         sandbox = self.sandbox
@@ -221,16 +233,22 @@ class CriticStage(PipelineStage):
                 cleanup_on_success=context.config.storage.clean_intermediate_on_success,
             )
 
+        # Stage the refinement in its own subtree. Sharing the session scratch
+        # directory would let a failed attempt salvage the first pass's artifacts
+        # and republish them as if they were newly produced.
+        staging_dir = context.paths.artifacts_dir / "refinement"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+
         res = await sandbox.execute(
-            session_id=context.paths.session_id,
-            session_dir=context.paths.session_dir,
+            session_id=f"{context.paths.session_id}_refinement",
+            session_dir=staging_dir,
             initial_code=refined_code,
-            decomposition=context.decomposition,
+            decomposition=updated_decomp,
             timeout_seconds=context.config.blender.timeout_seconds,
-            final_model_dest=context.paths.model_file,
-            final_blend_dest=context.paths.blend_file,
-            final_renders_dest=context.paths.renders_dir,
-            final_script_dest=context.paths.script_file,
+            final_model_dest=staging_dir / "model.glb",
+            final_blend_dest=staging_dir / "scene.blend",
+            final_renders_dest=staging_dir / "renders",
+            final_script_dest=staging_dir / "scene.py",
             render_settings=context.input.render_settings,
         )
 
@@ -238,10 +256,49 @@ class CriticStage(PipelineStage):
         context.metadata["refinement_generator"] = gen_type
         context.metadata["refinement_success"] = res.success
 
-        if res.success:
-            context.model_path = res.model_path
-            context.blend_path = res.blend_path
-            context.generated_code = res.final_code
-            context.renders = [SandboxStage._path_to_render_artifact(p) for p in res.renders]
+        if not res.success:
+            # The first pass already produced the published artifacts; keep them.
+            context.degradations.append("CriticStage:refinement_failed")
+            context.metadata["refinement_error"] = res.error_message
+            return context
 
+        self._publish_refinement(context, res, updated_decomp, refined_code)
         return context
+
+    @staticmethod
+    def _publish_refinement(
+        context: StageContext,
+        res: SandboxResult,
+        decomposition: ObjectDecomposition,
+        refined_code: str,
+    ) -> None:
+        """Promote a successful refinement over the first-pass session artifacts."""
+        context.decomposition = decomposition
+        context.paths.decomposition_file.parent.mkdir(parents=True, exist_ok=True)
+        context.paths.decomposition_file.write_text(
+            decomposition.model_dump_json(indent=2), encoding="utf-8"
+        )
+        context.paths.script_file.write_text(refined_code, encoding="utf-8")
+        context.generated_code = res.final_code or refined_code
+
+        if res.model_path and res.model_path.is_file():
+            shutil.copy2(res.model_path, context.paths.model_file)
+            context.model_path = context.paths.model_file
+        if res.blend_path and res.blend_path.is_file():
+            shutil.copy2(res.blend_path, context.paths.blend_file)
+            context.blend_path = context.paths.blend_file
+
+        published_renders: list[Path] = []
+        if res.renders:
+            context.paths.renders_dir.mkdir(parents=True, exist_ok=True)
+            for render_file in res.renders:
+                if not render_file.is_file():
+                    continue
+                destination = context.paths.renders_dir / render_file.name
+                if render_file.resolve() != destination.resolve():
+                    shutil.copy2(render_file, destination)
+                published_renders.append(destination)
+        if published_renders:
+            context.renders = [
+                SandboxStage._path_to_render_artifact(path) for path in published_renders
+            ]

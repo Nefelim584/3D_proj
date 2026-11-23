@@ -1,8 +1,8 @@
 """Vision Analyzer Agent deconstructing photographs into structured 3D decompositions."""
 
-from pathlib import Path
 import re
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any
 
 from photo_to_3d.agents.analyzer_prompts import (
     DecompositionGranularity,
@@ -21,7 +21,6 @@ from photo_to_3d.models.decomposition import (
     ObjectDecomposition,
 )
 from photo_to_3d.models.families import (
-    classify_family,
     decomposition_from_family,
     supported_families,
 )
@@ -166,12 +165,12 @@ class VisionAnalyzerAgent:
     async def analyze(
         self,
         contact_sheet_path: Path,
-        primary_image_path: Optional[Path] = None,
-        object_hint: Optional[str] = None,
-        reference_dimension_m: Optional[float] = None,
+        primary_image_path: Path | None = None,
+        object_hint: str | None = None,
+        reference_dimension_m: float | None = None,
         reference_axis: str = "height",
-        focal_length_mm: Optional[float] = None,
-        subject_distance_m: Optional[float] = None,
+        focal_length_mm: float | None = None,
+        subject_distance_m: float | None = None,
     ) -> ObjectDecomposition:
         """Deconstructs the object into structured parametric 3D components."""
         # Image input payload: Contact sheet + primary frontal photo (Option C)

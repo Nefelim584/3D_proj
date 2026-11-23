@@ -44,7 +44,7 @@ def box(width: float, depth: float, height: float) -> Mesh:
         (-x, -y, 0), (x, -y, 0), (x, y, 0), (-x, y, 0),
         (-x, -y, height), (x, -y, height), (x, y, height), (-x, y, height),
     ]
-    faces = [
+    faces: list[tuple[int, ...]] = [
         (0, 3, 2, 1),  # bottom
         (4, 5, 6, 7),  # top
         (0, 1, 5, 4),  # front (-Y)

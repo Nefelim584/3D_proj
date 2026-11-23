@@ -160,7 +160,7 @@ class TestSceneBuilderHierarchyAndAlignment:
         builder.snap_to_ground("rotated")
         assert pytest.approx(rotated.get_bounding_box().min_z) == 0.0
 
-        support = builder.add_box("support", size=(1.0, 1.0, 1.0), origin="bottom")
+        builder.add_box("support", size=(1.0, 1.0, 1.0), origin="bottom")
         builder.align_on_top_of("rotated", "support")
         assert pytest.approx(rotated.get_bounding_box().min_z) == 1.0
 

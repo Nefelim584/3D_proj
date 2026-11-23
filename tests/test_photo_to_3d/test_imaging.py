@@ -1,6 +1,5 @@
 """Unit tests for image normalization, EXIF rotation handling, and contact sheets."""
 
-from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw
 

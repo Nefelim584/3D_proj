@@ -1,10 +1,9 @@
 """Deterministic Blender subprocess execution with per-attempt artifact management."""
 
 import asyncio
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-import shutil
-from typing import Optional
 
 from photo_to_3d.blender.log_parser import BlenderLogParser
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
@@ -22,8 +21,8 @@ class ExecutionAttempt:
     script_path: Path
     code: str
     scratch_dir: Path
-    result: Optional[BlenderJobResult] = None
-    stack_trace: Optional[str] = None
+    result: BlenderJobResult | None = None
+    stack_trace: str | None = None
     strategy: str = "deterministic"
     duration_seconds: float = 0.0
 
@@ -34,12 +33,12 @@ class SandboxResult:
 
     success: bool
     attempts: list[ExecutionAttempt] = field(default_factory=list)
-    final_attempt: Optional[ExecutionAttempt] = None
-    model_path: Optional[Path] = None
-    blend_path: Optional[Path] = None
+    final_attempt: ExecutionAttempt | None = None
+    model_path: Path | None = None
+    blend_path: Path | None = None
     renders: list[Path] = field(default_factory=list)
-    final_code: Optional[str] = None
-    error_message: Optional[str] = None
+    final_code: str | None = None
+    error_message: str | None = None
     salvaged: bool = False
 class DeterministicBlenderExecutor:
     """Executes trusted compiler output in a temporary attempt directory.
@@ -51,7 +50,7 @@ class DeterministicBlenderExecutor:
 
     def __init__(
         self,
-        runner: Optional[BlenderRunner] = None,
+        runner: BlenderRunner | None = None,
         cleanup_on_success: bool = False,
     ) -> None:
         self.runner = runner or BlenderRunner()
@@ -61,14 +60,14 @@ class DeterministicBlenderExecutor:
         self,
         session_id: str,
         session_dir: Path,
-        initial_code: Optional[str],
-        decomposition: Optional[ObjectDecomposition] = None,
-        timeout_seconds: Optional[int] = None,
-        final_model_dest: Optional[Path] = None,
-        final_blend_dest: Optional[Path] = None,
-        final_renders_dest: Optional[Path] = None,
-        final_script_dest: Optional[Path] = None,
-        render_settings: Optional[RenderSettings] = None,
+        initial_code: str | None,
+        decomposition: ObjectDecomposition | None = None,
+        timeout_seconds: int | None = None,
+        final_model_dest: Path | None = None,
+        final_blend_dest: Path | None = None,
+        final_renders_dest: Path | None = None,
+        final_script_dest: Path | None = None,
+        render_settings: RenderSettings | None = None,
     ) -> SandboxResult:
         """Executes the script once and publishes any produced artifacts.
 
@@ -97,7 +96,7 @@ class DeterministicBlenderExecutor:
                 )
 
         attempts: list[ExecutionAttempt] = []
-        last_error_trace: Optional[str] = None
+        last_error_trace: str | None = None
 
         scratch_base = session_dir / "scratch"
         scratch_base.mkdir(parents=True, exist_ok=True)
@@ -207,11 +206,11 @@ class DeterministicBlenderExecutor:
         self,
         job_result: BlenderJobResult,
         script_path: Path,
-        final_model_dest: Optional[Path],
-        final_blend_dest: Optional[Path],
-        final_renders_dest: Optional[Path],
-        final_script_dest: Optional[Path],
-    ) -> tuple[Optional[Path], Optional[Path], list[Path]]:
+        final_model_dest: Path | None,
+        final_blend_dest: Path | None,
+        final_renders_dest: Path | None,
+        final_script_dest: Path | None,
+    ) -> tuple[Path | None, Path | None, list[Path]]:
         """Copies successful attempt artifacts to the final session directories."""
         final_model = None
         final_blend = None
@@ -253,10 +252,10 @@ class DeterministicBlenderExecutor:
     def _salvage_best_assets(
         self,
         attempts: list[ExecutionAttempt],
-        final_model_dest: Optional[Path],
-        final_blend_dest: Optional[Path],
-        final_renders_dest: Optional[Path],
-    ) -> tuple[Optional[Path], Optional[Path], list[Path], bool]:
+        final_model_dest: Path | None,
+        final_blend_dest: Path | None,
+        final_renders_dest: Path | None,
+    ) -> tuple[Path | None, Path | None, list[Path], bool]:
         """Inspects past attempts to recover partially generated assets upon overall failure."""
         for attempt in reversed(attempts):
             res = attempt.result

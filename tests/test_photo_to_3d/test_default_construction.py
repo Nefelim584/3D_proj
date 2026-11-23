@@ -44,6 +44,13 @@ def make_context(tmp_path: Path) -> StageContext:
     )
 
 
+def make_provider_double() -> MagicMock:
+    """Stand-in for a BaseModelProvider, including its async close contract."""
+    provider = MagicMock()
+    provider.aclose = AsyncMock()
+    return provider
+
+
 def make_decomposition() -> ObjectDecomposition:
     return ObjectDecomposition(
         category="furniture/table",
@@ -61,7 +68,7 @@ def make_decomposition() -> ObjectDecomposition:
 
 def test_gatekeeper_stage_default_construction(tmp_path, monkeypatch):
     context = make_context(tmp_path)
-    provider = object()
+    provider = make_provider_double()
     factory = MagicMock(return_value=provider)
     monkeypatch.setattr(
         "photo_to_3d.pipeline.stages.gatekeeper_stage.ModelGatewayFactory.create",
@@ -88,6 +95,7 @@ def test_gatekeeper_stage_default_construction(tmp_path, monkeypatch):
 
     factory.assert_called_once_with(context.config.models)
     agent_factory.assert_called_once()
+    provider.aclose.assert_awaited_once()
 
 
 def test_analyzer_stage_default_construction(tmp_path, monkeypatch):
@@ -97,7 +105,7 @@ def test_analyzer_stage_default_construction(tmp_path, monkeypatch):
     context.metadata["contact_sheet_path"] = str(contact_sheet)
     decomposition = make_decomposition()
 
-    provider = object()
+    provider = make_provider_double()
     factory = MagicMock(return_value=provider)
     monkeypatch.setattr(
         "photo_to_3d.pipeline.stages.analyzer_stage.ModelGatewayFactory.create",
@@ -118,6 +126,7 @@ def test_analyzer_stage_default_construction(tmp_path, monkeypatch):
     agent_factory.assert_called_once()
     assert agent_factory.call_args.kwargs["granularity"] == DecompositionGranularity.MACRO
     assert updated.decomposition == decomposition
+    provider.aclose.assert_awaited_once()
 
 
 def test_critic_stage_default_construction(tmp_path, monkeypatch):
@@ -134,7 +143,7 @@ def test_critic_stage_default_construction(tmp_path, monkeypatch):
     ]
     context.generated_code = "builder = SceneBuilder()"
 
-    provider = object()
+    provider = make_provider_double()
     factory = MagicMock(return_value=provider)
     monkeypatch.setattr(
         "photo_to_3d.pipeline.stages.critic_stage.ModelGatewayFactory.create",
@@ -155,3 +164,4 @@ def test_critic_stage_default_construction(tmp_path, monkeypatch):
 
     factory.assert_called_once_with(context.config.models)
     critic_factory.assert_called_once()
+    provider.aclose.assert_awaited_once()

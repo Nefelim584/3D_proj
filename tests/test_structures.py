@@ -28,7 +28,7 @@ def total_volume(structure):
 
 def size(structure):
     lo, hi = structure.build().world_bounds()
-    return tuple(round(h - l, 6) for l, h in zip(lo, hi))
+    return tuple(round(high - low, 6) for low, high in zip(lo, hi))
 
 
 @pytest.mark.parametrize("type_name", sorted(REGISTRY))

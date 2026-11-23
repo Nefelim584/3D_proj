@@ -7,7 +7,18 @@ import math
 from typing import Any
 
 from .. import geometry
-from ..core import Params, Part, Structure, Transform, angle, choice, flag, integer, items, nested, structure
+from ..core import (
+    Params,
+    Part,
+    Structure,
+    Transform,
+    angle,
+    choice,
+    flag,
+    items,
+    nested,
+    structure,
+)
 from ..core import length as measure
 from ..core import material as mat
 from ..materials import PRESETS
@@ -89,7 +100,9 @@ class Wall(Structure):
                 parts.append(Part.block(f"{o.kind} {i} lintel", (x0, -t, z1), (x1, t, h), self.material))
             if o.glass:
                 pane = min(0.01, t)
-                parts.append(Part.block(f"{o.kind} {i} glass", (x0, -pane / 2, z0), (x1, pane / 2, z1), PRESETS["glass"]))
+                parts.append(Part.block(
+                    f"{o.kind} {i} glass", (x0, -pane / 2, z0), (x1, pane / 2, z1), PRESETS["glass"]
+                ))
             cursor = x1
         if self.length - cursor > EPS:
             parts.append(Part.block(f"segment {len(parts) + 1}", (cursor, -t, 0), (self.length, t, h), self.material))
@@ -161,10 +174,17 @@ class Room(Structure):
         w, d, t, ft = self.width, self.depth, self.wall_thickness, self.floor_thickness
         children: list[Part | Structure] = list(self._build_walls())
         if ft > 0:
-            children.append(Part.block("floor", (-w / 2 - t, -d / 2 - t, -ft), (w / 2 + t, d / 2 + t, 0), self.floor_material))
+            children.append(Part.block(
+                "floor", (-w / 2 - t, -d / 2 - t, -ft), (w / 2 + t, d / 2 + t, 0), self.floor_material
+            ))
         if self.ceiling:
             children.append(
-                Part.block("ceiling", (-w / 2 - t, -d / 2 - t, self.height), (w / 2 + t, d / 2 + t, self.height + max(ft, 0.1)), self.material)
+                Part.block(
+                    "ceiling",
+                    (-w / 2 - t, -d / 2 - t, self.height),
+                    (w / 2 + t, d / 2 + t, self.height + max(ft, 0.1)),
+                    self.material,
+                )
             )
         return children
 
@@ -220,7 +240,10 @@ class Stairs(Structure):
             "tread_cm": round(self.step_depth * 100, 2),
             "run_m": round(self.total_run, 4),
             "pitch_deg": round(math.degrees(math.atan2(self.height, self.total_run)), 2),
-            "comfort": "comfortable" if 0.60 <= blondel <= 0.66 else f"uncomfortable (2R+T = {blondel * 100:.1f}cm, aim for 60-66cm)",
+            "comfort": (
+                "comfortable" if 0.60 <= blondel <= 0.66
+                else f"uncomfortable (2R+T = {blondel * 100:.1f}cm, aim for 60-66cm)"
+            ),
         }
 
     def compose(self):
@@ -245,7 +268,9 @@ class Stairs(Structure):
             base = (i + 1) * self.riser
             top = rh + y * slope
             mesh = geometry.cylinder(bar / 2, top - base, 16)
-            parts.append(Part(f"{label} post {k + 1}", mesh, self.railing_material, Transform((x, y, base)), smooth=True))
+            parts.append(Part(
+                f"{label} post {k + 1}", mesh, self.railing_material, Transform((x, y, base)), smooth=True
+            ))
         rail_length = math.hypot(run, rise)
         tilt = math.degrees(math.atan2(rise, run))
         mid = Transform((x, run / 2, rh + rise / 2 - bar / 2), (tilt, 0, 0))

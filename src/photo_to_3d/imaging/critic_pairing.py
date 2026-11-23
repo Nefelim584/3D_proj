@@ -1,11 +1,12 @@
 """Pairing logic matching rendered camera projections with source photographs."""
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence, Union
 
 from PIL import Image, ImageDraw, ImageFont
 
 from photo_to_3d.agents.critic_protocol import ViewPair
+from photo_to_3d.imaging.pixels import luminance
 from photo_to_3d.imaging.preprocessor import NormalizedImage
 from photo_to_3d.models.common import ViewType
 from photo_to_3d.models.input import ImageInput
@@ -65,9 +66,9 @@ class ViewPairer:
     @classmethod
     def pair_views(
         cls,
-        source_images: Sequence[Union[ImageInput, NormalizedImage, Path]],
+        source_images: Sequence[ImageInput | NormalizedImage | Path],
         renders: Sequence[RenderArtifact],
-        output_dir: Optional[Path] = None,
+        output_dir: Path | None = None,
         generate_comparison_images: bool = True,
     ) -> list[ViewPair]:
         """Pairs renders by explicit hints, then by silhouette similarity."""
@@ -97,7 +98,7 @@ class ViewPairer:
         # 1. Direct match on view_hint == render.view_name
         unmatched_renders: list[RenderArtifact] = []
         for r in static_renders:
-            matched_idx: Optional[int] = None
+            matched_idx: int | None = None
             if r.view_name != ViewType.UNKNOWN:
                 for idx, (path, hint) in enumerate(src_entries):
                     if idx not in used_sources and hint == r.view_name:
@@ -175,7 +176,7 @@ class ViewPairer:
         with Image.open(path) as image:
             gray = image.convert("L").resize((64, 64))
             border = [
-                gray.getpixel((x, y))
+                luminance(gray, (x, y))
                 for x, y in (
                     [(x, 0) for x in range(64)]
                     + [(x, 63) for x in range(64)]
@@ -189,7 +190,7 @@ class ViewPairer:
                 (x, y)
                 for y in range(64)
                 for x in range(64)
-                if abs(gray.getpixel((x, y)) - background) >= threshold
+                if abs(luminance(gray, (x, y)) - background) >= threshold
             ]
             if not foreground:
                 return 0.0, 1.0, 1.0

@@ -2,19 +2,19 @@
 
 import math
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, Optional
+from enum import StrEnum
+from typing import Any
 
 from shapeforge.bbox import BoundingBox3D
 from shapeforge.primitives import PrimitiveShape
 
 
-class OriginMode(str, Enum):
+class OriginMode(StrEnum):
     CENTER = "center"
     BOTTOM = "bottom"
 
 
-class BooleanOperationType(str, Enum):
+class BooleanOperationType(StrEnum):
     DIFFERENCE = "difference"
     UNION = "union"
     INTERSECT = "intersect"
@@ -61,12 +61,12 @@ class GeometryNode:
     rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
     scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
     origin: OriginMode = OriginMode.CENTER
-    parent: Optional[str] = None
+    parent: str | None = None
     children: list[str] = field(default_factory=list)
-    bevel: Optional[BevelModifierSpec] = None
+    bevel: BevelModifierSpec | None = None
     booleans: list[BooleanModifierSpec] = field(default_factory=list)
     is_cutter: bool = False
-    color: Optional[str] = None
+    color: str | None = None
     roughness: float = 0.5
     metallic: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -74,11 +74,7 @@ class GeometryNode:
     def get_effective_center(self) -> tuple[float, float, float]:
         """Returns the world-space geometric center point of the primitive."""
         px, py, pz = self.position
-        sx, sy, sz = (
-            self.size[0] * self.scale[0],
-            self.size[1] * self.scale[1],
-            self.size[2] * self.scale[2],
-        )
+        sz = self.size[2] * self.scale[2]
 
         if self.origin == OriginMode.BOTTOM:
             # If origin is bottom, bottom is at pz, center is at pz + sz/2
@@ -109,8 +105,8 @@ class GeometryNode:
             for sy_sign in (-1.0, 1.0)
             for sz_sign in (-1.0, 1.0)
         ]
-        extents = tuple(
+        ex, ey, ez = (
             max(corner[axis] for corner in corners) - min(corner[axis] for corner in corners)
             for axis in range(3)
         )
-        return BoundingBox3D.from_extents(center=(cx, cy, cz), size=extents)
+        return BoundingBox3D.from_extents(center=(cx, cy, cz), size=(ex, ey, ez))

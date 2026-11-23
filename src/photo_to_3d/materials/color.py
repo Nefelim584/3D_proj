@@ -1,7 +1,7 @@
 """Color space conversions and gamma corrections for physically-based rendering."""
 
 import re
-from typing import Sequence
+from collections.abc import Sequence
 
 HEX_PATTERN = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
 

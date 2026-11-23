@@ -2,17 +2,18 @@
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
+
 import pytest
 from PIL import Image
 
+from photo_to_3d.cli import doctor as doctor_module
 from photo_to_3d.cli.doctor import CheckStatus, DoctorReport, EnvironmentDoctor
-from photo_to_3d.cli.main import create_parser, main
-from photo_to_3d.config import AppConfig
-from photo_to_3d.models.common import PipelineStatus
-from photo_to_3d.models.output import PipelineOutput, RenderArtifact
+from photo_to_3d.cli.main import create_parser, main, parse_image_spec
+from photo_to_3d.config import AppConfig, ModelGatewayConfig
+from photo_to_3d.models.common import PipelineStatus, ViewType
+from photo_to_3d.models.output import PipelineOutput
 from photo_to_3d.report.html_report import HtmlReportGenerator
-
 
 # ---------------------------------------------------------------------------
 # 15.1. CLI Argument Parsing Tests
@@ -53,6 +54,71 @@ def test_cli_accepts_view_labels_in_image_specs(tmp_path):
     parser = create_parser()
     args = parser.parse_args(["build", str(tmp_path / "front.jpg:front")])
     assert str(args.images[0]).endswith("front.jpg:front")
+
+
+class TestImageSpecParsing:
+    def test_view_suffix_is_recognized(self):
+        path, view, error = parse_image_spec("photos/front.jpg:front")
+        assert path == Path("photos/front.jpg")
+        assert view == ViewType.FRONT
+        assert error is None
+
+    def test_view_suffix_is_case_insensitive(self):
+        _, view, error = parse_image_spec("photos/side.jpg:RIGHT")
+        assert view == ViewType.RIGHT
+        assert error is None
+
+    def test_plain_path_has_no_view_hint(self):
+        path, view, error = parse_image_spec("photos/front.jpg")
+        assert path == Path("photos/front.jpg")
+        assert view == ViewType.UNKNOWN
+        assert error is None
+
+    def test_windows_drive_letter_is_not_a_view(self):
+        path, view, error = parse_image_spec(r"C:\photos\front.jpg")
+        assert path == Path(r"C:\photos\front.jpg")
+        assert view == ViewType.UNKNOWN
+        assert error is None
+
+    def test_windows_drive_letter_with_view_suffix(self):
+        path, view, error = parse_image_spec(r"C:\photos\front.jpg:front")
+        assert path == Path(r"C:\photos\front.jpg")
+        assert view == ViewType.FRONT
+        assert error is None
+
+    def test_colon_inside_a_directory_name_is_preserved(self, tmp_path):
+        directory = tmp_path / "shoot: 2026"
+        directory.mkdir()
+        photo = directory / "front.jpg"
+        Image.new("RGB", (8, 8), "white").save(photo)
+
+        path, view, error = parse_image_spec(str(photo))
+
+        assert path == photo
+        assert view == ViewType.UNKNOWN
+        assert error is None
+
+    def test_mistyped_view_on_an_existing_file_is_reported(self, tmp_path):
+        photo = tmp_path / "front.jpg"
+        Image.new("RGB", (8, 8), "white").save(photo)
+
+        _, _, error = parse_image_spec(f"{photo}:frnt")
+
+        assert error is not None
+        assert "Unknown view 'frnt'" in error
+        assert "front" in error
+
+
+def test_cli_build_accepts_a_path_containing_a_colon(tmp_path, capsys):
+    directory = tmp_path / "shoot: 2026"
+    directory.mkdir()
+    photo = directory / "front.jpg"
+    Image.new("RGB", (16, 16), "white").save(photo)
+
+    # Fails later for lack of a model backend, but must get past argument parsing.
+    ret = main(["build", str(photo), "--provider", "mock", "--no-report"])
+
+    assert ret != 1 or "does not exist" not in capsys.readouterr().out
 
 
 def test_cli_parser_inspect_args():
@@ -101,6 +167,136 @@ def test_doctor_diagnostics_execution():
     assert "Photo-to-3D Studio Doctor Diagnostic" in formatted
     assert "[✓] Python Runtime" in formatted
     assert "OVERALL STATUS" in formatted
+
+
+def test_build_rejects_cloud_provider_without_an_explicit_vision_model(tmp_path, capsys):
+    photo = tmp_path / "front.jpg"
+    Image.new("RGB", (64, 64), "white").save(photo)
+
+    ret = main(["build", str(photo), "--provider", "openai"])
+
+    assert ret == 1
+    assert "has no default vision model" in capsys.readouterr().out
+
+
+class _FakeResponse:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class _FakeOllamaClient:
+    """Minimal stand-in for httpx.Client covering the two endpoints the doctor probes."""
+
+    def __init__(self, installed_models):
+        self._installed = installed_models
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def get(self, url, **kwargs):
+        if url.endswith("/api/version"):
+            return _FakeResponse(200, {"version": "0.1.0"})
+        return _FakeResponse(200, {"models": [{"name": n} for n in self._installed]})
+
+
+def _ollama_config(installed, vision_model="qwen2-vl:7b"):
+    return AppConfig(
+        models=ModelGatewayConfig(
+            provider="ollama",
+            vision_model=vision_model,
+            coder_model="absent-coder:7b",
+        )
+    )
+
+
+def test_doctor_does_not_require_the_deprecated_coder_model(monkeypatch):
+    monkeypatch.setattr(
+        doctor_module.httpx,
+        "Client",
+        lambda **kwargs: _FakeOllamaClient(["qwen2-vl:7b"]),
+    )
+
+    results = EnvironmentDoctor.check_ai_gateways(_ollama_config(["qwen2-vl:7b"]))
+    gateway = next(c for c in results if c.name == "Configured AI Gateway")
+
+    assert gateway.status == CheckStatus.PASSED
+    assert "absent-coder" not in (gateway.message or "")
+    assert "absent-coder" not in (gateway.remedy or "")
+
+
+def test_doctor_still_reports_a_missing_vision_model(monkeypatch):
+    monkeypatch.setattr(
+        doctor_module.httpx,
+        "Client",
+        lambda **kwargs: _FakeOllamaClient(["some-other-model:7b"]),
+    )
+
+    results = EnvironmentDoctor.check_ai_gateways(_ollama_config([]))
+    gateway = next(c for c in results if c.name == "Configured AI Gateway")
+
+    assert gateway.status == CheckStatus.WARNING
+    assert "qwen2-vl:7b" in gateway.remedy
+
+
+class _UnreachableClient:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def get(self, url, **kwargs):
+        raise OSError("[Errno 61] Connection refused")
+
+
+def test_unreachable_gateway_is_a_blocker_not_a_warning(monkeypatch):
+    """Without a model backend no session can run, so doctor must not report READY."""
+    monkeypatch.setattr(doctor_module.httpx, "Client", lambda **kwargs: _UnreachableClient())
+
+    results = EnvironmentDoctor.check_ai_gateways(_ollama_config([]))
+    gateway = next(c for c in results if c.name == "Configured AI Gateway")
+
+    assert gateway.status == CheckStatus.FAILED
+
+
+def test_doctor_report_is_not_ready_when_the_gateway_is_unreachable(monkeypatch):
+    monkeypatch.setattr(doctor_module.httpx, "Client", lambda **kwargs: _UnreachableClient())
+
+    report = EnvironmentDoctor.run_diagnostics(_ollama_config([]))
+
+    assert report.all_passed is False
+    assert "healthy" not in report.summary
+    assert "ACTION REQUIRED" in EnvironmentDoctor.format_terminal(report, use_color=False)
+
+
+def test_doctor_flags_a_cloud_provider_without_an_explicit_vision_model():
+    config = AppConfig(models=ModelGatewayConfig(provider="openai", api_key="secret"))
+
+    results = EnvironmentDoctor.check_ai_gateways(config)
+    model_check = next(c for c in results if c.name == "Configured Vision Model")
+
+    assert model_check.status == CheckStatus.FAILED
+    assert "has no default vision model" in model_check.message
+
+
+def test_doctor_summary_distinguishes_warnings_from_failures(monkeypatch):
+    monkeypatch.setattr(
+        doctor_module.httpx,
+        "Client",
+        lambda **kwargs: _FakeOllamaClient(["some-other-model:7b"]),
+    )
+
+    report = EnvironmentDoctor.run_diagnostics(_ollama_config([]))
+
+    assert report.all_passed is True
+    assert "warnings" in report.summary
 
 
 def test_doctor_command_json_output(capsys):
@@ -198,7 +394,7 @@ def test_html_report_generator_success_session(mock_session_dir):
     assert "model.glb" in content
     assert "session_test_99" in content
     assert "SUCCESS" in content
-    assert "5.5s" in content
+    assert "5.500s" in content
     assert "render_front.png" in content
     assert "photo_front.png" in content
     assert "PreprocessingStage" in content
@@ -228,6 +424,77 @@ def test_html_report_generator_rejected_session(tmp_path):
     assert "REJECTED" in content
     assert "ERR_ORGANIC_SHAPE" in content
     assert "Human body detected" in content
+
+
+def test_html_report_tolerates_null_and_non_numeric_metrics(tmp_path):
+    """A manifest may carry nulls; a missing metric must not abort report generation."""
+    session_dir = tmp_path / "partial_session"
+    session_dir.mkdir()
+    manifest = {
+        "session_id": "partial_1",
+        "status": None,
+        "execution_time_seconds": None,
+        "silhouette_iou": None,
+        "silhouette_iou_by_view": {"front": None, "right": "n/a"},
+        "stage_timings": {"PreprocessingStage": None, "SandboxStage": "slow"},
+        "metadata": {
+            "critic_evaluation": {
+                "overall_score": None,
+                "summary": None,
+                "proportions_score": "high",
+            }
+        },
+    }
+    (session_dir / "session_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    content = HtmlReportGenerator.generate(session_dir).read_text(encoding="utf-8")
+
+    assert "UNKNOWN" in content
+    assert "N/A" in content
+
+
+def test_html_report_escapes_filenames(tmp_path):
+    """Input filenames reach HTML attributes and must not be able to break out of them."""
+    session_dir = tmp_path / "escaping_session"
+    session_dir.mkdir()
+    (session_dir / "session_manifest.json").write_text(
+        json.dumps({"session_id": "esc_1", "status": "success"}), encoding="utf-8"
+    )
+    inputs_dir = session_dir / "inputs"
+    inputs_dir.mkdir()
+    hostile_name = 'a" onerror="alert(1)" x="<b>.png'
+    Image.new("RGB", (8, 8), "red").save(inputs_dir / hostile_name)
+
+    content = HtmlReportGenerator.generate(session_dir).read_text(encoding="utf-8")
+
+    assert 'onerror="alert(1)"' not in content
+    assert "&quot; onerror=&quot;" in content
+    assert "&lt;b&gt;" in content
+
+
+def test_cli_inspect_reports_a_corrupt_manifest(tmp_path, capsys):
+    session_dir = tmp_path / "corrupt_session"
+    session_dir.mkdir()
+    (session_dir / "session_manifest.json").write_text("{not valid json", encoding="utf-8")
+
+    ret = main(["inspect", str(session_dir)])
+
+    assert ret == 1
+    assert "Cannot read session manifest" in capsys.readouterr().out
+
+
+def test_cli_inspect_tolerates_a_null_duration(tmp_path, capsys):
+    session_dir = tmp_path / "null_duration_session"
+    session_dir.mkdir()
+    (session_dir / "session_manifest.json").write_text(
+        json.dumps({"session_id": "s", "status": "success", "execution_time_seconds": None}),
+        encoding="utf-8",
+    )
+
+    ret = main(["inspect", str(session_dir)])
+
+    assert ret == 0
+    assert "Duration:     N/As" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

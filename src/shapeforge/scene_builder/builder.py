@@ -3,10 +3,11 @@
 import copy
 import math
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 from shapeforge.bbox import BoundingBox3D
 from shapeforge.primitives import PrimitiveShape
+
 from .elements import (
     BevelModifierSpec,
     BooleanModifierSpec,
@@ -23,8 +24,8 @@ from .errors import (
 )
 
 try:
-    import bpy
     import bmesh
+    import bpy
     import mathutils
 
     BPY_AVAILABLE = True
@@ -44,7 +45,7 @@ class SceneBuilder:
         if name in self._objects or name in self._cutters:
             raise DuplicateNameError(f"Object with name '{name}' already exists in scene.")
 
-    def _resolve_origin(self, origin: Union[str, OriginMode]) -> OriginMode:
+    def _resolve_origin(self, origin: str | OriginMode) -> OriginMode:
         if isinstance(origin, OriginMode):
             return origin
         try:
@@ -58,9 +59,9 @@ class SceneBuilder:
         size: tuple[float, float, float] = (1.0, 1.0, 1.0),
         position: tuple[float, float, float] = (0.0, 0.0, 0.0),
         rotation: tuple[float, float, float] = (0.0, 0.0, 0.0),
-        origin: Union[str, OriginMode] = OriginMode.CENTER,
-        parent: Optional[str] = None,
-        color: Optional[str] = None,
+        origin: str | OriginMode = OriginMode.CENTER,
+        parent: str | None = None,
+        color: str | None = None,
         roughness: float = 0.5,
         metallic: float = 0.0,
     ) -> GeometryNode:
@@ -92,9 +93,9 @@ class SceneBuilder:
         height: float = 1.0,
         position: tuple[float, float, float] = (0.0, 0.0, 0.0),
         rotation: tuple[float, float, float] = (0.0, 0.0, 0.0),
-        origin: Union[str, OriginMode] = OriginMode.CENTER,
-        parent: Optional[str] = None,
-        color: Optional[str] = None,
+        origin: str | OriginMode = OriginMode.CENTER,
+        parent: str | None = None,
+        color: str | None = None,
         roughness: float = 0.5,
         metallic: float = 0.0,
     ) -> GeometryNode:
@@ -125,9 +126,9 @@ class SceneBuilder:
         name: str,
         radius: float = 0.5,
         position: tuple[float, float, float] = (0.0, 0.0, 0.0),
-        origin: Union[str, OriginMode] = OriginMode.CENTER,
-        parent: Optional[str] = None,
-        color: Optional[str] = None,
+        origin: str | OriginMode = OriginMode.CENTER,
+        parent: str | None = None,
+        color: str | None = None,
         roughness: float = 0.5,
         metallic: float = 0.0,
     ) -> GeometryNode:
@@ -159,9 +160,9 @@ class SceneBuilder:
         height: float = 1.0,
         position: tuple[float, float, float] = (0.0, 0.0, 0.0),
         rotation: tuple[float, float, float] = (0.0, 0.0, 0.0),
-        origin: Union[str, OriginMode] = OriginMode.CENTER,
-        parent: Optional[str] = None,
-        color: Optional[str] = None,
+        origin: str | OriginMode = OriginMode.CENTER,
+        parent: str | None = None,
+        color: str | None = None,
         roughness: float = 0.5,
         metallic: float = 0.0,
     ) -> GeometryNode:
@@ -297,7 +298,7 @@ class SceneBuilder:
         self,
         target_name: str,
         cutter_name: str,
-        operation: Union[str, BooleanOperationType] = BooleanOperationType.DIFFERENCE,
+        operation: str | BooleanOperationType = BooleanOperationType.DIFFERENCE,
         delete_cutter: bool = True,
     ) -> BooleanModifierSpec:
         """Applies a Constructive Solid Geometry operation (cutout, union, or intersect).
@@ -349,7 +350,7 @@ class SceneBuilder:
         self,
         name: str,
         axis: str = "x",
-        new_name: Optional[str] = None,
+        new_name: str | None = None,
     ) -> GeometryNode:
         """Clones an object and reflects its position across the specified axis ('x', 'y', or 'z')."""
         src = self.get_object(name)
@@ -442,7 +443,7 @@ class SceneBuilder:
 
         return created
 
-    def validate_mesh_sanity(self, name: Optional[str] = None) -> tuple[bool, list[str]]:
+    def validate_mesh_sanity(self, name: str | None = None) -> tuple[bool, list[str]]:
         """Verifies geometric validity, non-empty dimensions, and safe bevel constraints."""
         targets = [self.get_object(name)] if name else list(self._objects.values())
         warnings: list[str] = []
@@ -669,7 +670,7 @@ class SceneBuilder:
 
     def export_asset(
         self,
-        output_path: Union[str, Path],
+        output_path: str | Path,
         format_type: Any = "glb",
         apply_modifiers: bool = True,
     ) -> Path:

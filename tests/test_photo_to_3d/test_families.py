@@ -1,15 +1,18 @@
+import ast
 import asyncio
+import math
 
 from photo_to_3d.agents.analyzer import VisionAnalyzerAgent
+from photo_to_3d.coding.compiler import DecompositionCompiler
 from photo_to_3d.gateway.factory import MockModelProvider
 from photo_to_3d.models.families import (
     classify_family,
     decomposition_from_family,
     family_schema,
     instantiate_family,
+    repair_family_parameters,
     supported_families,
 )
-from photo_to_3d.coding.compiler import DecompositionCompiler
 
 
 def test_family_registry_and_schema_are_typed():
@@ -36,6 +39,27 @@ def test_family_parameters_are_repaired_before_instantiation():
     assert parameters["width"] > 0
     assert parameters["top_thickness"] < parameters["height"]
     assert 2 * (parameters["leg_inset"] + parameters["leg_size"]) <= parameters["width"]
+
+
+def test_non_finite_family_parameters_are_repaired():
+    repaired_parameters, repaired = repair_family_parameters(
+        "table",
+        {"width": float("nan"), "depth": float("inf"), "height": 0.75},
+    )
+    assert repaired is True
+    assert math.isfinite(repaired_parameters["width"])
+    assert math.isfinite(repaired_parameters["depth"])
+
+
+def test_non_finite_family_parameters_never_reach_the_compiled_script():
+    decomposition = decomposition_from_family(
+        "table",
+        {"width": float("nan"), "depth": 0.6, "height": 0.45},
+    )
+    script = DecompositionCompiler.compile(decomposition, include_epilogue=False)
+    assert "nan" not in script
+    assert "inf" not in script
+    ast.parse(script)
 
 
 def test_family_decomposition_has_constructive_parts_and_metadata():

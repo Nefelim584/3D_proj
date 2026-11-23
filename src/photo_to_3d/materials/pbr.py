@@ -12,7 +12,9 @@ class PBRMaterial(BaseModel):
     base_color_hex: str = "#808080"
     roughness: float = Field(default=0.5, ge=0.0, le=1.0, description="Surface microroughness [0=glossy, 1=matte]")
     metallic: float = Field(default=0.0, ge=0.0, le=1.0, description="Conductivity/metallicity [0=dielectric, 1=metal]")
-    transmission: float = Field(default=0.0, ge=0.0, le=1.0, description="Optical transparency [0=opaque, 1=transmissive]")
+    transmission: float = Field(
+        default=0.0, ge=0.0, le=1.0, description="Optical transparency [0=opaque, 1=transmissive]"
+    )
     ior: float = Field(default=1.45, ge=1.0, le=3.0, description="Index of refraction (e.g. 1.45 for glass/plastics)")
     alpha: float = Field(default=1.0, ge=0.0, le=1.0, description="Surface opacity")
 

@@ -1,9 +1,10 @@
 """Unit tests for configuration management and session layout."""
 
-import os
 from pathlib import Path
 
-from photo_to_3d.config import AppConfig, BlenderConfig, StorageConfig
+import pytest
+
+from photo_to_3d.config import AppConfig, BlenderConfig, ModelGatewayConfig, StorageConfig
 
 
 def test_default_config():
@@ -69,12 +70,45 @@ def test_config_from_env(monkeypatch, tmp_path):
     monkeypatch.setenv("PHOTO3D_CODER_MODEL", "gpt-4o")
     monkeypatch.setenv("PHOTO3D_API_KEY", "sk-secret-test-key")
 
-    config = AppConfig.from_env()
+    with pytest.warns(DeprecationWarning, match="PHOTO3D_CODER_MODEL"):
+        config = AppConfig.from_env()
     assert config.storage.base_dir == tmp_path / "custom_sessions"
     assert config.models.provider == "openai"
     assert config.models.vision_model == "gpt-4o"
     assert config.models.coder_model == "gpt-4o"
     assert config.models.api_key == "sk-secret-test-key"
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini", "OpenAI", " GEMINI "])
+def test_cloud_provider_rejects_the_local_default_vision_model(provider):
+    config = ModelGatewayConfig(provider=provider)
+    with pytest.raises(ValueError, match="has no default vision model"):
+        config.resolve_vision_model()
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+def test_cloud_provider_accepts_an_explicit_vision_model(provider):
+    config = ModelGatewayConfig(provider=provider, vision_model="gpt-4o")
+    assert config.resolve_vision_model() == "gpt-4o"
+
+
+@pytest.mark.parametrize("provider", ["local", "ollama", "llamacpp", "mock"])
+def test_local_providers_keep_the_default_vision_model(provider):
+    config = ModelGatewayConfig(provider=provider)
+    assert config.resolve_vision_model() == "qwen2-vl:7b"
+
+
+def test_coder_model_env_var_is_deprecated(monkeypatch):
+    monkeypatch.setenv("PHOTO3D_CODER_MODEL", "qwen2.5-coder:7b")
+    with pytest.warns(DeprecationWarning, match="deterministic compiler"):
+        AppConfig.from_env()
+
+
+def test_unset_coder_model_env_var_does_not_warn(monkeypatch, recwarn):
+    monkeypatch.delenv("PHOTO3D_CODER_MODEL", raising=False)
+    config = AppConfig.from_env()
+    assert config.models.coder_model == "qwen2.5-coder:7b"
+    assert not [w for w in recwarn if issubclass(w.category, DeprecationWarning)]
 
 
 def test_config_uses_provider_specific_key(monkeypatch):

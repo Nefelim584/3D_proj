@@ -1,7 +1,6 @@
 """Pipeline stage running Gatekeeper screening before 3D generation."""
 
 from pathlib import Path
-from typing import Optional
 
 from photo_to_3d.agents.gatekeeper import GatekeeperAgent
 from photo_to_3d.gateway.factory import ModelGatewayFactory
@@ -14,7 +13,7 @@ class GatekeeperStage(PipelineStage):
 
     def __init__(
         self,
-        agent: Optional[GatekeeperAgent] = None,
+        agent: GatekeeperAgent | None = None,
         name: str = "GatekeeperStage",
     ) -> None:
         super().__init__(name=name)
@@ -22,15 +21,24 @@ class GatekeeperStage(PipelineStage):
 
     async def execute(self, context: StageContext) -> StageContext:
         agent = self.agent
-        if not agent:
-            # Instantiate provider from application configuration
-            provider = ModelGatewayFactory.create(context.config.models)
-            agent = GatekeeperAgent(
-                provider=provider,
-                vision_model=context.config.models.vision_model,
-                timeout_seconds=context.config.models.timeout_seconds,
-            )
+        if agent:
+            return await self._assess(context, agent)
 
+        # Instantiate provider from application configuration, and own its lifetime.
+        provider = ModelGatewayFactory.create(context.config.models)
+        try:
+            return await self._assess(
+                context,
+                GatekeeperAgent(
+                    provider=provider,
+                    vision_model=context.config.models.resolve_vision_model(),
+                    timeout_seconds=context.config.models.timeout_seconds,
+                ),
+            )
+        finally:
+            await provider.aclose()
+
+    async def _assess(self, context: StageContext, agent: GatekeeperAgent) -> StageContext:
         # Collect image paths (prefer preprocessed normalized images if available in context)
         norm_images = context.metadata.get("normalized_images")
         if norm_images:

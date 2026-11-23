@@ -1,17 +1,14 @@
 """Visual Critic Agent evaluating rendered 3D models against source photographs."""
 
-from pathlib import Path
 import logging
-from typing import Any, Optional
+from pathlib import Path
 
 from photo_to_3d.agents.critic_prompts import (
     CRITIC_SYSTEM_PROMPT,
     build_critic_user_prompt,
 )
 from photo_to_3d.agents.critic_protocol import (
-    CriticAspect,
     CriticFeedbackItem,
-    CriticSeverity,
     ViewPair,
     VisualCriticEvaluation,
 )
@@ -54,7 +51,7 @@ class VisualCriticAgent:
     async def critique(
         self,
         pairs: list[ViewPair],
-        decomposition: Optional[ObjectDecomposition] = None,
+        decomposition: ObjectDecomposition | None = None,
     ) -> VisualCriticEvaluation:
         """Compares paired 3D renders with source photos and returns visual critique."""
         if not pairs:

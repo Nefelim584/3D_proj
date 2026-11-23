@@ -3,7 +3,7 @@
 import re
 from typing import Any, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from photo_to_3d.models.common import PrimitiveShape
 from photo_to_3d.models.scale import ScaleSpec
@@ -13,7 +13,7 @@ HEX_COLOR_REGEX = re.compile(r"^#?([0-9a-fA-F]{6})$")
 
 class ColorSpec(BaseModel):
     """PBR material color specification."""
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True, allow_inf_nan=False)
 
     hex_color: str = "#808080"
     roughness: float = Field(default=0.5, ge=0.0, le=1.0)
@@ -31,28 +31,34 @@ class ColorSpec(BaseModel):
 
 class ComponentSpec(BaseModel):
     """Specification of an individual geometric component of the 3D object."""
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True, allow_inf_nan=False)
 
     name: str = Field(min_length=1, pattern=r"^[a-z0-9_]+$")
     shape: PrimitiveShape = PrimitiveShape.BOX
     dimensions: tuple[float, float, float] = Field(
-        description="Normalized proportions: (width/X, depth/Y, height/Z); multiply by scale.meters_per_unit for meters."
+        description=(
+            "Normalized proportions: (width/X, depth/Y, height/Z); "
+            "multiply by scale.meters_per_unit for meters."
+        )
     )
     position: tuple[float, float, float] = Field(
         default=(0.0, 0.0, 0.0),
-        description="World-absolute normalized center coordinate: (X, Y, Z). Parent-relative coordinates are not supported."
+        description=(
+            "World-absolute normalized center coordinate: (X, Y, Z). "
+            "Parent-relative coordinates are not supported."
+        )
     )
     rotation: tuple[float, float, float] = Field(
         default=(0.0, 0.0, 0.0),
         description="Euler rotation in degrees: (RX, RY, RZ)"
     )
     color: ColorSpec = Field(default_factory=ColorSpec)
-    bevel_radius: Optional[float] = Field(
+    bevel_radius: float | None = Field(
         default=None,
         ge=0.0,
         description="Optional bevel radius in normalized units."
     )
-    parent: Optional[str] = Field(
+    parent: str | None = Field(
         default=None,
         description="Optional parent component name for hierarchical transformations.",
         pattern=r"^[a-z0-9_]+$",
@@ -71,6 +77,8 @@ class ComponentSpec(BaseModel):
 class BoundingBox(BaseModel):
     """Overall object bounds in normalized proportions (width/X, depth/Y, height/Z)."""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     width: float = Field(gt=0.0)
     depth: float = Field(gt=0.0)
     height: float = Field(gt=0.0)
@@ -82,6 +90,8 @@ class BoundingBox(BaseModel):
 
 class ParametricFamily(BaseModel):
     """Typed family selection and parameters produced by the family analyzer."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     type: str = Field(min_length=1)
     parameters: dict[str, Any] = Field(default_factory=dict)
@@ -96,7 +106,7 @@ class ObjectDecomposition(BaseModel):
     description: str = Field(min_length=1, description="Concise geometric summary")
     bounding_box: BoundingBox
     components: list[ComponentSpec] = Field(min_length=1)
-    estimated_symmetry: Optional[str] = Field(
+    estimated_symmetry: str | None = Field(
         default=None,
         description="Estimated axis of symmetry, e.g., 'radial_4', 'mirror_x', or None"
     )
@@ -124,4 +134,19 @@ class ObjectDecomposition(BaseModel):
         })
         if missing:
             raise ValueError("Unknown component parent(s): " + ", ".join(missing))
+
+        by_name = {component.name: component for component in self.components}
+        acyclic: set[str] = set()
+        for component in self.components:
+            chain: list[str] = []
+            seen: set[str] = set()
+            cursor: str | None = component.name
+            while cursor is not None and cursor not in acyclic:
+                if cursor in seen:
+                    loop = chain[chain.index(cursor):] + [cursor]
+                    raise ValueError("Cyclic component parent chain: " + " -> ".join(loop))
+                seen.add(cursor)
+                chain.append(cursor)
+                cursor = by_name[cursor].parent
+            acyclic.update(seen)
         return self

@@ -1,12 +1,11 @@
 """Gatekeeper evaluation contracts, error codes, and structured diagnostic results."""
 
-from enum import Enum
-from typing import Optional
+from enum import StrEnum
 
 from pydantic import BaseModel, Field
 
 
-class GatekeeperErrorCode(str, Enum):
+class GatekeeperErrorCode(StrEnum):
     """Structured machine-readable rejection and feedback codes."""
 
     # Object suitability rejections (Stage 1)
@@ -35,8 +34,8 @@ class ObjectSuitabilityResult(BaseModel):
         default=True,
         description="Whether non-rigid decorative features should be approximated with geometric solids"
     )
-    error_code: Optional[GatekeeperErrorCode] = None
-    reason: Optional[str] = None
+    error_code: GatekeeperErrorCode | None = None
+    reason: str | None = None
 
 
 class ViewpointSufficiencyResult(BaseModel):
@@ -47,7 +46,7 @@ class ViewpointSufficiencyResult(BaseModel):
     primary_front_index: int = Field(default=0, ge=0)
     missing_angles: list[str] = Field(default_factory=list)
     error_codes: list[GatekeeperErrorCode] = Field(default_factory=list)
-    reason: Optional[str] = None
+    reason: str | None = None
 
 
 class GatekeeperAssessment(BaseModel):
@@ -55,8 +54,8 @@ class GatekeeperAssessment(BaseModel):
 
     passed: bool
     suitability: ObjectSuitabilityResult
-    viewpoints: Optional[ViewpointSufficiencyResult] = None
-    primary_error_code: Optional[GatekeeperErrorCode] = None
-    diagnostic_message: Optional[str] = None
+    viewpoints: ViewpointSufficiencyResult | None = None
+    primary_error_code: GatekeeperErrorCode | None = None
+    diagnostic_message: str | None = None
     viewpoint_advisory: bool = False
     recommendations: list[str] = Field(default_factory=list)

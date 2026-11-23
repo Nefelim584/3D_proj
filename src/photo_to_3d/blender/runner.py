@@ -1,16 +1,14 @@
 """Runner for orchestrating headless Blender processes with timeout and partial salvage."""
 
-import os
 import logging
-import signal
+import os
 import subprocess
 import time
 from pathlib import Path
-from typing import Optional
 
-from photo_to_3d.config import BlenderConfig
 from photo_to_3d.blender.log_parser import BlenderLogParser
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
+from photo_to_3d.config import BlenderConfig
 
 RENDER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 logger = logging.getLogger(__name__)
@@ -21,21 +19,21 @@ class BlenderRunner:
 
     def __init__(
         self,
-        executable: Optional[Path] = None,
+        executable: Path | None = None,
         default_timeout: int = 120,
         grace_period_seconds: float = 2.0,
     ) -> None:
         self.executable = executable or BlenderConfig().resolve_executable()
         self.default_timeout = default_timeout
         self.grace_period_seconds = grace_period_seconds
-        self._active_process: Optional[subprocess.Popen] = None
+        self._active_process: subprocess.Popen | None = None
 
     def cancel_active(self) -> None:
         """Terminates currently running active Blender process if any."""
         if self._active_process:
             self._terminate_process(self._active_process)
 
-    def _salvage_partial_assets(self, job: BlenderJobInput) -> tuple[Optional[Path], Optional[Path], list[Path]]:
+    def _salvage_partial_assets(self, job: BlenderJobInput) -> tuple[Path | None, Path | None, list[Path]]:
         """Inspects disk for any partially generated assets before or upon process termination."""
         model_path = None
         blend_path = None
@@ -77,8 +75,8 @@ class BlenderRunner:
     def run(
         self,
         job: BlenderJobInput,
-        timeout: Optional[int] = None,
-        environment: Optional[dict[str, str]] = None,
+        timeout: int | None = None,
+        environment: dict[str, str] | None = None,
     ) -> BlenderJobResult:
         """Executes a headless Blender script under the given job specification."""
         if not self.executable or not self.executable.is_file():

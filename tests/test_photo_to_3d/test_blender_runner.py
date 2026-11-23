@@ -1,17 +1,14 @@
 """Unit and integration tests for the headless Blender runner, detector, and protocol."""
 
-import os
-import sys
 import stat
 from pathlib import Path
-import pytest
 
 from photo_to_3d.blender.detector import BlenderDetector
 from photo_to_3d.blender.log_parser import BlenderErrorCategory, BlenderLogParser
-from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
+from photo_to_3d.blender.protocol import BlenderJobInput
+from photo_to_3d.blender.runner import BlenderRunner
 from photo_to_3d.models.common import RenderEngine
 from photo_to_3d.models.input import RenderSettings
-from photo_to_3d.blender.runner import BlenderRunner
 
 
 def test_detector_validate_executable_invalid(tmp_path):
@@ -103,7 +100,7 @@ def test_runner_execution_success(tmp_path):
     mock_bin = tmp_path / "mock_blender"
     make_executable(
         mock_bin,
-        f"""#!/usr/bin/env python3
+        """#!/usr/bin/env python3
 import sys, json
 from pathlib import Path
 
@@ -122,12 +119,12 @@ glb_path = Path(data["output_glb_path"])
 glb_path.parent.mkdir(parents=True, exist_ok=True)
 glb_path.write_bytes(b"FAKE_GLB_BYTES")
 
-res = {{
+res = {
     "success": True,
     "exit_code": 0,
     "model_path": str(glb_path),
     "renders": []
-}}
+}
 result_file.write_text(json.dumps(res))
 print("MOCK_BLENDER_FINISHED")
 sys.exit(0)
@@ -155,7 +152,7 @@ def test_runner_timeout_and_partial_salvage(tmp_path):
     mock_bin = tmp_path / "hanging_blender"
     make_executable(
         mock_bin,
-        f"""#!/usr/bin/env python3
+        """#!/usr/bin/env python3
 import sys, json, time
 from pathlib import Path
 
@@ -211,7 +208,7 @@ def test_runner_error_capture(tmp_path):
     mock_bin = tmp_path / "failing_blender"
     make_executable(
         mock_bin,
-        f"""#!/usr/bin/env python3
+        """#!/usr/bin/env python3
 import sys
 print("Starting blender scene build...", file=sys.stdout)
 print("Traceback (most recent call last):\\n  File 'build.py', line 10\\nValueError: Bad dimensions", file=sys.stderr)

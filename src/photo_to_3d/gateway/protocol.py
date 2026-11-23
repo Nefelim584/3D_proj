@@ -2,8 +2,9 @@
 
 import base64
 import mimetypes
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -30,7 +31,9 @@ class ChatMessage(BaseModel):
 
     role: str = Field(description="'system', 'user', or 'assistant'")
     content: str
-    images: list[Union[Path, bytes]] = Field(
+    # Sequence rather than list: callers legitimately pass a list[Path], and list is
+    # invariant, so a list parameter would reject it.
+    images: Sequence[Path | bytes] = Field(
         default_factory=list, description="Optional images attached to this message"
     )
 
@@ -51,6 +54,6 @@ class ModelResponse(BaseModel):
 
     content: str
     model: str
-    prompt_tokens: Optional[int] = None
-    completion_tokens: Optional[int] = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
     raw_response: dict[str, Any] = Field(default_factory=dict)

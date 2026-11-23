@@ -35,7 +35,7 @@ class BoundingBox3D:
         return max(self.dimensions)
 
     @classmethod
-    def from_extents(cls, center: tuple[float, float, float], size: tuple[float, float, float]) -> "BoundingBox3D":
+    def from_extents(cls, center: tuple[float, float, float], size: tuple[float, float, float]) -> BoundingBox3D:
         cx, cy, cz = center
         sx, sy, sz = size
         return cls(cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2, cz - sz / 2, cz + sz / 2)

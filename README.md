@@ -122,8 +122,12 @@ The command writes a session directory under `out/sessions/` unless
 photo-to-3d doctor
 ```
 
-The doctor checks the selected provider, credentials, configured model
+The doctor checks the selected provider, credentials, vision-model
 availability, Blender, dependencies, and storage access.
+
+Only the vision model is ever requested. Scene scripts are produced by the
+deterministic compiler, so no coder model is used; `PHOTO3D_CODER_MODEL` and
+`--coder-model` remain accepted for backward compatibility but are ignored.
 
 ## Configuration
 
@@ -136,8 +140,8 @@ The pipeline uses the following environment variables:
 | `OPENAI_API_KEY` | OpenAI credential when the provider is `openai` |
 | `GEMINI_API_KEY` | Gemini credential when the provider is `gemini` |
 | `PHOTO3D_BASE_URL` | Custom OpenAI-compatible or local gateway URL |
-| `PHOTO3D_VISION_MODEL` | Vision model identifier |
-| `PHOTO3D_CODER_MODEL` | Coder model identifier |
+| `PHOTO3D_VISION_MODEL` | Vision model identifier; required for `openai` and `gemini` |
+| `PHOTO3D_CODER_MODEL` | Deprecated and ignored; compilation is deterministic |
 | `OLLAMA_HOST` | Ollama server URL used by local operation and diagnostics |
 | `PHOTO3D_BLENDER` | Preferred Blender executable path |
 | `SHAPEFORGE_BLENDER` | Alternate Blender executable path |
@@ -145,6 +149,14 @@ The pipeline uses the following environment variables:
 | `PHOTO3D_STORAGE_DIR` | Default session output directory |
 
 `PHOTO3D_API_KEY` takes precedence over provider-specific cloud keys.
+
+The default vision model is an Ollama tag, so `openai` and `gemini` require an
+explicit model identifier via `PHOTO3D_VISION_MODEL` or `--vision-model`:
+
+```bash
+PHOTO3D_MODEL_PROVIDER=openai OPENAI_API_KEY=sk-... \
+  photo-to-3d build photos/front.jpg --vision-model gpt-4o
+```
 
 ## CLI
 
@@ -162,7 +174,7 @@ Common options:
 | `-p, --prompt TEXT` | Subject or category hint |
 | `--provider NAME` | Override the configured model provider |
 | `--vision-model NAME` | Override the vision model |
-| `--coder-model NAME` | Override the coder model |
+| `--coder-model NAME` | Deprecated and ignored |
 | `--engine NAME` | `WORKBENCH`, `EEVEE`, or `CYCLES` |
 | `--reference-dimension METERS` | Supply one known physical dimension |
 | `--reference-axis AXIS` | `width`, `depth`, or `height` |

@@ -1,6 +1,5 @@
 """Full-cycle Photo-to-3D orchestrator integrating all stages from photos to rendered 3D model."""
 
-from typing import Optional
 
 from photo_to_3d.config import AppConfig
 from photo_to_3d.pipeline.base import BasePipeline, PipelineStage
@@ -16,19 +15,20 @@ class PhotoTo3DPipeline(BasePipeline):
     """Full-cycle Photo-to-3D pipeline orchestrator.
 
     Executes the standard end-to-end workflow:
-        Images -> Preprocessing -> Gatekeeper -> Vision Decomposition -> Code Generation -> Blender Sandbox & Render (-> Optional Visual Critic)
+        Images -> Preprocessing -> Gatekeeper -> Vision Decomposition -> Code Generation
+        -> Blender Sandbox & Render (-> Optional Visual Critic)
     """
 
     def __init__(
         self,
-        config: Optional[AppConfig] = None,
-        stages: Optional[list[PipelineStage]] = None,
-        preprocessing_stage: Optional[PipelineStage] = None,
-        gatekeeper_stage: Optional[PipelineStage] = None,
-        analyzer_stage: Optional[PipelineStage] = None,
-        coder_stage: Optional[PipelineStage] = None,
-        sandbox_stage: Optional[PipelineStage] = None,
-        critic_stage: Optional[PipelineStage] = None,
+        config: AppConfig | None = None,
+        stages: list[PipelineStage] | None = None,
+        preprocessing_stage: PipelineStage | None = None,
+        gatekeeper_stage: PipelineStage | None = None,
+        analyzer_stage: PipelineStage | None = None,
+        coder_stage: PipelineStage | None = None,
+        sandbox_stage: PipelineStage | None = None,
+        critic_stage: PipelineStage | None = None,
         enable_critic: bool = False,
     ) -> None:
         resolved_config = config or AppConfig()
@@ -50,14 +50,14 @@ class PhotoTo3DPipeline(BasePipeline):
 
     @classmethod
     def create_default(
-        cls, config: Optional[AppConfig] = None, enable_critic: bool = False
+        cls, config: AppConfig | None = None, enable_critic: bool = False
     ) -> "PhotoTo3DPipeline":
         """Builds a standard Photo-to-3D pipeline instance."""
         return cls(config=config, enable_critic=enable_critic)
 
     @classmethod
     def create_with_critic(
-        cls, config: Optional[AppConfig] = None
+        cls, config: AppConfig | None = None
     ) -> "PhotoTo3DPipeline":
         """Builds a Photo-to-3D pipeline instance with visual critic refinement enabled."""
         return cls(config=config, enable_critic=True)

@@ -1,8 +1,6 @@
-"""Pipeline stage performing image validation, EXIF correction, resolution normalization, and contact sheet generation."""
+"""Pipeline stage: image validation, EXIF correction, resolution normalization, contact sheets."""
 
 import time
-from pathlib import Path
-from typing import Optional
 
 from photo_to_3d.imaging.contact_sheet import ContactSheetBuilder
 from photo_to_3d.imaging.preprocessor import (
@@ -19,7 +17,7 @@ class PreprocessingStage(PipelineStage):
 
     def __init__(
         self,
-        config: Optional[ImageNormalizationConfig] = None,
+        config: ImageNormalizationConfig | None = None,
         create_contact_sheet: bool = True,
         name: str = "PreprocessingStage",
     ) -> None:

@@ -1,7 +1,7 @@
 """Turntable compilation utilities converting rendered image sequences into animated GIF and WebP."""
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from PIL import Image
 

@@ -3,7 +3,6 @@
 import json
 import struct
 from pathlib import Path
-from typing import Optional
 
 from pydantic import BaseModel, Field
 
@@ -21,8 +20,8 @@ class GLBValidationResult(BaseModel):
     node_count: int = 0
     mesh_count: int = 0
     material_count: int = 0
-    generator: Optional[str] = None
-    error_message: Optional[str] = None
+    generator: str | None = None
+    error_message: str | None = None
     json_meta: dict = Field(default_factory=dict)
 
 

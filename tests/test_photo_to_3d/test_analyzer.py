@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from pathlib import Path
+
 import pytest
 from PIL import Image
 
@@ -12,7 +12,7 @@ from photo_to_3d.config import AppConfig, StorageConfig
 from photo_to_3d.gateway.factory import MockModelProvider
 from photo_to_3d.models.common import PipelineStatus, PrimitiveShape, ViewType
 from photo_to_3d.models.input import ImageInput, PipelineInput
-from photo_to_3d.pipeline.base import BasePipeline, StageContext
+from photo_to_3d.pipeline.base import BasePipeline
 from photo_to_3d.pipeline.stages.analyzer_stage import AnalyzerStage
 
 

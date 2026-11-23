@@ -2,7 +2,7 @@
 
 import json
 import re
-from typing import Any, Union
+from typing import Any
 
 MARKDOWN_JSON_PATTERN = re.compile(
     r"```(?:json)?\s*([\{\[].*?[\}\]])\s*```", re.DOTALL | re.IGNORECASE
@@ -14,11 +14,20 @@ class JSONExtractionError(ValueError):
     pass
 
 
+def _reject_non_finite(constant: str) -> Any:
+    """Refuse the NaN/Infinity literals that json accepts but JSON does not define."""
+    raise ValueError(f"Non-finite JSON literal '{constant}' is not accepted.")
+
+
+def _loads(payload: str) -> dict[str, Any] | list[Any]:
+    return json.loads(payload, parse_constant=_reject_non_finite)
+
+
 class JSONExtractor:
     """Extracts and validates structured JSON payloads from raw LLM responses."""
 
     @classmethod
-    def extract(cls, raw_text: str) -> Union[dict[str, Any], list[Any]]:
+    def extract(cls, raw_text: str) -> dict[str, Any] | list[Any]:
         """Finds and parses JSON object or array from markdown or plain conversational text.
 
         Args:
@@ -40,16 +49,16 @@ class JSONExtractor:
             text.startswith("[") and text.endswith("]")
         ):
             try:
-                return json.loads(text)
-            except json.JSONDecodeError:
+                return _loads(text)
+            except ValueError:
                 pass
 
         # 2. Extract from markdown code fences: ```json { ... } ```
         matches = MARKDOWN_JSON_PATTERN.findall(text)
         for match in matches:
             try:
-                return json.loads(match.strip())
-            except json.JSONDecodeError:
+                return _loads(match.strip())
+            except ValueError:
                 continue
 
         # 3. Fallback: Find outermost braces or brackets in arbitrary text
@@ -58,8 +67,8 @@ class JSONExtractor:
         if first_brace != -1 and last_brace > first_brace:
             candidate = text[first_brace : last_brace + 1]
             try:
-                return json.loads(candidate)
-            except json.JSONDecodeError:
+                return _loads(candidate)
+            except ValueError:
                 pass
 
         first_bracket = text.find("[")
@@ -67,8 +76,8 @@ class JSONExtractor:
         if first_bracket != -1 and last_bracket > first_bracket:
             candidate = text[first_bracket : last_bracket + 1]
             try:
-                return json.loads(candidate)
-            except json.JSONDecodeError:
+                return _loads(candidate)
+            except ValueError:
                 pass
 
         raise JSONExtractionError(
