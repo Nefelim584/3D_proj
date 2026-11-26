@@ -46,6 +46,7 @@ class ParamSpec:
     coerce: Callable[[Any], Any] | None = None
     min: float | None = None
     inclusive: bool = False
+    max: float | None = None
     options: tuple[str, ...] = ()
     optional: bool = False
 
@@ -77,7 +78,7 @@ def angle(default: Any = 0.0, *, doc: str = "") -> Any:
     return _field(parse_angle(default), ParamSpec("angle", doc, parse_angle))
 
 
-def integer(default: Any = MISSING, *, doc: str = "", min: int | None = 1) -> Any:
+def integer(default: Any = MISSING, *, doc: str = "", min: int | None = 1, max: int | None = None) -> Any:
     return _field(default, ParamSpec("integer", doc, _to_int, min, inclusive=True))
 
 
@@ -101,7 +102,7 @@ def text(default: str | None = None, *, doc: str = "") -> Any:
     return _field(default, ParamSpec("text", doc, str, optional=True))
 
 
-def items(item_type: type, *, doc: str = "") -> Any:
+def items(item_type: type, *, doc: str = "", default_factory: Any = list) -> Any:
     """A list of nested parameter objects (e.g. openings in a wall)."""
 
     def coerce(values: Any) -> list[Any]:
@@ -109,7 +110,7 @@ def items(item_type: type, *, doc: str = "") -> Any:
             values = [values]
         return [v if isinstance(v, item_type) else item_type(**v) for v in values]
 
-    return _field(MISSING, ParamSpec("items", doc, coerce), default_factory=list)
+    return _field(MISSING, ParamSpec("items", doc, coerce), default_factory=default_factory)
 
 
 def vector(*, doc: str = "") -> Any:
@@ -177,6 +178,11 @@ class Params:
                     if too_small:
                         op = ">=" if spec.inclusive else ">"
                         raise ValueError(f"must be {op} {spec.min:g}, got {value:g}")
+                if spec.max is not None and isinstance(value, (int, float)):
+                    too_large = value > spec.max if spec.inclusive else value >= spec.max
+                    if too_large:
+                        op = "<=" if spec.inclusive else "<"
+                        raise ValueError(f"must be {op} {spec.max:g}, got {value:g}")
             except (ValueError, TypeError, UnitError) as exc:
                 raise StructureError(f"{self._label()}: parameter '{f.name}' {exc}") from None
             setattr(self, f.name, value)

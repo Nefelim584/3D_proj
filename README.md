@@ -13,7 +13,8 @@
 <a href="#quickstart">Quickstart</a> |
 <a href="#architecture">Architecture</a> |
 <a href="#cli">CLI</a> |
-<a href="#development">Development</a>
+<a href="#development">Development</a> |
+<a href="#roadmap">Roadmap</a>
 
 </div>
 
@@ -261,6 +262,53 @@ Additional checks:
 .venv/bin/python -m compileall -q src/photo_to_3d src/shapeforge
 git diff --check
 ```
+
+## Roadmap
+
+The project evolves in phases, each delivering a complete feature set with tests.
+
+### Phase 0 — Foundation ✅
+- Cycles/HDRI rendering (`--engine CYCLES`, `--hdri`, `--samples`, denoiser)
+- Text-to-Scene generation via local LLM (`shapeforge generate "prompt"`)
+- Few-shot prompting with built-in examples
+- TOML validation and Blender integration
+
+### Phase 1 — Procedural Generation Primitives 🔄
+*Expand ShapeForge registry with cinematic primitives — no external assets needed*
+
+**Core:** Torus, Pipe, Lathe, Loft, Boolean operations, Bezier curves  
+**Nature:** TreeProcedural (multi-layer crown), FoliageCluster, GrassPatch, RockProcedural, TerrainSlab  
+**Architecture:** WallSegment, WindowFrame, DoorFrame, StairProcedural, RoofTile, FenceProcedural  
+**Materials:** Procedural wood grain, bark, stone, grass with per-instance variation  
+
+### Phase 2 — Asset Import & Management
+- `type = "asset"` primitive for GLB/OBJ/FBX import
+- Metadata sidecar (`.meta.json`) with dimensions, anchor points, placement constraints
+- Asset library management CLI (`scan`, `list`, `info`)
+
+### Phase 3 — Asset Library & RAG
+- Curated asset acquisition (Poly Haven, Kenney, AmbientCG)
+- Normalization pipeline: GLB, metric scale, centered origin
+- ChromaDB vector index with semantic search + MMR diversification
+- `shapeforge asset search "rustic wooden table"`
+
+### Phase 4 — Agentic Scene Composition
+**Plan → Retrieve → Compose → Validate → Render**
+
+- **Planner:** LLM → structured scene plan (roles, queries, constraints)
+- **Retriever:** Semantic search + style filtering + MMR diversification
+- **Composer:** Algorithmic layout (Poisson disk, navmesh, constraint solver, anchor snapping)
+- **Validator:** Collision detection, bounds checking, style coherence (LLM)
+- **Pipeline:** Retry loop with auto-fix, checkpointing, full CLI integration
+
+### Phase 5 — Advanced Features
+- Time-of-day HDRI, volumetric fog, god rays
+- Cinematic cameras (rule of thirds, multi-angle, animation)
+- Compositor pipeline (color grade, bloom, EXR multi-layer)
+- USD export, glTF extensions, LOD generation
+- Project scaffolding, watch mode, config file
+
+---
 
 ## License
 

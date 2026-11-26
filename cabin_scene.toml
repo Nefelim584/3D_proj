@@ -1,0 +1,292 @@
+[scene]
+name = "wooden_cabin_forest"
+units = "m"
+ground = true
+
+[[object]]
+type = "house"
+name = "main_cabin"
+position = ["0m", "0m", "0m"]
+width = "6m"
+depth = "8m"
+height = "3m"
+roof_pitch = 35
+wall_thickness = "20cm"
+openings = [
+  { kind = "door", wall = "south" },
+  { kind = "window", wall = "east", width = "1m" },
+  { kind = "window", wall = "west", width = "1m" },
+  { kind = "window", wall = "north", width = "1m" }
+]
+rotation = 0
+material = "oak"
+
+[[object]]
+type = "slab"
+name = "ground"
+position = ["0m", "0m", "0m"]
+outline = [
+  { x = "-50m", y = "-50m" },
+  { x = "50m", y = "-50m" },
+  { x = "50m", y = "50m" },
+  { x = "-50m", y = "50m" }
+]
+thickness = "0.5m"
+material = "grass"
+
+# Trees near house (y = -5 to -15)
+[[object]]
+type = "cylinder"
+name = "tree_1_trunk"
+position = ["3m", "-5m", "0m"]
+diameter = "0.4m"
+height = "5m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_1_foliage"
+position = ["3m", "-5m", "5m"]
+bottom_diameter = "2.5m"
+top_diameter = "0.5m"
+height = "3m"
+material = { color = "#2d5a27", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_2_trunk"
+position = ["-4m", "-6m", "0m"]
+diameter = "0.35m"
+height = "4.5m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_2_foliage"
+position = ["-4m", "-6m", "4.5m"]
+bottom_diameter = "2.2m"
+top_diameter = "0.4m"
+height = "2.8m"
+material = { color = "#2d5a27", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_3_trunk"
+position = ["5m", "-2m", "0m"]
+diameter = "0.5m"
+height = "6m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_3_foliage"
+position = ["5m", "-2m", "6m"]
+bottom_diameter = "3m"
+top_diameter = "0.6m"
+height = "3.5m"
+material = { color = "#2d5a27", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_4_trunk"
+position = ["-6m", "-8m", "0m"]
+diameter = "0.4m"
+height = "5m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_4_foliage"
+position = ["-6m", "-8m", "5m"]
+bottom_diameter = "2.5m"
+top_diameter = "0.5m"
+height = "3m"
+material = { color = "#2d5a27", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_5_trunk"
+position = ["2m", "-10m", "0m"]
+diameter = "0.3m"
+height = "4m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_5_foliage"
+position = ["2m", "-10m", "4m"]
+bottom_diameter = "2m"
+top_diameter = "0.4m"
+height = "2.5m"
+material = { color = "#2d5a27", roughness = 0.9, metallic = 0.0 }
+
+# Forest background (y = -20 to -50)
+[[object]]
+type = "cylinder"
+name = "tree_6_trunk"
+position = ["8m", "-22m", "0m"]
+diameter = "0.25m"
+height = "3.5m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_6_foliage"
+position = ["8m", "-22m", "3.5m"]
+bottom_diameter = "1.8m"
+top_diameter = "0.3m"
+height = "2.2m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_7_trunk"
+position = ["-10m", "-25m", "0m"]
+diameter = "0.3m"
+height = "4m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_7_foliage"
+position = ["-10m", "-25m", "4m"]
+bottom_diameter = "2m"
+top_diameter = "0.4m"
+height = "2.5m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_8_trunk"
+position = ["12m", "-28m", "0m"]
+diameter = "0.25m"
+height = "3.5m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_8_foliage"
+position = ["12m", "-28m", "3.5m"]
+bottom_diameter = "1.8m"
+top_diameter = "0.3m"
+height = "2.2m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_9_trunk"
+position = ["-14m", "-32m", "0m"]
+diameter = "0.3m"
+height = "4m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_9_foliage"
+position = ["-14m", "-32m", "4m"]
+bottom_diameter = "2m"
+top_diameter = "0.4m"
+height = "2.5m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_10_trunk"
+position = ["15m", "-35m", "0m"]
+diameter = "0.25m"
+height = "3.5m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_10_foliage"
+position = ["15m", "-35m", "3.5m"]
+bottom_diameter = "1.8m"
+top_diameter = "0.3m"
+height = "2.2m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_11_trunk"
+position = ["-18m", "-38m", "0m"]
+diameter = "0.25m"
+height = "3.5m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_11_foliage"
+position = ["-18m", "-38m", "3.5m"]
+bottom_diameter = "1.8m"
+top_diameter = "0.3m"
+height = "2.2m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_12_trunk"
+position = ["20m", "-42m", "0m"]
+diameter = "0.2m"
+height = "3m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_12_foliage"
+position = ["20m", "-42m", "3m"]
+bottom_diameter = "1.5m"
+top_diameter = "0.25m"
+height = "1.8m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_13_trunk"
+position = ["-22m", "-45m", "0m"]
+diameter = "0.2m"
+height = "3m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_13_foliage"
+position = ["-22m", "-45m", "3m"]
+bottom_diameter = "1.5m"
+top_diameter = "0.25m"
+height = "1.8m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_14_trunk"
+position = ["10m", "-20m", "0m"]
+diameter = "0.3m"
+height = "4m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_14_foliage"
+position = ["10m", "-20m", "4m"]
+bottom_diameter = "2m"
+top_diameter = "0.4m"
+height = "2.5m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }
+
+[[object]]
+type = "cylinder"
+name = "tree_15_trunk"
+position = ["-8m", "-18m", "0m"]
+diameter = "0.35m"
+height = "4.5m"
+material = "wood"
+
+[[object]]
+type = "cone"
+name = "tree_15_foliage"
+position = ["-8m", "-18m", "4.5m"]
+bottom_diameter = "2.2m"
+top_diameter = "0.4m"
+height = "2.8m"
+material = { color = "#1b4a1b", roughness = 0.9, metallic = 0.0 }

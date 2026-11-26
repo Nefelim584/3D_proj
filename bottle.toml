@@ -1,0 +1,37 @@
+[scene]
+name = "Glass Bottle"
+units = "m"
+ground = true
+
+[[object]]
+type = "cylinder"
+name = "bottle_body"
+position = ["0m", "0m", "0.11m"]
+diameter = "0.07m"
+height = "0.22m"
+material = { preset = "glass" }
+
+[[object]]
+type = "cone"
+name = "bottle_neck"
+position = ["0m", "0m", "0.22m"]
+bottom_diameter = "0.07m"
+top_diameter = "0.025m"
+height = "0.05m"
+material = { preset = "glass" }
+
+[[object]]
+type = "cylinder"
+name = "bottle_cap"
+position = ["0m", "0m", "0.265m"]
+diameter = "0.03m"
+height = "0.02m"
+material = { color = "#222222", roughness = 0.3, metallic = 0.8 }
+
+[[object]]
+type = "cylinder"
+name = "liquid"
+position = ["0m", "0m", "0.005m"]
+diameter = "0.066m"
+height = "0.18m"
+material = { color = "#8b4513", roughness = 0.1, metallic = 0.0, transmission = 0.9 }

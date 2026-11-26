@@ -27,7 +27,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--glb", help="Export the result as glTF binary (.glb)")
     parser.add_argument("--render", help="Render a still image (.png)")
     parser.add_argument("--resolution", default="1600x1000")
-    parser.add_argument("--samples", type=int, default=32)
+    parser.add_argument("--samples", type=int, default=256)
+    parser.add_argument("--engine", choices=["CYCLES", "EEVEE", "WORKBENCH"], default="CYCLES",
+                        help="Render engine (default: CYCLES)")
+    parser.add_argument("--hdri", help="Path to HDRI/EXR environment map for world lighting")
+    parser.add_argument("--no-denoiser", action="store_true", help="Disable denoiser (Cycles only)")
     parser.add_argument("--ui", action="store_true", help="Register the ShapeForge add-on UI")
     return parser.parse_args(argv)
 
@@ -41,20 +45,67 @@ def clear_scene() -> None:
                 datablocks.remove(block)
 
 
-def render(path: str, resolution: str, samples: int) -> None:
+def render(path: str, resolution: str, samples: int, engine: str = "CYCLES",
+           hdri: str | None = None, no_denoiser: bool = False) -> None:
     scene = bpy.context.scene
+
+    # --- Engine selection ---
     engines = {e.identifier for e in scene.render.bl_rna.properties["engine"].enum_items}
-    for engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "CYCLES", "BLENDER_WORKBENCH"):
-        if engine in engines:
-            scene.render.engine = engine
-            break
-    if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
-        scene.eevee.taa_render_samples = samples
+    target_engine = engine if engine in engines else ("CYCLES" if "CYCLES" in engines else next(iter(engines)))
+    scene.render.engine = target_engine
+
+    # --- HDRI World setup ---
+    if hdri and Path(hdri).is_file():
+        world = bpy.data.worlds.new("ShapeForge_World")
+        # world.use_nodes deprecated in Blender 6.0+ (worlds always use nodes)
+        # Don't set it to avoid deprecation warning
+        nodes = world.node_tree.nodes
+        links = world.node_tree.links
+        nodes.clear()
+        tex_coord = nodes.new(type="ShaderNodeTexCoord")
+        mapping = nodes.new(type="ShaderNodeMapping")
+        env_tex = nodes.new(type="ShaderNodeTexEnvironment")
+        env_tex.image = bpy.data.images.load(hdri)
+        env_tex.projection = "EQUIRECTANGULAR"
+        background = nodes.new(type="ShaderNodeBackground")
+        output = nodes.new(type="ShaderNodeOutputWorld")
+        links.new(tex_coord.outputs["Generated"], mapping.inputs["Vector"])
+        links.new(mapping.outputs["Vector"], env_tex.inputs["Vector"])
+        links.new(env_tex.outputs["Color"], background.inputs["Color"])
+        links.new(background.outputs["Background"], output.inputs["Surface"])
+        scene.world = world
+
+    # --- Cycles specific settings ---
+    if target_engine == "CYCLES":
+        scene.cycles.samples = samples
+        if not no_denoiser and hasattr(scene.cycles, "use_denoising"):
+            scene.cycles.use_denoising = True
+            if hasattr(scene.cycles, "denoiser"):
+                scene.cycles.denoiser = "OPENIMAGEDENOISE"
+        # Use GPU if available
+        if hasattr(bpy.context.preferences.addons.get("cycles"), "preferences"):
+            try:
+                bpy.context.preferences.addons["cycles"].preferences.compute_device_type = "CUDA"
+                bpy.context.preferences.addons["cycles"].preferences.get_devices()
+                for d in bpy.context.preferences.addons["cycles"].preferences.devices:
+                    d.use = True
+                scene.cycles.device = "GPU"
+            except Exception:
+                pass  # fallback to CPU
+
+    # --- EEVEE specific settings ---
+    elif target_engine in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+        if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+            scene.eevee.taa_render_samples = samples
+
+    # --- Common render settings ---
     width, height = (int(v) for v in resolution.lower().split("x"))
     scene.render.resolution_x, scene.render.resolution_y = width, height
     scene.render.resolution_percentage = 100
     scene.render.image_settings.file_format = "PNG"
     scene.render.filepath = str(Path(path).resolve())
+    scene.render.film_transparent = False  # HDRI provides background
+
     bpy.ops.render.render(write_still=True)
 
 
@@ -88,7 +139,7 @@ def main(argv: list[str]) -> int:
         bpy.ops.export_scene.gltf(filepath=str(Path(args.glb).resolve()), export_format="GLB")
         print(f"ShapeForge: exported {args.glb}")
     if args.render:
-        render(args.render, args.resolution, args.samples)
+        render(args.render, args.resolution, args.samples, args.engine, args.hdri, args.no_denoiser)
         print(f"ShapeForge: rendered {args.render}")
     return 0
 

@@ -127,13 +127,152 @@ def cmd_build(args: argparse.Namespace) -> int:
     _load(args.scene)  # fail fast with a clear message before starting Blender
     stem = Path(args.scene).with_suffix("")
     blend = args.output or (None if (args.glb or args.render) else f"{stem}.blend")
-    forwarded = [args.scene, "--resolution", args.resolution, "--samples", str(args.samples)]
+    forwarded = [
+        args.scene,
+        "--resolution", args.resolution,
+        "--samples", str(args.samples),
+        "--engine", args.engine,
+    ]
+    if args.hdri:
+        forwarded += ["--hdri", args.hdri]
+    if args.no_denoiser:
+        forwarded += ["--no-denoiser"]
     for flag, value in (("--blend", blend), ("--glb", args.glb), ("--render", args.render)):
         if value:
             Path(value).parent.mkdir(parents=True, exist_ok=True)
             forwarded += [flag, value]
     return _run_blender(forwarded, background=True)
+def cmd_detail(args: argparse.Namespace) -> int:
+    from pathlib import Path
+    
+    input_path = Path(args.blend)
+    if not input_path.exists():
+        print(f"Error: Input file not found: {input_path}", file=sys.stderr)
+        return 1
+    
+    output_path = Path(args.output) if args.output else input_path
+    
+    # Run detail pipeline inside Blender
+    detail_entry = PACKAGE_DIR / "blender" / "detail_entry.py"
+    if not detail_entry.exists():
+        print(f"Error: Detail entry script not found: {detail_entry}", file=sys.stderr)
+        return 1
+    
+    cmd = [
+        find_blender(),
+        "--background", "--factory-startup",
+        "--python-exit-code", "1",
+        "--python", str(detail_entry), "--",
+        str(input_path),
+        "--output", str(output_path),
+        "--level", args.level,
+        "--bark-scale", str(args.bark_scale),
+        "--bark-detail", str(args.bark_detail),
+        "--bark-strength", str(args.bark_strength),
+        "--leaf-density", str(args.leaf_density),
+        "--leaf-scale", str(args.leaf_scale),
+        "--grass-density", str(args.grass_density),
+        "--grass-length", str(args.grass_length),
+    ]
+    
+    try:
+        result = subprocess.call(cmd)
+        if result == 0:
+            print(f"Detail applied: {output_path}")
+            return 0
+        else:
+            print(f"Error: Blender detail pipeline failed with exit code {result}", file=sys.stderr)
+            return result
+    except Exception as e:
+        print(f"Error running detail pipeline: {e}", file=sys.stderr)
+        return 1
 
+def cmd_generate(args: argparse.Namespace) -> int:
+    import asyncio
+    from .gateway.factory import ModelGatewayFactory
+    from .text_to_scene_prompts import build_messages, load_few_shot_examples
+    from .scene import Scene
+
+    # Load few-shot examples
+    examples_dir = Path(args.examples_dir) if args.examples_dir else None
+    examples = load_few_shot_examples(examples_dir)
+
+    # Build messages for LLM
+    messages = build_messages(args.prompt, examples)
+
+    # Create provider
+    provider = ModelGatewayFactory.create(
+        provider=args.provider,
+        base_url=args.base_url,
+        api_key=args.api_key,
+        model=args.model,
+    )
+
+    # Generate TOML
+    async def _generate():
+        from .gateway.protocol import ChatMessage, ModelRequest
+        req = ModelRequest(
+            model=args.model,
+            messages=[ChatMessage(role=m["role"], content=m["content"]) for m in messages],
+            temperature=args.temperature,
+            max_tokens=args.max_tokens,
+        )
+        return await provider.generate(req)
+
+    resp = asyncio.run(_generate())
+    toml_text = resp.content.strip()
+
+    # Validate by parsing with Scene.load
+    try:
+        # Write to temp file to validate
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False) as f:
+            f.write(toml_text)
+            temp_path = f.name
+        scene = Scene.load(temp_path)
+        Path(temp_path).unlink(missing_ok=True)
+    except Exception as exc:
+        print(f"Generated TOML failed validation: {exc}", file=sys.stderr)
+        print("--- Generated TOML ---", file=sys.stderr)
+        print(toml_text, file=sys.stderr)
+        return 1
+
+    # Output TOML
+    if args.output:
+        Path(args.output).write_text(toml_text, encoding="utf-8")
+        print(f"Scene saved to {args.output}")
+    else:
+        print(toml_text)
+
+    # Optionally build and render
+    if args.build:
+        if not args.render and not args.glb and not args.blend:
+            print("--build requires at least one of --render, --glb, or --blend", file=sys.stderr)
+            return 1
+
+        # Write TOML to temp file for build
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False) as f:
+            f.write(toml_text)
+            temp_path = f.name
+
+        try:
+            build_args = argparse.Namespace(
+                scene=temp_path,
+                output=args.blend,
+                glb=args.glb,
+                render=args.render,
+                resolution=args.resolution,
+                samples=args.samples,
+                engine=args.engine,
+                hdri=args.hdri,
+                no_denoiser=args.no_denoiser,
+            )
+            return cmd_build(build_args)
+        finally:
+            Path(temp_path).unlink(missing_ok=True)
+
+    return 0
 
 def cmd_open(args: argparse.Namespace) -> int:
     forwarded = ["--ui"]
@@ -195,8 +334,45 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--glb", help="Also export a .glb")
     p.add_argument("--render", help="Also render a .png")
     p.add_argument("--resolution", default="1600x1000")
-    p.add_argument("--samples", type=int, default=32)
+    p.add_argument("--samples", type=int, default=256)
+    p.add_argument("--engine", choices=["CYCLES", "EEVEE", "WORKBENCH"], default="CYCLES",
+                   help="Render engine (default: CYCLES)")
+    p.add_argument("--hdri", help="Path to HDRI/EXR environment map for world lighting")
+    p.add_argument("--no-denoiser", action="store_true", help="Disable denoiser (Cycles only)")
     p.set_defaults(func=cmd_build)
+    p = sub.add_parser("generate", help="Generate a scene from text prompt using LLM")
+    p.add_argument("prompt", help="Text description of the scene")
+    p.add_argument("-o", "--output", help="Output .toml file (default: stdout)")
+    p.add_argument("--provider", default="local", help="LLM provider: local, ollama, openai, mock")
+    p.add_argument("--model", default="qwen3.5-4b", help="Model name")
+    p.add_argument("--base-url", help="Custom API base URL")
+    p.add_argument("--api-key", help="API key for cloud providers")
+    p.add_argument("--temperature", type=float, default=0.1)
+    p.add_argument("--max-tokens", type=int, default=4096)
+    p.add_argument("--examples-dir", help="Directory with few-shot examples (.toml + .txt pairs)")
+    p.add_argument("--build", action="store_true", help="Also build and render the generated scene")
+    p.add_argument("--render", help="Render output path (requires --build)")
+    p.add_argument("--glb", help="GLB output path (requires --build)")
+    p.add_argument("--blend", help="Blend output path (requires --build)")
+    p.add_argument("--resolution", default="1600x1000")
+    p.add_argument("--samples", type=int, default=256)
+    p.add_argument("--engine", choices=["CYCLES", "EEVEE", "WORKBENCH"], default="CYCLES")
+    p.add_argument("--hdri", help="HDRI path for rendering (requires --build)")
+    p.add_argument("--no-denoiser", action="store_true")
+    p.set_defaults(func=cmd_generate)
+    p = sub.add_parser("detail", help="Post-process .blend with Geometry Nodes detail modifiers")
+    p.add_argument("blend", help="Input .blend file")
+    p.add_argument("-o", "--output", help="Output .blend file (default: overwrite input)")
+    p.add_argument("--level", choices=["none", "low", "medium", "high"], default="medium",
+                   help="Detail level: none=none, low=bark, medium=bark+leaves+grass, high=all")
+    p.add_argument("--bark-scale", type=float, default=50.0)
+    p.add_argument("--bark-detail", type=float, default=8.0)
+    p.add_argument("--bark-strength", type=float, default=0.02)
+    p.add_argument("--leaf-density", type=float, default=20.0)
+    p.add_argument("--leaf-scale", type=float, default=1.0)
+    p.add_argument("--grass-density", type=float, default=5000.0)
+    p.add_argument("--grass-length", type=float, default=0.15)
+    p.set_defaults(func=cmd_detail)
 
     p = sub.add_parser("open", help="Open Blender with the scene built and the ShapeForge UI loaded")
     p.add_argument("scene", nargs="?")

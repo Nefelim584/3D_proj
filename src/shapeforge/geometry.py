@@ -137,3 +137,364 @@ def extrude(outline: list[Vec2], height: float) -> Mesh:
         j = (i + 1) % n
         faces.append((i, j, n + j, n + i))
     return Mesh(vertices, faces)
+def torus(major_radius: float, minor_radius: float, segments: int = 32, rings: int = 16) -> Mesh:
+    """Torus centered at origin, standing on z=0 (bottom at z=0).
+    
+    Args:
+        major_radius: Distance from center to tube center
+        minor_radius: Radius of the tube
+        segments: Number of segments around major circle
+        rings: Number of segments around minor circle (tube)
+    """
+    if major_radius <= minor_radius:
+        raise ValueError("major_radius must be greater than minor_radius")
+    if minor_radius <= 0:
+        raise ValueError("minor_radius must be positive")
+    
+    vertices = []
+    faces = []
+    
+    for i in range(segments):
+        theta = 2 * math.pi * i / segments
+        cos_theta = math.cos(theta)
+        sin_theta = math.sin(theta)
+        
+        for j in range(rings):
+            phi = 2 * math.pi * j / rings
+            cos_phi = math.cos(phi)
+            sin_phi = math.sin(phi)
+            
+            # Torus parametric equations
+            x = (major_radius + minor_radius * cos_phi) * cos_theta
+            y = (major_radius + minor_radius * cos_phi) * sin_theta
+            z = minor_radius * sin_phi
+            
+            vertices.append((x, y, z))
+    
+    # Shift up so bottom sits at z=0
+    min_z = min(v[2] for v in vertices)
+    vertices = [(x, y, z - min_z) for x, y, z in vertices]
+    
+    # Generate faces
+    for i in range(segments):
+        i_next = (i + 1) % segments
+        for j in range(rings):
+            j_next = (j + 1) % rings
+            
+            v1 = i * rings + j
+            v2 = i_next * rings + j
+            v3 = i_next * rings + j_next
+            v4 = i * rings + j_next
+            
+            faces.append((v1, v2, v3, v4))
+    
+    return Mesh(vertices, faces)
+
+
+def pipe(inner_radius: float, outer_radius: float, height: float, segments: int = 32) -> Mesh:
+    """Hollow cylinder (pipe) standing on z=0.
+    
+    Args:
+        inner_radius: Inner radius of the pipe
+        outer_radius: Outer radius of the pipe
+        height: Height of the pipe
+        segments: Number of segments around circumference
+    """
+    if inner_radius >= outer_radius:
+        raise ValueError("inner_radius must be less than outer_radius")
+    if inner_radius < 0:
+        raise ValueError("inner_radius must be non-negative")
+    if outer_radius <= 0:
+        raise ValueError("outer_radius must be positive")
+    if height <= 0:
+        raise ValueError("height must be positive")
+    
+    vertices = []
+    faces = []
+    
+    # Generate vertices for top and bottom rings (inner and outer)
+    for i in range(segments):
+        theta = 2 * math.pi * i / segments
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        
+        # Bottom inner
+        vertices.append((inner_radius * cos_t, inner_radius * sin_t, 0.0))
+        # Bottom outer
+        vertices.append((outer_radius * cos_t, outer_radius * sin_t, 0.0))
+        # Top inner
+        vertices.append((inner_radius * cos_t, inner_radius * sin_t, height))
+        # Top outer
+        vertices.append((outer_radius * cos_t, outer_radius * sin_t, height))
+    
+    # 4 vertices per segment: 0=bottom_inner, 1=bottom_outer, 2=top_inner, 3=top_outer
+    
+    for i in range(segments):
+        i_next = (i + 1) % segments
+        base = i * 4
+        base_next = i_next * 4
+        
+        # Bottom face (inner ring) - reversed winding for bottom
+        if inner_radius > 0:
+            faces.append((base, base_next, base_next + 2, base + 2))
+        # Top face
+        faces.append((base + 2, base_next + 2, base_next + 3, base + 3))
+        # Outer wall
+        faces.append((base + 1, base_next + 1, base_next + 3, base + 3))
+        # Inner wall (if hollow)
+        if inner_radius > 0:
+            faces.append((base_next, base, base + 2, base_next + 2))
+    
+    return Mesh(vertices, faces)
+
+
+def lathe(profile: list[Vec2], segments: int = 32) -> Mesh:
+    """Revolve a 2D profile around Z-axis to create a solid of revolution.
+    
+    Profile should be a list of (radius, z) points from bottom to top.
+    The profile should start at z=0 and radius >= 0.
+    """
+    if len(profile) < 2:
+        raise ValueError("profile needs at least 2 points")
+    if profile[0][1] != 0:
+        raise ValueError("profile must start at z=0")
+    if any(r < 0 for r, _ in profile):
+        raise ValueError("profile radii must be non-negative")
+    
+    vertices = []
+    faces = []
+    
+    # Generate vertices by revolving profile
+    for i in range(segments):
+        theta = 2 * math.pi * i / segments
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        
+        for r, z in profile:
+            vertices.append((r * cos_t, r * sin_t, z))
+    
+    # Generate faces connecting profile segments
+    for i in range(segments):
+        i_next = (i + 1) % segments
+        for j in range(len(profile) - 1):
+            v1 = i * len(profile) + j
+            v2 = i_next * len(profile) + j
+            v3 = i_next * len(profile) + j + 1
+            v4 = i * len(profile) + j + 1
+            faces.append((v1, v2, v3, v4))
+    
+    # Cap bottom if first radius > 0
+    if profile[0][0] > 0:
+        center_bottom = len(vertices)
+        vertices.append((0, 0, 0))
+        for i in range(segments):
+            i_next = (i + 1) % segments
+            faces.append((i_next * len(profile), i * len(profile), center_bottom))
+    
+    # Cap top if last radius > 0
+    if profile[-1][0] > 0:
+        center_top = len(vertices)
+        vertices.append((0, 0, profile[-1][1]))
+        for i in range(segments):
+            i_next = (i + 1) % segments
+            faces.append((i * len(profile) + len(profile) - 1, i_next * len(profile) + len(profile) - 1, center_top))
+    
+    return Mesh(vertices, faces)
+
+
+def loft(profiles: list[list[Vec2]], heights: list[float]) -> Mesh:
+    """Loft multiple 2D profiles at different heights to create a blended solid.
+    
+    Args:
+        profiles: List of profiles, each a list of (x, y) points (same vertex count)
+        heights: Z-height for each profile (must match len(profiles))
+    """
+    if len(profiles) < 2:
+        raise ValueError("need at least 2 profiles")
+    if len(profiles) != len(heights):
+        raise ValueError("profiles and heights must have same length")
+    if any(len(p) != len(profiles[0]) for p in profiles):
+        raise ValueError("all profiles must have same vertex count")
+    if len(profiles[0]) < 3:
+        raise ValueError("profiles need at least 3 vertices")
+    
+    n_verts = len(profiles[0])
+    n_profiles = len(profiles)
+    
+    vertices = []
+    for profile, h in zip(profiles, heights):
+        for x, y in profile:
+            vertices.append((x, y, h))
+    
+    faces = []
+    for i in range(n_profiles - 1):
+        for j in range(n_verts):
+            j_next = (j + 1) % n_verts
+            v1 = i * n_verts + j
+            v2 = i * n_verts + j_next
+            v3 = (i + 1) * n_verts + j_next
+            v4 = (i + 1) * n_verts + j
+            faces.append((v1, v2, v3, v4))
+    
+    # Cap bottom
+    if True:
+        center = len(vertices)
+        avg_x = sum(p[0][0] for p in profiles) / n_profiles
+        avg_y = sum(p[0][1] for p in profiles) / n_profiles
+        vertices.append((avg_x, avg_y, heights[0]))
+        for j in range(n_verts):
+            j_next = (j + 1) % n_verts
+            faces.append((j_next, j, center))
+    
+    # Cap top
+    if True:
+        center = len(vertices)
+        avg_x = sum(p[-1][0] for p in profiles) / n_profiles
+        avg_y = sum(p[-1][1] for p in profiles) / n_profiles
+        vertices.append((avg_x, avg_y, heights[-1]))
+        for j in range(n_verts):
+            j_next = (j + 1) % n_verts
+            faces.append((j, j_next, center))
+    
+    return Mesh(vertices, faces)
+
+
+def bezier_curve(points: list[Vec3], segments: int = 32) -> list[Vec3]:
+    """Generate points along a Bezier curve defined by control points."""
+    if len(points) < 2:
+        raise ValueError("need at least 2 control points")
+    n = len(points) - 1
+    
+    def binom(n, k):
+        from math import comb
+        return comb(n, k)
+    
+    result = []
+    for i in range(segments + 1):
+        t = i / segments
+        x = y = z = 0.0
+        for j, (px, py, pz) in enumerate(points):
+            coeff = binom(n, j) * (t ** j) * ((1 - t) ** (n - j))
+            x += px * coeff
+            y += py * coeff
+            z += pz * coeff
+        result.append((x, y, z))
+def sweep(profile: list[Vec2], path: list[Vec3]) -> Mesh:
+    """Sweep a 2D profile along a 3D path using proper Frenet frames.
+    
+    Profile is in (r, z_offset) coordinates where z_offset=0 at path start, r is radius.
+    Path is list of 3D points.
+    """
+    if len(profile) < 2:
+        raise ValueError("profile needs at least 2 points")
+    if len(path) < 2:
+        raise ValueError("path needs at least 2 points")
+    
+    n_profile = len(profile)
+    n_path = len(path)
+    
+    # Compute Frenet frames (tangent, normal, binormal) for each path point
+    tangents = []
+    for i in range(n_path):
+        if i == 0:
+            dx = path[1][0] - path[0][0]
+            dy = path[1][1] - path[0][1]
+            dz = path[1][2] - path[0][2]
+        elif i == n_path - 1:
+            dx = path[i][0] - path[i-1][0]
+            dy = path[i][1] - path[i-1][1]
+            dz = path[i][2] - path[i-1][2]
+        else:
+            dx = path[i+1][0] - path[i-1][0]
+            dy = path[i+1][1] - path[i-1][1]
+            dz = path[i+1][2] - path[i-1][2]
+        
+        length = math.sqrt(dx*dx + dy*dy + dz*dz)
+        if length > 0:
+            tangents.append((dx/length, dy/length, dz/length))
+        else:
+            tangents.append((0, 0, 1))
+    
+    # Compute normals using parallel transport (to avoid twisting)
+    normals = []
+    # Start with arbitrary normal perpendicular to first tangent
+    t0 = tangents[0]
+    if abs(t0[0]) > abs(t0[2]):
+        n0 = (-t0[1], t0[0], 0)
+    else:
+        n0 = (0, -t0[2], t0[1])
+    n_len = math.sqrt(n0[0]**2 + n0[1]**2 + n0[2]**2)
+    normals.append((n0[0]/n_len, n0[1]/n_len, n0[2]/n_len))
+    
+    for i in range(1, n_path):
+        # Parallel transport: project previous normal onto plane perpendicular to tangent
+        t = tangents[i]
+        n_prev = normals[i-1]
+        # Remove component along tangent
+        dot = n_prev[0]*t[0] + n_prev[1]*t[1] + n_prev[2]*t[2]
+        n = (n_prev[0] - dot*t[0], n_prev[1] - dot*t[1], n_prev[2] - dot*t[2])
+        n_len = math.sqrt(n[0]**2 + n[1]**2 + n[2]**2)
+        if n_len < 0.001:
+            # Degenerate, pick new normal
+            if abs(t[0]) > abs(t[2]):
+                n = (-t[1], t[0], 0)
+            else:
+                n = (0, -t[2], t[1])
+            n_len = math.sqrt(n[0]**2 + n[1]**2 + n[2]**2)
+        normals.append((n[0]/n_len, n[1]/n_len, n[2]/n_len))
+    
+    # Binormals = tangent x normal
+    binormals = []
+    for i in range(n_path):
+        t = tangents[i]
+        n = normals[i]
+        b = (t[1]*n[2] - t[2]*n[1], t[2]*n[0] - t[0]*n[2], t[0]*n[1] - t[1]*n[0])
+        b_len = math.sqrt(b[0]**2 + b[1]**2 + b[2]**2)
+        binormals.append((b[0]/b_len, b[1]/b_len, b[2]/b_len))
+    
+    # Generate vertices
+    vertices = []
+    for i in range(n_path):
+        p = path[i]
+        n = normals[i]
+        b = binormals[i]
+        
+        for r, z_offset in profile:
+            vx = p[0] + r * b[0]
+            vy = p[1] + r * b[1]
+            vz = p[2] + r * b[2]
+            vertices.append((vx, vy, vz))
+    
+    # Generate faces
+    faces = []
+    n_profile = len(profile)
+    for i in range(n_path - 1):
+        for j in range(len(profile)):
+            j_next = (j + 1) % len(profile)
+            v1 = i * len(profile) + j
+            v2 = i * len(profile) + j_next
+            v3 = (i + 1) * len(profile) + j_next
+            v4 = (i + 1) * len(profile) + j
+            faces.append((v1, v2, v3, v4))
+    
+    # Cap ends if profile starts/ends at radius 0
+    if profile[0][0] == 0:
+        # Bottom cap - create center vertex
+        center_idx = len(vertices)
+        vertices.append(path[0])
+        for j in range(len(profile)):
+            j_next = (j + 1) % len(profile)
+            faces.append((j_next, j, center_idx))
+    
+    if profile[-1][0] == 0:
+        # Top cap
+        center_idx = len(vertices)
+        vertices.append(path[-1])
+        for j in range(len(profile)):
+            j_next = (j + 1) % len(profile)
+            v1 = (n_path - 1) * len(profile) + j
+            v2 = (n_path - 1) * len(profile) + j_next
+            faces.append((v1, v2, center_idx))
+    
+    return Mesh(vertices, faces)
+    return result
