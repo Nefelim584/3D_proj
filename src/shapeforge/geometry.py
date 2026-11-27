@@ -379,21 +379,42 @@ def bezier_curve(points: list[Vec3], segments: int = 32) -> list[Vec3]:
             y += py * coeff
             z += pz * coeff
         result.append((x, y, z))
-def sweep(profile: list[Vec2], path: list[Vec3]) -> Mesh:
-    """Sweep a 2D profile along a 3D path using proper Frenet frames.
+    return result
+
+
+def sweep(profile: List[Vec2], path: List[Vec3]) -> Tuple[List[Vec3], List[Tuple[int, ...]]]:
+    """Complete sweep implementation with faces.
     
-    Profile is in (r, z_offset) coordinates where z_offset=0 at path start, r is radius.
+    Profile is in (r, z) coordinates where z is position along path from 0 to total_length.
     Path is list of 3D points.
     """
     if len(profile) < 2:
         raise ValueError("profile needs at least 2 points")
     if len(path) < 2:
         raise ValueError("path needs at least 2 points")
-    
-    n_profile = len(profile)
     n_path = len(path)
+    n_profile = len(profile)
     
-    # Compute Frenet frames (tangent, normal, binormal) for each path point
+    # Compute cumulative path lengths
+    path_lengths = [0.0]
+    for i in range(1, n_path):
+        dx = path[i][0] - path[i-1][0]
+        dy = path[i][1] - path[i-1][1]
+        dz = path[i][2] - path[i-1][2]
+        seg_len = math.sqrt(dx*dx + dy*dy + dz*dz)
+        path_lengths.append(path_lengths[-1] + seg_len)
+    total_length = path_lengths[-1]
+    
+    # Normalize profile z to [0, total_length]
+    min_z = min(z for _, z in profile)
+    max_z = max(z for _, z in profile)
+    z_range = max_z - min_z
+    if z_range > 0:
+        scale_factor = total_length / z_range
+    else:
+        scale_factor = 1.0
+    
+    # Compute Frenet frames at each path point
     tangents = []
     for i in range(n_path):
         if i == 0:
@@ -415,9 +436,7 @@ def sweep(profile: list[Vec2], path: list[Vec3]) -> Mesh:
         else:
             tangents.append((0, 0, 1))
     
-    # Compute normals using parallel transport (to avoid twisting)
     normals = []
-    # Start with arbitrary normal perpendicular to first tangent
     t0 = tangents[0]
     if abs(t0[0]) > abs(t0[2]):
         n0 = (-t0[1], t0[0], 0)
@@ -427,15 +446,12 @@ def sweep(profile: list[Vec2], path: list[Vec3]) -> Mesh:
     normals.append((n0[0]/n_len, n0[1]/n_len, n0[2]/n_len))
     
     for i in range(1, n_path):
-        # Parallel transport: project previous normal onto plane perpendicular to tangent
         t = tangents[i]
         n_prev = normals[i-1]
-        # Remove component along tangent
         dot = n_prev[0]*t[0] + n_prev[1]*t[1] + n_prev[2]*t[2]
         n = (n_prev[0] - dot*t[0], n_prev[1] - dot*t[1], n_prev[2] - dot*t[2])
         n_len = math.sqrt(n[0]**2 + n[1]**2 + n[2]**2)
         if n_len < 0.001:
-            # Degenerate, pick new normal
             if abs(t[0]) > abs(t[2]):
                 n = (-t[1], t[0], 0)
             else:
@@ -443,7 +459,6 @@ def sweep(profile: list[Vec2], path: list[Vec3]) -> Mesh:
             n_len = math.sqrt(n[0]**2 + n[1]**2 + n[2]**2)
         normals.append((n[0]/n_len, n[1]/n_len, n[2]/n_len))
     
-    # Binormals = tangent x normal
     binormals = []
     for i in range(n_path):
         t = tangents[i]
@@ -452,49 +467,74 @@ def sweep(profile: list[Vec2], path: list[Vec3]) -> Mesh:
         b_len = math.sqrt(b[0]**2 + b[1]**2 + b[2]**2)
         binormals.append((b[0]/b_len, b[1]/b_len, b[2]/b_len))
     
-    # Generate vertices
+    # Generate vertices by placing a ring at each profile point along the path
     vertices = []
-    for i in range(n_path):
-        p = path[i]
-        n = normals[i]
-        b = binormals[i]
+    for r, z_profile in profile:
+        # Map z_profile to path parameter t
+        t = z_profile / total_length if total_length > 0 else 0
+        # Find segment
+        seg_idx = 0
+        for i in range(1, len(path_lengths)):
+            if path_lengths[i] >= z_profile:
+                break
+        else:
+            seg_idx = len(path) - 2
         
-        for r, z_offset in profile:
-            vx = p[0] + r * b[0]
-            vy = p[1] + r * b[1]
-            vz = p[2] + r * b[2]
+        seg_start = path_lengths[seg_idx]
+        seg_end = path_lengths[seg_idx + 1]
+        seg_len = path_lengths[seg_idx + 1] - path_lengths[seg_idx]
+        
+        if seg_len > 0:
+            local_t = (z_profile - path_lengths[seg_idx]) / seg_len
+        else:
+            local_t = 0
+        
+        p0 = path[seg_idx]
+        p1 = path[seg_idx + 1]
+        px = p0[0] + local_t * (path[seg_idx + 1][0] - p0[0])
+        py = p0[1] + local_t * (path[seg_idx + 1][1] - p0[1])
+        pz = p0[2] + local_t * (path[seg_idx + 1][2] - p0[2])
+        
+        frame_idx = min(seg_idx, len(normals) - 1)
+        n = normals[frame_idx]
+        b = binormals[frame_idx]
+        
+        # Generate ring at this position
+        for seg in range(32):
+            angle = 2 * math.pi * seg / 32
+            vx = px + r * (b[0] * math.cos(angle) + n[0] * math.sin(angle))
+            vy = py + r * (b[1] * math.cos(angle) + n[1] * math.sin(angle))
+            vz = pz + r * (b[2] * math.cos(angle) + n[2] * math.sin(angle))
             vertices.append((vx, vy, vz))
     
     # Generate faces
     faces = []
-    n_profile = len(profile)
-    for i in range(n_path - 1):
-        for j in range(len(profile)):
-            j_next = (j + 1) % len(profile)
-            v1 = i * len(profile) + j
-            v2 = i * len(profile) + j_next
-            v3 = (i + 1) * len(profile) + j_next
-            v4 = (i + 1) * len(profile) + j
-            faces.append((v1, v2, v3, v4))
+    for i in range(n_profile - 1):
+        for j in range(32):
+            j_next = (j + 1) % 32
+            v1 = i * 32 + j
+            v2 = i * 32 + j_next
+            v3 = (i + 1) * 32 + j_next
+            v4 = (i + 1) * 32 + j
+            # Reverse winding for outward-facing normals (counter-clockwise when viewed from outside)
+            faces.append((v1, v4, v3, v2))
+    n_ring = 32
     
     # Cap ends if profile starts/ends at radius 0
     if profile[0][0] == 0:
-        # Bottom cap - create center vertex
         center_idx = len(vertices)
         vertices.append(path[0])
-        for j in range(len(profile)):
-            j_next = (j + 1) % len(profile)
+        for j in range(32):
+            j_next = (j + 1) % 32
             faces.append((j_next, j, center_idx))
     
     if profile[-1][0] == 0:
-        # Top cap
         center_idx = len(vertices)
         vertices.append(path[-1])
-        for j in range(len(profile)):
-            j_next = (j + 1) % len(profile)
-            v1 = (n_path - 1) * len(profile) + j
-            v2 = (n_path - 1) * len(profile) + j_next
+        for j in range(32):
+            j_next = (j + 1) % 32
+            v1 = (len(profile) - 1) * 32 + j
+            v2 = (len(profile) - 1) * 32 + ((j + 1) % 32)
             faces.append((v1, v2, center_idx))
     
     return Mesh(vertices, faces)
-    return result

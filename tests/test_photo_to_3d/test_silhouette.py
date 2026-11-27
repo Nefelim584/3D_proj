@@ -94,5 +94,70 @@ def test_silhouette_iou_normalizes_off_centre_and_non_square_framing(tmp_path):
     draw = ImageDraw.Draw(rendered)
     draw.rectangle((180, 50, 260, 130), fill="black")
     rendered.save(render)
-
     assert SilhouetteMetrics.iou(source_mask, render) > 0.99
+
+
+def test_mask_confidence_and_reliability(tmp_path):
+    """Test mask confidence scoring and reliability threshold."""
+    # High confidence: subject occupying ~18% of image (formula's sweet spot)
+    good_mask = tmp_path / "good_mask.png"
+    Image.new("L", (100, 100), 0).save(good_mask)
+    img = Image.open(good_mask).convert("L")
+    # 42x42 box ≈ 18% of 100x100
+    ImageDraw.Draw(img).rectangle((29, 29, 71, 71), fill=255)
+    img.save(good_mask)
+    
+    conf = SilhouetteMetrics.confidence(good_mask)
+    assert conf >= SilhouetteMetrics.MIN_MASK_CONFIDENCE, f"Expected high confidence, got {conf}"
+    assert SilhouetteMetrics.is_reliable(good_mask) is True
+    
+    # Low confidence: tiny subject (1% of image)
+    tiny_mask = tmp_path / "tiny_mask.png"
+    Image.new("L", (100, 100), 0).save(tiny_mask)
+    img = Image.open(tiny_mask).convert("L")
+    ImageDraw.Draw(img).rectangle((45, 45, 55, 55), fill=255)
+    img.save(tiny_mask)
+    
+    conf = SilhouetteMetrics.confidence(tiny_mask)
+    assert conf < SilhouetteMetrics.MIN_MASK_CONFIDENCE
+    assert SilhouetteMetrics.is_reliable(tiny_mask) is False
+
+
+def test_silhouette_iou_invariant_to_framing_changes(tmp_path):
+    """IoU should be invariant to pure framing/crop/padding changes."""
+    # Create identical subject at different positions/scales in different sized images
+    source_mask = tmp_path / "source_mask.png"
+    Image.new("L", (200, 200), 0).save(source_mask)
+    src = Image.open(source_mask).convert("L")
+    ImageDraw.Draw(src).rectangle((50, 50, 150, 150), fill=255)
+    src.save(source_mask)
+    
+    # Render: same subject, different position, larger canvas
+    render = tmp_path / "render.png"
+    Image.new("RGB", (400, 300), "white").save(render)
+    rnd = Image.open(render).convert("RGB")
+    ImageDraw.Draw(rnd).rectangle((200, 100, 300, 200), fill="black")
+    rnd.save(render)
+    
+    score = SilhouetteMetrics.iou(source_mask, render)
+    assert score > 0.99, f"Expected near-perfect IoU for same shape, got {score}"
+
+
+def test_silhouette_iou_invariant_to_aspect_ratio_canvas(tmp_path):
+    """IoU should be invariant to canvas aspect ratio changes."""
+    # Same square subject in tall vs wide canvas
+    source_mask = tmp_path / "source_mask.png"
+    Image.new("L", (100, 200), 0).save(source_mask)  # Tall canvas
+    src = Image.open(source_mask).convert("L")
+    ImageDraw.Draw(src).rectangle((20, 70, 80, 130), fill=255)  # 60x60 square
+    src.save(source_mask)
+    
+    # Render: same square subject, wide canvas
+    render = tmp_path / "render.png"
+    Image.new("RGB", (300, 100), "white").save(render)
+    rnd = Image.open(render).convert("RGB")
+    ImageDraw.Draw(rnd).rectangle((120, 20, 180, 80), fill="black")  # 60x60 square
+    rnd.save(render)
+    
+    score = SilhouetteMetrics.iou(source_mask, render)
+    assert score > 0.99, f"Expected near-perfect IoU for same shape on different aspect canvas, got {score}"

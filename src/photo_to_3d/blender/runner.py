@@ -102,6 +102,7 @@ class BlenderRunner:
             str(self.executable),
             "--background",
             "--factory-startup",
+            "--python-use-system-env",
             "--python-exit-code",
             "1",
             "-P",
@@ -121,11 +122,12 @@ class BlenderRunner:
             "LC_ALL",
             "USER",
             "SYSTEMROOT",
+            "PYTHONPATH",
         )
         env = {key: os.environ[key] for key in allowed_keys if os.environ.get(key)}
         if environment:
             for key, value in environment.items():
-                if key in {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "SYSTEMROOT"}:
+                if key in {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "SYSTEMROOT", "PYTHONPATH"}:
                     env[key] = value
 
         # Include repository src in PYTHONPATH so scripts inside Blender can import photo_to_3d

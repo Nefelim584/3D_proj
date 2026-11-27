@@ -2,9 +2,16 @@
 
 from .architecture import House, Opening, Roof, Room, Stairs, Wall
 from .furniture import Chair, DiningSet, Shelf, Table
-from .primitives import Box, Cone, Cylinder, Point2D, Slab, Sphere
+from .primitives import (BezierCurve, Box, Cone, Cylinder, FenceProcedural, FoliageCluster,
+                         GrassPatch, Lathe, Pipe, Point2D, Point3D, RockProcedural, RoofTile,
+                         Slab, Sphere, StairProcedural, Sweep, TerrainSlab, Torus, TreeProcedural,
+                         WindowFrame, DoorFrame)
 
 __all__ = [
-    "Box", "Chair", "Cone", "Cylinder", "DiningSet", "House", "Opening", "Point2D",
-    "Roof", "Room", "Shelf", "Slab", "Sphere", "Stairs", "Table", "Wall",
+    "BezierCurve", "Box", "Chair", "Cone", "Cylinder", "DiningSet", "DoorFrame",
+    "FenceProcedural", "FoliageCluster", "GrassPatch", "House", "Lathe", "Opening",
+    "Pipe", "Point2D", "Point3D", "RockProcedural", "Roof", "RoofTile", "Room", "Shelf",
+    "Slab", "Sphere", "StairProcedural", "Stairs", "Sweep", "Table", "TerrainSlab", "Torus",
+    "TreeProcedural", "Wall", "WindowFrame",
 ]
+

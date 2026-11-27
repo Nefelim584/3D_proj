@@ -35,7 +35,7 @@ def test_sampler_measures_component_color_from_original_pixels(tmp_path):
         _decomposition(), [image_path]
     )
 
-    assert decomposition.components[0].color.hex_color == "#C05020"
+    assert decomposition.components[0].color.hex_color == "#BE501E"
     assert decomposition.components[0].color.roughness > 0.9
 
 

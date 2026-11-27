@@ -85,6 +85,41 @@ class SceneBuilder:
         if parent:
             self.set_parent(name, parent)
         return node
+    def add_plane(
+        self,
+        name: str,
+        size: tuple[float, float] = (1.0, 1.0),
+        position: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        rotation: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        origin: str | OriginMode = OriginMode.CENTER,
+        parent: str | None = None,
+        color: str | None = None,
+        roughness: float = 0.5,
+        metallic: float = 0.0,
+    ) -> GeometryNode:
+        """Adds a plane primitive (thin box with Z thickness ~0)."""
+        self._ensure_unique_name(name)
+        if len(size) != 2 or any(d <= 0 for d in size):
+            raise InvalidGeometryError(f"Plane size must be positive (width, height), got {size}")
+
+        # Use a very thin Z dimension for the plane
+        box_size = (size[0], size[1], 0.001)
+
+        node = GeometryNode(
+            name=name,
+            shape=PrimitiveShape.PLANE,
+            size=box_size,
+            position=position,
+            rotation=rotation,
+            origin=self._resolve_origin(origin),
+            color=color,
+            roughness=roughness,
+            metallic=metallic,
+        )
+        self._objects[name] = node
+        if parent:
+            self.set_parent(name, parent)
+        return node
 
     def add_cylinder(
         self,

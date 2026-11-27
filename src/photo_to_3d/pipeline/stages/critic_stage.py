@@ -121,7 +121,6 @@ class CriticStage(PipelineStage):
                 )
             except (OSError, ValueError):
                 continue
-
         objective_score = (
             sum(silhouette_scores.values()) / len(silhouette_scores)
             if silhouette_scores
@@ -132,6 +131,13 @@ class CriticStage(PipelineStage):
         if objective_score is not None:
             context.metadata["silhouette_iou"] = round(objective_score, 6)
         context.metadata["mask_confidence_by_view"] = mask_confidences
+
+        # Determine if any mask is reliable enough to drive refinement
+        reliable_views = {
+            view: conf for view, conf in mask_confidences.items()
+            if conf >= SilhouetteMetrics.MIN_MASK_CONFIDENCE
+        }
+        any_reliable = len(reliable_views) > 0
 
         # 4. Perform categorical Visual Critique
         evaluation = await critic_agent.critique(
@@ -146,16 +152,13 @@ class CriticStage(PipelineStage):
         evaluation.mask_confidence_by_view = mask_confidences
         if objective_score is not None:
             evaluation.overall_score = round(objective_score, 6)
-            mean_mask_confidence = (
-                sum(mask_confidences.values()) / len(mask_confidences)
-                if mask_confidences else 0.0
-            )
-            if mean_mask_confidence < 0.55:
+            # Do NOT overwrite proportions_score with silhouette IoU (A.5)
+            # proportions_score remains the VLM's categorical assessment
+            if not any_reliable:
                 evaluation.needs_refinement = False
                 context.degradations.append("CriticStage:low_mask_confidence")
             else:
                 evaluation.needs_refinement = objective_score < self.min_acceptable_score
-
         # Save critique artifact
         critique_file = context.paths.artifacts_dir / "critic_evaluation.json"
         critique_file.parent.mkdir(parents=True, exist_ok=True)

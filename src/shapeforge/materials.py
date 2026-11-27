@@ -48,6 +48,8 @@ PRESETS: dict[str, Material] = {
         Material("glass", (0.85, 0.93, 1.0, 0.25), roughness=0.02, transmission=1.0),
         Material("fabric", hex_to_rgba("#566b8a"), roughness=1.0),
         Material("grass", hex_to_rgba("#4f7a35"), roughness=1.0),
+        Material("stone", hex_to_rgba("#7a7a7a"), roughness=0.9),
+        Material("terracotta", hex_to_rgba("#c04e2d"), roughness=0.8),
     ]
 }
 

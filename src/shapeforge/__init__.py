@@ -30,8 +30,8 @@ from .core import (
 )
 from .materials import PRESETS, Material
 from .scene import Scene
-from .structures import *  # noqa: F401,F403
 from .structures import __all__ as _structure_names
+from .structures import *  # noqa: F401,F403
 from .units import default_unit, parse_angle, parse_length
 
 bl_info = {
