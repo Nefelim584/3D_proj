@@ -1,0 +1,934 @@
+"""Persistent Blender daemon with JSON-RPC over stdio for function calling."""
+
+from __future__ import annotations
+
+import json
+import logging
+import sys
+import traceback
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+import bmesh
+import bpy
+from mathutils import Euler
+
+# Blender runs this file directly, so the package root is not on sys.path.
+PROJECT_SRC = Path(__file__).resolve().parents[2]
+if str(PROJECT_SRC) not in sys.path:
+    sys.path.insert(0, str(PROJECT_SRC))
+
+# Configure logging to stderr so it doesn't interfere with JSON-RPC on stdout
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    stream=sys.stderr,
+)
+logger = logging.getLogger("shapeforge.blender.daemon")
+
+# ─── JSON-RPC Protocol ──────────────────────────────────────────────────────
+
+
+@dataclass
+class JsonRpcRequest:
+    jsonrpc: str = "2.0"
+    id: str | int | None = None
+    method: str = ""
+    params: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> JsonRpcRequest:
+        return cls(
+            jsonrpc=data.get("jsonrpc", "2.0"),
+            id=data.get("id"),
+            method=data.get("method", ""),
+            params=data.get("params", {}),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "jsonrpc": self.jsonrpc,
+            "id": self.id,
+            "method": self.method,
+            "params": self.params,
+        }
+
+
+@dataclass
+class JsonRpcResponse:
+    jsonrpc: str = "2.0"
+    id: str | int | None = None
+    result: Any = None
+    error: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"jsonrpc": self.jsonrpc, "id": self.id}
+        if self.error is not None:
+            d["error"] = self.error
+        else:
+            d["result"] = self.result
+        return d
+
+
+class JsonRpcError(Exception):
+    def __init__(self, code: int, message: str, data: Any = None):
+        self.code = code
+        self.message = message
+        self.data = data
+        super().__init__(message)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = {"code": self.code, "message": self.message}
+        if self.data is not None:
+            d["data"] = self.data
+        return d
+
+
+# Standard JSON-RPC error codes
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+# Application error codes
+BLENDER_ERROR = -32000
+INVALID_OBJECT = -32001
+INVALID_PARAMETER = -32002
+EXECUTION_FAILED = -32003
+
+
+# ─── Method Registry ────────────────────────────────────────────────────────
+
+MethodHandler = Callable[[dict[str, Any]], Any]
+
+_method_registry: dict[str, MethodHandler] = {}
+
+
+def register_method(name: str) -> Callable[[MethodHandler], MethodHandler]:
+    def decorator(func: MethodHandler) -> MethodHandler:
+        _method_registry[name] = func
+        return func
+
+    return decorator
+
+
+def get_method(name: str) -> MethodHandler | None:
+    return _method_registry.get(name)
+
+
+# ─── Blender Operations ─────────────────────────────────────────────────────
+
+
+def _get_object(name: str) -> bpy.types.Object | None:
+    """Get object by name."""
+    return bpy.data.objects.get(name)
+
+
+def _ensure_object(name: str) -> bpy.types.Object:
+    """Get object by name or raise error."""
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        raise JsonRpcError(INVALID_OBJECT, f"Object not found: {name}")
+    return obj
+
+
+def _require_name(params: dict[str, Any], key: str = "name") -> str:
+    """Return a required object name from RPC params."""
+    value = params.get(key)
+    if not isinstance(value, str) or not value:
+        raise JsonRpcError(INVALID_PARAMETER, f"{key} is required")
+    return value
+
+
+def _apply_transform(obj: bpy.types.Object, transform: dict[str, Any] | None) -> None:
+    """Apply transform to object."""
+    if not transform:
+        return
+    if "location" in transform:
+        obj.location = transform["location"]
+    if "rotation" in transform:
+        obj.rotation_euler = Euler([__import__("math").radians(a) for a in transform["rotation"]], "XYZ")
+    if "scale" in transform:
+        obj.scale = transform["scale"]
+
+
+def _create_material(spec: dict[str, Any]) -> bpy.types.Material:
+    """Create material from spec."""
+    name = spec.get("name", f"Material_{uuid.uuid4().hex[:8]}")
+    mat = bpy.data.materials.new(name=name)
+    mat.use_nodes = True
+    nodes = mat.node_tree.nodes
+    links = mat.node_tree.links
+
+    # Clear default nodes
+    for node in list(nodes):
+        nodes.remove(node)
+
+    # Create principled BSDF
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (0, 0)
+
+    # Set properties
+    if "base_color" in spec:
+        bsdf.inputs["Base Color"].default_value = (*spec["base_color"], 1.0)
+    if "roughness" in spec:
+        bsdf.inputs["Roughness"].default_value = spec["roughness"]
+    if "metallic" in spec:
+        bsdf.inputs["Metallic"].default_value = spec["metallic"]
+    if "emission_color" in spec:
+        bsdf.inputs["Emission Color"].default_value = (*spec["emission_color"], 1.0)
+    if "emission_strength" in spec:
+        bsdf.inputs["Emission Strength"].default_value = spec["emission_strength"]
+
+    output = nodes.new("ShaderNodeOutputMaterial")
+    output.location = (400, 0)
+    links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+
+    return mat
+
+
+# ─── Registered Methods ─────────────────────────────────────────────────────
+
+
+@register_method("add_primitive")
+def add_primitive(params: dict[str, Any]) -> dict[str, Any]:
+    """Add a primitive mesh object."""
+    prim_type = params.get("type", "CUBE")
+    name = params.get("name", f"{prim_type.lower()}_{uuid.uuid4().hex[:8]}")
+    transform = params.get("transform")
+
+    # Map primitive types to Blender operators
+    prim_map = {
+        "CUBE": ("mesh.primitive_cube_add", {}),
+        "SPHERE": ("mesh.primitive_uv_sphere_add", {"segments": 32, "ring_count": 16}),
+        "CYLINDER": ("mesh.primitive_cylinder_add", {"vertices": 32}),
+        "CONE": ("mesh.primitive_cone_add", {"vertices": 32}),
+        "TORUS": ("mesh.primitive_torus_add", {}),
+        "PLANE": ("mesh.primitive_plane_add", {}),
+        "ICOSPHERE": ("mesh.primitive_ico_sphere_add", {"subdivisions": 3}),
+    }
+
+    if prim_type not in prim_map:
+        raise JsonRpcError(INVALID_PARAMETER, f"Unknown primitive type: {prim_type}")
+
+    op_name, op_kwargs = prim_map[prim_type]
+    op = getattr(bpy.ops.mesh, op_name.split(".")[-1])
+    op(**op_kwargs)
+
+    obj = bpy.context.active_object
+    obj.name = name
+
+    _apply_transform(obj, transform)
+
+    # Link to scene collection
+    bpy.context.collection.objects.link(obj)
+
+    return {"object_id": name, "type": prim_type}
+
+
+@register_method("add_family")
+def add_family(params: dict[str, Any]) -> dict[str, Any]:
+    """Add a typed ShapeForge structure from registry parameters."""
+    from shapeforge.blender.builder import Builder, remove_hierarchy
+    from shapeforge.core import StructureError, create
+
+    family = params.get("family") or params.get("type")
+    name = params.get("name")
+    family_params = params.get("params") or {}
+    transform = params.get("transform")
+
+    if not isinstance(family, str) or not family:
+        raise JsonRpcError(INVALID_PARAMETER, "family is required")
+    if not isinstance(family_params, dict):
+        raise JsonRpcError(INVALID_PARAMETER, "params must be an object")
+
+    spec = dict(family_params)
+    spec["type"] = family
+    if name:
+        spec["name"] = name
+
+    try:
+        structure = create(spec)
+        group = structure.build()
+    except StructureError as exc:
+        raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Failed to build family {family!r}: {exc}") from exc
+
+    builder = Builder()
+    try:
+        root = builder.add(group)
+        _apply_transform(root, transform)
+    except Exception as exc:
+        if "root" in locals():
+            remove_hierarchy(root)
+        raise JsonRpcError(INVALID_PARAMETER, f"Invalid family transform: {exc}") from exc
+
+    mesh_count = sum(1 for obj in root.children_recursive if obj.type == "MESH")
+    return {
+        "object_id": root.name,
+        "family": family,
+        "mesh_count": mesh_count,
+    }
+
+
+@register_method("add_custom_mesh")
+def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
+    """Add a custom mesh from vertices and faces."""
+    name = params.get("name", f"custom_{uuid.uuid4().hex[:8]}")
+    vertices = params.get("vertices", [])
+    faces = params.get("faces", [])
+    uvs = params.get("uvs")
+    normals = params.get("normals")
+    transform = params.get("transform")
+
+    if not vertices or not faces:
+        raise JsonRpcError(INVALID_PARAMETER, "vertices and faces are required")
+
+    mesh = bpy.data.meshes.new(name=f"{name}_mesh")
+    mesh.from_pydata(vertices, [], faces)
+    mesh.update()
+
+    if uvs:
+        uv_layer = mesh.uv_layers.new(name="UVMap")
+        for i, face in enumerate(mesh.polygons):
+            for j, loop_idx in enumerate(face.loop_indices):
+                vert_idx = mesh.loops[loop_idx].vertex_index
+                if vert_idx < len(uvs):
+                    uv_layer.data[loop_idx].uv = uvs[vert_idx]
+
+    if normals:
+        mesh.normals_split_custom_set_from_vertices(normals)
+        mesh.use_auto_smooth = True
+
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+
+    _apply_transform(obj, transform)
+
+    return {"object_id": name, "vertex_count": len(vertices), "face_count": len(faces)}
+
+
+@register_method("add_sdf_mesh")
+def add_sdf_mesh(params: dict[str, Any]) -> dict[str, Any]:
+    """Add a mesh generated from an SDF through the marching-cubes executor."""
+    name = params.get("name", f"sdf_{uuid.uuid4().hex[:8]}")
+    sdf_code = params.get("sdf_code")
+    bounds = params.get("bounds", {"min": [-1, -1, -1], "max": [1, 1, 1]})
+    resolution_param = params.get("resolution", 64)
+    adaptive = bool(params.get("adaptive", True))
+    dual_contouring = bool(params.get("dual_contouring", False))
+    compute_normals = bool(params.get("compute_normals", True))
+    transform = params.get("transform")
+
+    if not sdf_code:
+        raise JsonRpcError(INVALID_PARAMETER, "sdf_code is required")
+    if not isinstance(bounds, dict) or "min" not in bounds or "max" not in bounds:
+        raise JsonRpcError(INVALID_PARAMETER, "bounds must contain min and max")
+    try:
+        resolution = int(resolution_param)
+    except (TypeError, ValueError) as exc:
+        raise JsonRpcError(INVALID_PARAMETER, "resolution must be an integer") from exc
+    if resolution < 1:
+        raise JsonRpcError(INVALID_PARAMETER, "resolution must be >= 1")
+
+    try:
+        safe_globals: dict[str, Any] = {
+            "math": __import__("math"),
+            "min": min,
+            "max": max,
+            "abs": abs,
+            "pow": pow,
+            "round": round,
+        }
+        for fname in ["sin", "cos", "tan", "sqrt", "floor", "ceil", "fmod", "pi", "tau"]:
+            safe_globals[fname] = getattr(__import__("math"), fname)
+
+        compiled = compile(sdf_code, "<sdf>", "exec")
+        exec(compiled, safe_globals)
+
+        if "sdf" not in safe_globals:
+            raise JsonRpcError(INVALID_PARAMETER, "SDF code must define a function named 'sdf(x, y, z)'")
+
+        sdf_func = cast(Callable[[float, float, float], float], safe_globals["sdf"])
+    except JsonRpcError:
+        raise
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Failed to compile SDF: {exc}") from exc
+
+    from shapeforge.marching_cubes import adaptive_marching_cubes
+
+    bounds_min = cast(tuple[float, float, float], tuple(float(v) for v in bounds["min"]))
+    bounds_max = cast(tuple[float, float, float], tuple(float(v) for v in bounds["max"]))
+    if len(bounds_min) != 3 or len(bounds_max) != 3:
+        raise JsonRpcError(INVALID_PARAMETER, "bounds min/max must contain three numbers")
+
+    try:
+        mesh_data = adaptive_marching_cubes(
+            sdf_func,
+            bounds_min=bounds_min,
+            bounds_max=bounds_max,
+            resolution=resolution,
+            adaptive=adaptive,
+            dual_contouring=dual_contouring,
+            compute_normals=compute_normals,
+        )
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Marching cubes failed: {exc}") from exc
+
+    if not mesh_data.faces:
+        raise JsonRpcError(EXECUTION_FAILED, "Marching cubes produced an empty mesh")
+
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(mesh_data.vertices, [], mesh_data.faces)
+    mesh.update()
+    if mesh_data.normals:
+        mesh.normals_split_custom_set_from_vertices(mesh_data.normals)
+
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    _apply_transform(obj, transform)
+
+    return {
+        "object_id": name,
+        "vertex_count": len(mesh_data.vertices),
+        "face_count": len(mesh_data.faces),
+    }
+
+
+
+def _parse_gn_tree(params: dict[str, Any]):
+    from shapeforge.gn import GNTreeSpec, GNValidationError
+
+    node_tree_json = params.get("node_tree")
+    if not node_tree_json:
+        raise JsonRpcError(INVALID_PARAMETER, "node_tree is required")
+    try:
+        tree = GNTreeSpec.from_dict(node_tree_json)
+    except GNValidationError as exc:
+        raise JsonRpcError(INVALID_PARAMETER, f"Invalid Geometry Nodes tree: {exc}") from exc
+    version = params.get("version", tree.version)
+    try:
+        tree.version = int(version)
+    except (TypeError, ValueError) as exc:
+        raise JsonRpcError(INVALID_PARAMETER, "version must be an integer") from exc
+    if tree.version < 1:
+        raise JsonRpcError(INVALID_PARAMETER, "version must be >= 1")
+    return tree
+
+
+@register_method("add_geometry_nodes")
+def add_geometry_nodes(params: dict[str, Any]) -> dict[str, Any]:
+    """Add an object with a validated Geometry Nodes modifier."""
+    from shapeforge.blender.gn_compiler import GNCompilationError, build_geometry_nodes_tree
+
+    name = params.get("name", f"gn_{uuid.uuid4().hex[:8]}")
+    transform = params.get("transform")
+    tree = _parse_gn_tree(params)
+
+    bpy.ops.mesh.primitive_plane_add()
+    obj = bpy.context.active_object
+    obj.name = name
+    modifier = obj.modifiers.new(name="ShapeForgeGN", type="NODES")
+    node_group = bpy.data.node_groups.new(name=f"{name}_GN_v{tree.version}", type="GeometryNodeTree")
+    modifier.node_group = node_group
+    try:
+        build_geometry_nodes_tree(node_group, tree)
+    except GNCompilationError as exc:
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.node_groups.remove(node_group)
+        raise JsonRpcError(EXECUTION_FAILED, str(exc)) from exc
+
+    _apply_transform(obj, transform)
+    obj["shapeforge_gn_version"] = tree.version
+    return {
+        "object_id": name,
+        "node_group": node_group.name,
+        "version": tree.version,
+    }
+
+
+@register_method("reload_geometry_nodes")
+def reload_geometry_nodes(params: dict[str, Any]) -> dict[str, Any]:
+    """Replace an object's node group with a new validated tree version."""
+    from shapeforge.blender.gn_compiler import GNCompilationError, build_geometry_nodes_tree
+
+    name = _require_name(params)
+    tree = _parse_gn_tree(params)
+    obj = _ensure_object(name)
+    old_modifier = obj.modifiers.get("ShapeForgeGN")
+    old_group = old_modifier.node_group if old_modifier is not None else None
+
+    node_group = bpy.data.node_groups.new(name=f"{name}_GN_v{tree.version}", type="GeometryNodeTree")
+    try:
+        build_geometry_nodes_tree(node_group, tree)
+    except GNCompilationError as exc:
+        bpy.data.node_groups.remove(node_group)
+        raise JsonRpcError(EXECUTION_FAILED, str(exc)) from exc
+
+    if old_modifier is None:
+        old_modifier = obj.modifiers.new(name="ShapeForgeGN", type="NODES")
+    old_modifier.node_group = node_group
+    obj["shapeforge_gn_version"] = tree.version
+    if old_group is not None and old_group != node_group and old_group.users == 0:
+        bpy.data.node_groups.remove(old_group)
+
+    return {
+        "object_id": name,
+        "node_group": node_group.name,
+        "version": tree.version,
+    }
+
+
+@register_method("add_code_mesh")
+def add_code_mesh(params: dict[str, Any]) -> dict[str, Any]:
+    """Execute safe Python code to generate mesh via bmesh."""
+    name = params.get("name", f"code_{uuid.uuid4().hex[:8]}")
+    python_code = params.get("python_code")
+    transform = params.get("transform")
+
+    if not python_code:
+        raise JsonRpcError(INVALID_PARAMETER, "python_code is required")
+
+    from shapeforge.code_sandbox import CodeValidationError, SafeCodeValidator
+
+    try:
+        SafeCodeValidator.validate(python_code)
+    except CodeValidationError as exc:
+        raise JsonRpcError(INVALID_PARAMETER, f"Unsafe code: {exc}") from exc
+
+    import builtins
+
+    safe_builtins = {
+        builtin: getattr(builtins, builtin)
+        for builtin in (
+            "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
+            "int", "len", "list", "map", "max", "min", "pow", "print", "range",
+            "reversed", "round", "set", "sorted", "str", "sum", "tuple", "zip",
+        )
+    }
+    safe_globals: dict[str, Any] = {
+        "__builtins__": safe_builtins,
+        "bpy": bpy,
+        "bmesh": bmesh,
+        "mathutils": __import__("mathutils"),
+        "math": __import__("math"),
+        "random": __import__("random"),
+        "Vector": __import__("mathutils").Vector,
+        "Matrix": __import__("mathutils").Matrix,
+        "Euler": __import__("mathutils").Euler,
+        "Color": __import__("mathutils").Color,
+    }
+
+    # Execute code - it should create a mesh and assign to variable 'mesh' or 'bm'.
+    try:
+        exec(python_code, safe_globals)
+        mesh = safe_globals.get("mesh")
+        mesh_bm = safe_globals.get("bm")
+        if isinstance(mesh, bmesh.types.BMesh) or (
+            mesh is None and isinstance(mesh_bm, bmesh.types.BMesh)
+        ):
+            source_bm = mesh if isinstance(mesh, bmesh.types.BMesh) else mesh_bm
+            if not isinstance(source_bm, bmesh.types.BMesh):
+                raise JsonRpcError(EXECUTION_FAILED, "SDF/BMesh source became invalid")
+            mesh = bpy.data.meshes.new(name)
+            source_bm.to_mesh(mesh)
+            source_bm.free()
+            mesh.update()
+        if mesh is None:
+            raise JsonRpcError(
+                EXECUTION_FAILED,
+                "Code must create a 'mesh' (bpy.types.Mesh) or 'bm' (bmesh.types.BMesh) variable",
+            )
+    except JsonRpcError:
+        raise
+    except Exception as e:
+        raise JsonRpcError(EXECUTION_FAILED, f"Code execution failed: {e}") from e
+
+    if len(mesh.vertices) > 200_000 or len(mesh.polygons) > 400_000:
+        raise JsonRpcError(EXECUTION_FAILED, "Generated mesh exceeds the vertex/face limit")
+
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+
+    _apply_transform(obj, transform)
+
+    return {"object_id": name, "vertex_count": len(mesh.vertices), "face_count": len(mesh.polygons)}
+
+
+@register_method("boolean")
+def boolean_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Apply boolean operation between two objects."""
+    target_name = _require_name(params, "target")
+    tool_name = _require_name(params, "tool")
+    operation = params.get("operation", "DIFFERENCE")  # UNION, DIFFERENCE, INTERSECT
+    keep_tool = params.get("keep_tool", False)
+
+    target = _ensure_object(target_name)
+    tool = _ensure_object(tool_name)
+
+    modifier = target.modifiers.new(name="Bool", type="BOOLEAN")
+    modifier.operation = operation
+    modifier.object = tool
+    modifier.solver = "EXACT"
+
+    # Apply modifier
+    bpy.context.view_layer.objects.active = target
+    bpy.ops.object.modifier_apply(modifier=modifier.name)
+
+    if not keep_tool:
+        bpy.data.objects.remove(tool, do_unlink=True)
+
+    return {"object_id": target_name, "operation": operation}
+
+
+@register_method("bevel")
+def bevel_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Apply bevel modifier to object."""
+    name = _require_name(params)
+    radius = params.get("radius", 0.1)
+    segments = params.get("segments", 4)
+    profile = params.get("profile", 0.5)
+
+    obj = _ensure_object(name)
+
+    modifier = obj.modifiers.new(name="Bevel", type="BEVEL")
+    modifier.width = radius
+    modifier.segments = segments
+    modifier.profile = profile
+    modifier.affect = "EDGES"
+
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.modifier_apply(modifier=modifier.name)
+
+    return {"object_id": name}
+
+
+@register_method("transform")
+def transform_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Transform an object."""
+    name = _require_name(params)
+    obj = _ensure_object(name)
+
+    _apply_transform(obj, params.get("transform"))
+
+    return {
+        "object_id": name,
+        "location": list(obj.location),
+        "rotation": list(obj.rotation_euler),
+        "scale": list(obj.scale),
+    }
+
+
+@register_method("set_material")
+def set_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Set material on object."""
+    name = _require_name(params)
+    material_spec = params.get("material")
+
+    obj = _ensure_object(name)
+
+    if isinstance(material_spec, str):
+        # Material name
+        mat = bpy.data.materials.get(material_spec)
+        if mat is None:
+            raise JsonRpcError(INVALID_PARAMETER, f"Material not found: {material_spec}")
+    elif isinstance(material_spec, dict):
+        # Material spec dict
+        mat = _create_material(material_spec)
+    else:
+        raise JsonRpcError(INVALID_PARAMETER, "material must be a name or an object")
+
+    # Assign material
+    if obj.data.materials:
+        obj.data.materials[0] = mat
+    else:
+        obj.data.materials.append(mat)
+
+    return {"object_id": name, "material": mat.name}
+
+
+@register_method("set_camera")
+def set_camera(params: dict[str, Any]) -> dict[str, Any]:
+    """Set up camera."""
+    cam_type = params.get("type", "PERSP")
+    camera_params = params.get("params", {})
+
+    # Remove existing cameras
+    for obj in list(bpy.data.objects):
+        if obj.type == "CAMERA":
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    bpy.ops.object.camera_add()
+    cam = bpy.context.active_object
+    cam.name = "ShapeForgeCamera"
+    cam.data.type = cam_type
+
+    if "location" in camera_params:
+        cam.location = camera_params["location"]
+    if "rotation" in camera_params:
+        cam.rotation_euler = Euler([__import__("math").radians(a) for a in camera_params["rotation"]], "XYZ")
+    if "focal_length" in camera_params:
+        cam.data.lens = camera_params["focal_length"]
+    if "ortho_scale" in camera_params:
+        cam.data.ortho_scale = camera_params["ortho_scale"]
+
+    bpy.context.scene.camera = cam
+
+    return {"camera": cam.name}
+
+
+@register_method("set_lighting")
+def set_lighting(params: dict[str, Any]) -> dict[str, Any]:
+    """Set up lighting rig."""
+    rig = params.get("rig", "THREE_POINT")
+    rig_params = params.get("params", {})
+
+    # Remove existing lights
+    for obj in list(bpy.data.objects):
+        if obj.type == "LIGHT":
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    lights = []
+
+    if rig == "THREE_POINT":
+        # Key light
+        bpy.ops.object.light_add(type="SUN", location=(5, 5, 10))
+        key = bpy.context.active_object
+        key.name = "KeyLight"
+        key.data.energy = rig_params.get("key_energy", 5.0)
+        lights.append(key.name)
+
+        # Fill light
+        bpy.ops.object.light_add(type="AREA", location=(-5, 2, 5))
+        fill = bpy.context.active_object
+        fill.name = "FillLight"
+        fill.data.energy = rig_params.get("fill_energy", 2.0)
+        fill.data.size = 3
+        lights.append(fill.name)
+
+        # Rim light
+        bpy.ops.object.light_add(type="SPOT", location=(0, -8, 5))
+        rim = bpy.context.active_object
+        rim.name = "RimLight"
+        rim.data.energy = rig_params.get("rim_energy", 3.0)
+        lights.append(rim.name)
+
+    elif rig == "HDRI":
+        hdri_path = rig_params.get("hdri_path")
+        if hdri_path:
+            # Setup world with HDRI
+            world = bpy.data.worlds.new("World")
+            bpy.context.scene.world = world
+            world.use_nodes = True
+            nodes = world.node_tree.nodes
+            links = world.node_tree.links
+
+            for node in list(nodes):
+                nodes.remove(node)
+
+            tex_coord = nodes.new("ShaderNodeTexCoord")
+            tex_coord.location = (-600, 0)
+
+            mapping = nodes.new("ShaderNodeMapping")
+            mapping.location = (-400, 0)
+
+            env_tex = nodes.new("ShaderNodeTexEnvironment")
+            env_tex.location = (-200, 0)
+            env_tex.image = bpy.data.images.load(hdri_path)
+
+            background = nodes.new("ShaderNodeBackground")
+            background.location = (0, 0)
+            background.inputs["Strength"].default_value = rig_params.get("strength", 1.0)
+
+            output = nodes.new("ShaderNodeOutputWorld")
+            output.location = (200, 0)
+
+            links.new(tex_coord.outputs["Generated"], mapping.inputs["Vector"])
+            links.new(mapping.outputs["Vector"], env_tex.inputs["Vector"])
+            links.new(env_tex.outputs["Color"], background.inputs["Color"])
+            links.new(background.outputs["Background"], output.inputs["Surface"])
+
+        lights.append("HDRI_World")
+
+    return {"lights": lights}
+
+
+@register_method("render")
+def render_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Render current scene."""
+    output_path = params.get("output_path")
+    settings = params.get("settings", {})
+
+    if not output_path:
+        raise JsonRpcError(INVALID_PARAMETER, "output_path is required")
+
+    scene = bpy.context.scene
+
+    # Configure render settings
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.filepath = output_path
+    scene.render.resolution_x = settings.get("resolution_x", 1600)
+    scene.render.resolution_y = settings.get("resolution_y", 1000)
+    scene.render.resolution_percentage = 100
+
+    engine = settings.get("engine", "CYCLES")
+    scene.render.engine = engine
+
+    if engine == "CYCLES":
+        scene.cycles.samples = settings.get("samples", 256)
+        if settings.get("denoise", True):
+            scene.cycles.use_denoising = True
+
+    bpy.ops.render.render(write_still=True)
+
+    return {"output_path": output_path, "success": True}
+
+
+@register_method("export")
+def export_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Export scene to file."""
+    path = params.get("path")
+    fmt = params.get("format", "GLB")
+
+    if not path:
+        raise JsonRpcError(INVALID_PARAMETER, "path is required")
+
+    if fmt.upper() == "GLB":
+        bpy.ops.export_scene.gltf(filepath=path, export_format="GLB")
+    elif fmt.upper() == "GLTF":
+        bpy.ops.export_scene.gltf(filepath=path, export_format="GLTF_SEPARATE")
+    elif fmt.upper() == "OBJ":
+        bpy.ops.export_scene.obj(filepath=path)
+    elif fmt.upper() == "FBX":
+        bpy.ops.export_scene.fbx(filepath=path)
+    elif fmt.upper() == "STL":
+        bpy.ops.export_mesh.stl(filepath=path)
+    elif fmt.upper() == "BLEND":
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+    else:
+        raise JsonRpcError(INVALID_PARAMETER, f"Unsupported format: {fmt}")
+
+    return {"path": path, "format": fmt}
+
+
+@register_method("health_check")
+def health_check(params: dict[str, Any]) -> dict[str, Any]:
+    """Health check endpoint."""
+    return {
+        "status": "healthy",
+        "blender_version": bpy.app.version_string,
+        "objects_count": len(bpy.data.objects),
+        "meshes_count": len(bpy.data.meshes),
+        "materials_count": len(bpy.data.materials),
+    }
+
+
+@register_method("clear_scene")
+def clear_scene_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Clear all objects from scene."""
+    for obj in list(bpy.data.objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+    # Also clean up orphaned data
+    for block in list(bpy.data.meshes):
+        if block.users == 0:
+            bpy.data.meshes.remove(block)
+    for block in list(bpy.data.materials):
+        if block.users == 0:
+            bpy.data.materials.remove(block)
+
+    return {"success": True, "cleared": True}
+
+
+# ─── Daemon Main Loop ───────────────────────────────────────────────────────
+
+
+def _process_request(request: JsonRpcRequest) -> JsonRpcResponse:
+    """Process a single JSON-RPC request."""
+    method_name = request.method
+    handler = get_method(method_name)
+
+    if handler is None:
+        return JsonRpcResponse(
+            id=request.id,
+            error=JsonRpcError(METHOD_NOT_FOUND, f"Method not found: {method_name}").to_dict(),
+        )
+
+    try:
+        result = handler(request.params)
+        return JsonRpcResponse(id=request.id, result=result)
+    except JsonRpcError as e:
+        return JsonRpcResponse(id=request.id, error=e.to_dict())
+    except Exception as e:
+        logger.exception(f"Error in method {method_name}")
+        return JsonRpcResponse(
+            id=request.id,
+            error=JsonRpcError(INTERNAL_ERROR, f"Internal error: {e}", data=traceback.format_exc()).to_dict(),
+        )
+
+
+def _read_stdin() -> str | None:
+    """Read a line from stdin."""
+    try:
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        return line.strip()
+    except Exception:
+        return None
+
+
+def _write_stdout(response: JsonRpcResponse) -> None:
+    """Write response to stdout."""
+    sys.stdout.write(json.dumps(response.to_dict()) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> int:
+    """Main daemon entry point."""
+    logger.info("ShapeForge Blender Daemon starting...")
+    logger.info(f"Registered methods: {list(_method_registry.keys())}")
+
+    # Signal ready
+    _write_stdout(JsonRpcResponse(id=0, result={"status": "ready", "methods": list(_method_registry.keys())}))
+
+    while True:
+        line = _read_stdin()
+        if line is None:
+            logger.info("EOF received, shutting down")
+            break
+
+        if not line:
+            continue
+
+        try:
+            request_data = json.loads(line)
+            request = JsonRpcRequest.from_dict(request_data)
+        except json.JSONDecodeError as e:
+            logger.error(f"Parse error: {e}")
+            _write_stdout(JsonRpcResponse(
+                id=None,
+                error=JsonRpcError(PARSE_ERROR, "Parse error").to_dict(),
+            ))
+            continue
+        except Exception as e:
+            logger.error(f"Invalid request: {e}")
+            _write_stdout(JsonRpcResponse(
+                id=None,
+                error=JsonRpcError(INVALID_REQUEST, "Invalid request").to_dict(),
+            ))
+            continue
+
+        response = _process_request(request)
+        _write_stdout(response)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

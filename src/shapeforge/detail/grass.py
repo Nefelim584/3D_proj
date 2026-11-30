@@ -34,25 +34,24 @@ def add_grass_particles(
     # Hair shape
     settings.render_type = "PATH"
     settings.use_rotation_instance = True
-    settings.use_rotation_dupli = True
-    
+
     # Children (clumping)
     settings.child_type = "INTERPOLATED"
-    settings.child_nbr = 20
+    settings.child_percent = 20
     settings.clump_factor = clump_factor
     settings.roughness_1 = 0.1
     settings.roughness_2 = 0.05
-    settings.roughness_end = 0.1
+    settings.roughness_endpoint = 0.1
     settings.kink_frequency = 2.0
     settings.kink_amplitude = 0.1
     settings.kink_shape = 0.5
-    
+
     # Physics
     settings.physics_type = "NO"
-    
+
     # Render
     settings.render_type = "PATH"
     settings.render_step = 4
-    
+
     # Seed
-    settings.seed = seed
+    psys.seed = seed

@@ -1,0 +1,269 @@
+# TODO — ShapeForge Agentic Architecture
+
+*New architecture: Orchestrator + Tool-Agents + Function Calling*
+*Created: 2026-11-28 · Last verified against code: 2026-11-30*
+
+**Status legend:** `[x]` implemented and usable · `[~]` partial/scaffold · `[ ]` not implemented
+
+---
+
+## Current State
+
+- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests. LLM tool routing works against the local model. Existing suite: **436 passed, 2 skipped** (`pytest -q --no-cov`, 2026-11-30).
+- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`) are untracked and compile. The daemon/SDF/reconstruction/router/GN/code paths are wired internally; the orchestrator is still **not exported** through `shapeforge.__init__` or the CLI.
+- The daemon client, SDF executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, and LLM adapters are covered by unit tests and Blender integration tests; session/checkpoint coverage is still thin.
+- `BlenderDaemonClient` now has a bounded request queue, concurrent callers, a health watchdog, and auto-restart; only the >1h soak gate remains.
+- Phase 0.1, 1, 4.3, 5, 6, and 8.2/8.3 files pass `ruff` and `mypy`; repo-wide checks still report pre-existing errors in other WIP modules (`sdf_agent.py`, `orchestrator.py`, etc.).
+- `TODO.md` is currently untracked.
+
+---
+
+## Vision
+
+**Orchestrator** (LLM planner) → **Function Calling** → **Specialized Tool-Agents** → **Blender Executor**
+
+Пользователь говорит на естественном языке → Оркестратор понимает намерение → Декомпозирует в DAG шагов → Вызывает tool-агентов через function calling → Blender исполняет.
+
+---
+
+## Core Components
+
+| Component | Responsibility | Interface |
+|-----------|----------------|-----------|
+| **Orchestrator** | Планирование, декомпозиция, выбор ветки, управление контекстом | Function calling → tool-агенты |
+| **Blender Executor** | Единый function-calling интерфейс к Blender (daemon) | JSON-RPC / gRPC |
+| **Tool-Agents** | Специализированные агенты с собственными промптами и тулзами | Function calling |
+
+---
+
+## Pipeline Branches (Ветки пайплайна)
+
+```
+                    ┌─────────────────────┐
+                    │   ORCHESTRATOR      │
+                    │  (Planner + Router) │
+                    └──────────┬──────────┘
+                               │
+        ┌──────────────────────┼──────────────────────┐
+        ▼                      ▼                      ▼
+┌───────────────┐      ┌───────────────┐      ┌───────────────┐
+│ RECONSTRUCTION│      │  GENERATIVE   │      │    KITBASH    │
+│   PIPELINE    │      │   PIPELINE    │      │   PIPELINE    │
+├───────────────┤      ├───────────────┤      ├───────────────┤
+│ Photo→3D      │      │ Text→Parametric│     │ Asset Retrieval│
+│ Gatekeeper→   │      │ Constraints→  │     │ Composer→      │
+│ Analyzer→     │      │ Modeler→      │     │ Validator→     │
+│ Modeler→Critic│      │ Layout→Render │     │ Layout→Render  │
+└───────────────┘      └───────────────┘      └───────────────┘
+        │                      │                      │
+        └──────────────────────┼──────────────────────┘
+                               ▼
+                    ┌─────────────────────┐
+                    │  ARBITRARY GEOMETRY │
+                    │   (3 Sub-Pipelines) │
+                    └──────────┬──────────┘
+                               │
+        ┌──────────────────────┼──────────────────────┐
+        ▼                      ▼                      ▼
+┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+│ SDF/IMPLICIT     │  │ GEOMETRY NODES   │  │ CODE SANDBOX     │
+│ PIPELINE         │  │ PIPELINE         │  │ PIPELINE         │
+├──────────────────┤  ├──────────────────┤  ├──────────────────┤
+│ Agent writes     │  │ Agent generates  │  │ Agent writes     │
+│ SDF function     │  │ GN node tree JSON│  │ Safe Python code │
+│ Marching cubes   │  │ Blender applies  │  │ bmesh/mathutils  │
+│ → Mesh           │  │ → Mesh           │  │ → Mesh           │
+└──────────────────┘  └──────────────────┘  └──────────────────┘
+```
+
+---
+
+## Phase 0: Foundation (Core Infrastructure) — 🟡 partial
+
+- [~] **0.1 Blender Daemon** — long-lived Blender process с JSON-RPC/gRPC интерфейсом
+  - [x] JSON-RPC 2.0 server over stdio with request loop and structured errors (`blender/daemon.py`).
+  - [x] 16 methods: `add_primitive`, `add_family`, `add_custom_mesh`, `add_sdf_mesh`, `add_geometry_nodes`, `add_code_mesh`, `boolean`, `bevel`, `transform`, `set_material`, `set_camera`, `set_lighting`, `render`, `export`, `health_check`, `clear_scene`.
+  - [x] `add_family` builds any registry structure through `shapeforge.core.create` and `Builder`.
+  - [x] `BlenderDaemonClient` starts Blender, performs JSON-RPC request/response matching, enforces per-call timeouts, drains stderr, and shuts the process down cleanly.
+  - [x] Bounded request queue, concurrent callers, per-call timeouts, and response matching.
+  - [x] Process watchdog with `health_check`, auto-restart with exponential backoff and restart limit.
+  - [x] Fake-daemon tests cover concurrency, late responses, and crash recovery; Blender smoke test covers the real daemon.
+  - [~] 5-second soak passed; the required >1 hour soak has not been run yet (`PHOTO3D_SOAK_SECONDS=3600`).
+- [~] **0.2 Function Calling Schema** — единая OpenAPI/JSON Schema для всех tool-агентов
+  - [x] 29 schemas across 5 categories (`blender`, `reconstruction`, `generative`, `kitbash`, `arbitrary_geometry`) and `export_openapi()`.
+  - [x] Runtime validation through `ToolAgent.execute` and `tool_validation.py`.
+  - [ ] No contract test that every daemon method matches its schema.
+- [~] **0.3 Orchestrator Core** — planner + router, DAG execution, context management
+  - [x] `ExecutionPlan` DAG, topological ordering, sequential executor, `{{step.field}}` artifact resolution.
+  - [x] Keyword intent router for 6 branches: reconstruction, generative, kitbash, SDF, geometry nodes, code sandbox.
+  - [x] Hardcoded plan templates for each branch.
+  - [ ] LLM planning: `OpenAICompatibleClient` exists, but `Orchestrator` never calls `self.llm_client`.
+  - [ ] Retries, parallel execution, resume from checkpoint; branch agents contain placeholders.
+- [x] **0.4 Session/Context Store** — JSON файлы + in-memory, checkpointing
+  - [x] JSON store with LRU cache, atomic writes, plan/context save/load, checkpoints, session listing and cleanup.
+  - [ ] `execute_plan()` does not call `checkpoint()` automatically; resume path is untested.
+
+---
+
+## Phase 1: Reconstruction Pipeline (Photo→3D) — ✅ implemented
+
+`ReconstructionAgent` now wraps the existing `photo_to_3d` stages. A scripted-vision integration test runs preprocessing, gatekeeper, analyzer, deterministic compilation, and real Blender execution end-to-end.
+
+- [x] 1.1 **Gatekeeper Agent** — `gatekeeper_analyze` runs `PreprocessingStage` + `GatekeeperStage`.
+- [x] 1.2 **Analyzer Agent** — `analyzer_decompose` runs `AnalyzerStage` and returns the serialized `ObjectDecomposition`.
+- [x] 1.3 **Modeler Agent** — `modeler_build_scene` runs `CoderStage` + `SandboxStage`, producing `.blend`, `.glb`, and renders.
+- [x] 1.4 **Critic Agent** — `critic_critique` runs `CriticStage` when renders and generated code exist.
+- [x] 1.5 **Integration** — Orchestrator DAG passes image paths/artifacts between steps and stops on the first failed step.
+
+---
+
+## Phase 2: Generative Design Pipeline (Text→Parametric) — 🔴 not started
+
+`GenerativeAgent` has three placeholder methods; there is no planner, modeler, layout, or render implementation.
+
+- [ ] 2.1 **Planner Agent** — `plan(prompt, constraints) → PlanDAG`
+- [ ] 2.2 **Parametric Modeler Agent** — `instantiate_families(plan) → SceneSpec`
+- [ ] 2.3 **Layout Agent** — `layout(scene, rules) → SceneSpec` (Poisson disk, navmesh, anchor snapping)
+- [ ] 2.4 **Render Agent** — `render(scene, settings) → RenderResult`
+
+---
+
+## Phase 3: Kitbash/Assembly Pipeline (Asset Library) — 🔴 not started
+
+`KitbashAgent` has three placeholder methods; there is no asset database, retrieval, composition, or validation logic.
+
+- [ ] 3.1 **Asset Database** — ChromaDB + метаданные (bbox, anchor points, placement constraints)
+- [ ] 3.2 **Retriever Agent** — semantic search + MMR diversification
+- [ ] 3.3 **Composer Agent** — algorithmic layout (Poisson disk, constraint solver, anchor snapping)
+- [ ] 3.4 **Validator Agent** — collision check, bounds, floating objects, style coherence
+
+---
+
+## Phase 4: Arbitrary Geometry — SDF/Implicit Pipeline — 🟡 executor wired, agent not
+
+- [~] 4.1 **SDF Function Schema** — Python function signature + whitelisted math ops
+  - [x] `SDF = Callable[[float, float, float], float]`; 16 primitives, 6 operations, 13 transforms in `sdf.py`.
+  - [x] `SDFAgent.WHITELISTED_NAMES`.
+  - [ ] Validation is advisory: top-level imports are allowed in the first 5 statements, unknown names produce warnings, and compilation uses plain `exec` with builtins; this is not a safe sandbox.
+- [~] 4.2 **SDF Agent** — промпт: "напиши SDF для X" → валидация → компиляция
+  - [x] `generate_sdf`, `validate_sdf`, `compile_sdf` methods and test-point evaluation.
+  - [x] Template/keyword generation for screw thread, gyroid, lattice, spiral, organic blob.
+  - [ ] No LLM call, no daemon call, no tests; generated code is not sent to Blender.
+- [x] 4.3 **Marching Cubes Executor** — Blender side: adaptive octree, dual contouring, sharp features
+  - [x] Adaptive octree and uniform grid, vertex interpolation, normals (`marching_cubes.py`).
+  - [x] Max-depth leaves are sampled and marked before extraction; unit sphere at resolution 16 now emits 812 vertices / 1656 faces (was 22 triangles).
+  - [x] Non-adaptive `adaptive_marching_cubes(adaptive=False)` returns a mesh.
+  - [x] `dual_contouring` + `feature_threshold` implemented on a uniform grid via QEF; a sphere is closed and oriented (volume ≈ 4.09).
+  - [x] `simplify_mesh()` uses vertex clustering; `remesh()` alternates midpoint subdivision and clustering.
+  - [x] `marching_cubes_cell` uses marching tetrahedra for a watertight mesh; the inconsistent lookup tables were removed.
+  - [x] `add_sdf_mesh` imports the shared executor; the inline naive implementation was deleted.
+  - [x] Tests: `tests/test_marching_cubes.py` (6 tests) and the daemon SDF integration call.
+- [x] 4.4 **SDF Library** — примитивы (sphere, box, cylinder), операции (union, diff, intersect, blend), трансформы
+  - [x] Primitives: sphere, box, cylinder, cone, torus, plane, hex_prism, capsule, ellipsoid, gyroid, schwarz_p, schwarz_d, lattice, diamond_lattice, screw_thread, spiral.
+  - [x] Operations: union, difference, intersection, smooth_union, smooth_difference, smooth_intersection.
+  - [x] Transforms: translate, scale, uniform_scale, rotate_x/y/z, twist, bend, repeat, mirror, shell, offset, onion.
+- [x] 4.5 **Examples** — screw thread, gyroid, lattice, organic forms
+  - [x] 12 examples in `sdf_examples.py`: screw_thread, gyroid, lattice, diamond_lattice, organic_blob, rock, mechanical_part, repeating_pattern, morphing, shell, onion, spiral.
+
+---
+
+## Phase 5: Arbitrary Geometry — Geometry Nodes Pipeline — ✅ implemented
+
+- [x] 5.1 **GN Node Schema** — `GNTreeSpec` validates interface, node ids/types, socket names, links, acyclicity, output node, and version.
+- [x] 5.2 **GN Agent** — `GNAgent` prompts the LLM for JSON, validates it, compiles it, and repairs errors for up to 3 attempts.
+- [x] 5.3 **GN Compiler** — `build_geometry_nodes_tree` creates interface sockets, nodes, properties, defaults, and links; invalid properties/links raise typed errors instead of being skipped.
+- [~] 5.4 **GN Library** — validated `cube`, `scatter`, `brick`, `deform`, and `subdivide` templates. Material-specific procedural wood shader groups are not implemented yet.
+- [x] 5.5 **Versioning** — specs carry a version; `reload_geometry_nodes` swaps an object's node group in place and removes the old group when unused.
+
+---
+
+## Phase 6: Arbitrary Geometry — Code Sandbox Pipeline — ✅ implemented
+
+- [x] 6.1 **Safe Subset Definition** — `SafeCodeValidator` rejects imports, dangerous names/attributes, classes/lambdas, and oversized ASTs.
+- [x] 6.2 **Sandbox Executor** — `CodeSandbox` runs validated code in a separate headless Blender process with timeout, restricted builtins, vertex/face limits, and best-effort memory/CPU limits.
+  - `add_code_mesh` in the persistent daemon now validates code and restricts builtins; it remains in-process, so `CodeSandbox` is the safe path for untrusted code.
+- [x] 6.3 **Code Agent** — `CodeAgent` prompts the LLM, extracts Python, validates it, executes it, and repairs failures for up to 3 attempts.
+- [x] 6.4 **API Surface** — `create_primitive`, `boolean_ops`, `extrude`, `bevel`, `array`, `curve_to_mesh` in `code_api.py`.
+- [x] 6.5 **Debug/REPL** — non-interactive repair loop: the agent receives the sandbox error and retries with corrected code. No interactive REPL UI.
+
+---
+
+## Phase 7: Blender Function-Calling Interface — 🟡 server side only
+
+- [~] 7.1 **Blender Daemon** — persistent process, request queue, health monitoring
+  - [x] Persistent stdio loop, `health_check`, real async client, `add_family`.
+  - [x] Bounded queue, concurrent callers, watchdog health checks, and auto-restart.
+  - [~] Short soak passed; >1h soak pending.
+- [~] 7.2 **Serialization** — Mesh ↔ JSON (vertices, faces, uvs, normals)
+  - [x] `add_custom_mesh` accepts vertices, faces, uvs, normals; `export` supports GLB/GLTF/OBJ/FBX/STL/BLEND.
+  - [ ] No mesh readback/serialization API; no round-trip test.
+- [~] 7.3 **Error Handling** — structured errors, retry logic, partial results
+  - [x] JSON-RPC parse/invalid-request/method-not-found/execution errors with traceback data; real async client.
+  - [ ] No per-RPC retry policy or partial-result protocol.
+- [ ] 7.4 **Performance** — batch operations, async execution, caching
+
+---
+
+## Phase 8: Orchestrator & Agent Framework — 🟡 router + base implemented
+
+- [~] 8.1 **Orchestrator Prompt Engineering** — system prompt, few-shot examples для каждой ветки
+  - [x] Per-agent `get_system_prompt()` and a router system prompt listing available tools.
+  - [~] Tool-specific prompts exist, but there are no few-shot planning examples or prompt regression tests.
+- [x] 8.2 **Function Calling Router** — OpenAI/Gemini/Ollama tool calling abstraction
+  - [x] `LLMClient`, OpenAI-compatible client (OpenAI/Ollama/LM Studio), Gemini adapter, and `create_llm_client`.
+  - [x] `Orchestrator.run_with_llm` executes tool calls, appends tool results, supports legacy `function_call`, and stops on `max_steps`.
+  - [x] Verified against the local model: model called `echo(21)` and summarized the result.
+- [x] 8.3 **Agent Base Class** — shared: prompt template, tool schema, validation, retries
+  - [x] `ToolAgent.execute` validates arguments against the function schema before dispatch.
+  - [x] Router returns validation/execution errors to the model and enforces `max_tool_errors`.
+  - [x] `tool_validation.py` covers required fields, types, enums, arrays, nested objects, `oneOf`, and optional nulls.
+- [~] 8.4 **Context Management** — session state, conversation history, artifact references
+  - [x] `ExecutionContext`, variables, artifacts, `SessionStore` plan/context/checkpoint persistence.
+  - [x] Router carries context into the system prompt and stores each tool result as an artifact.
+  - [ ] Conversation history is only in-memory; automatic checkpointing is not wired into the executor.
+- [ ] 8.5 **Evaluation/Harness** — golden prompts, regression tests для каждого агента
+  - Router/validation tests exist; there is no golden-prompt suite for each agent.
+
+---
+
+## Phase 9: Migration & Cleanup — 🔴 not started
+
+- [ ] 9.1 **Migrate photo_to_3d** → новый function-calling pipeline
+- [ ] 9.2 **Deprecate old linear pipeline** — убрать `pipeline/stages/`, `sandbox/`, старые агенты
+- [ ] 9.3 **Update CLI** — `photo-to-3d` через Orchestrator, новые команды для Generative/Kitbash
+- [ ] 9.4 **Documentation** — architecture decision records, agent prompt library
+
+---
+
+## Priority Order (updated from actual gaps)
+
+1. **Phase 0.1 residual** — run the manual >1h soak gate (`PHOTO3D_SOAK_SECONDS=3600`).
+2. **Phase 2 + 3** — generative and kitbash pipelines.
+3. **Phase 7 + 9** — harden the interface and migrate/delete the old linear path.
+
+---
+
+## Technical Decisions
+
+| Decision | Current state | Next action |
+|----------|---------------|-------------|
+| Blender RPC | JSON-RPC over stdio server + async client + `add_family`; no queue/restart | add queue/auto-restart; >1h soak test |
+| LLM Provider | OpenAI-compatible + Gemini adapter; router executes tools; local model verified | wire provider selection into CLI; add golden-prompt tests |
+| SDF Representation | Python source + `exec`; tetrahedra/DC executor wired into daemon; validation is advisory | restrict builtins/imports; compile in isolation |
+| GN Node Format | Formal `GNTreeSpec` + validator + compiler + library + versioned reload; no material shader groups | add procedural wood/material node groups |
+| Sandbox Isolation | Isolated Blender subprocess with AST whitelist, timeout, restricted builtins, and output limits; daemon `add_code_mesh` remains in-process but validated | route or disable the in-process `add_code_mesh` endpoint |
+| State Persistence | JSON files + cache + checkpoints | call checkpoint from executor; add resume test |
+
+---
+
+## Success Criteria
+
+- [~] Orchestrator правильно маршрутизирует 5+ типов запросов — deterministic keyword router covers 6 branches; LLM tool router works with the local model, but full multi-agent routing is not yet regression-tested.
+- [~] SDF pipeline генерирует валидные меши для screw thread, gyroid, lattice — sphere is wired and tested through the daemon; screw/gyroid/lattice examples are not yet exercised end-to-end.
+- [~] GN pipeline строит brick / scattering / deformation — schema, compiler, agent, and library templates are wired and Blender-tested; material-specific procedural wood shader groups are still missing.
+- [x] Code sandbox исполняет bmesh код безопасно — AST whitelist + isolated Blender subprocess + limits; tested with cube, boolean, curve, timeout, and forbidden code.
+- [x] Reconstruction pipeline работает end-to-end через новый интерфейс — scripted vision + real Blender test (`tests/test_reconstruction_e2e_blender.py`); real VLM/CLI wiring still pending.
+- [x] Все существующие тесты проходят — 436 passed, 2 skipped (2026-11-30); daemon client, SDF executor, reconstruction DAG, router, validation, GN pipeline, and code sandbox have unit/Blender coverage.
+- [~] Blender daemon работает стабильно >1 час под нагрузкой — 5s soak passed; 1h run not performed.
+- [ ] Хотя бы один integration test на каждый новый модуль
+- [ ] Orchestrator доступен через `photo-to-3d` или `shapeforge` CLI

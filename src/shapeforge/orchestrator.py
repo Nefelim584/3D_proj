@@ -1,0 +1,1023 @@
+"""ShapeForge Orchestrator Core.
+
+The Orchestrator is the central planner and router that:
+1. Understands user intent from natural language
+2. Decomposes tasks into DAG of steps
+3. Routes to appropriate tool-agents via function calling
+4. Manages execution context and state
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import uuid
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from datetime import datetime
+from typing import Any
+
+from shapeforge.blender.client import BlenderDaemonClient
+from shapeforge.function_schemas import get_schemas_by_category
+from shapeforge.llm_clients import LLMClient, LLMError
+from shapeforge.session import SessionStore
+from shapeforge.tool_validation import ToolValidationError, validate_arguments
+from shapeforge.types import (
+    ExecutionContext,
+    ExecutionPlan,
+    PipelineBranch,
+    PipelineStep,
+    StepStatus,
+)
+
+logger = logging.getLogger("shapeforge.orchestrator")
+
+
+
+
+# ─── Agent Interface ────────────────────────────────────────────────────────
+
+
+class ToolAgent(ABC):
+    """Base class for all tool-agents."""
+
+    def __init__(self, name: str, description: str):
+        self.name = name
+        self.description = description
+        self.functions: dict[str, Callable] = {}
+
+    @abstractmethod
+    def get_system_prompt(self) -> str:
+        """Get the system prompt for this agent."""
+        pass
+
+    @abstractmethod
+    def get_function_schemas(self) -> list[dict[str, Any]]:
+        """Get function schemas this agent can call."""
+        pass
+
+    def register_function(self, name: str, func: Callable) -> None:
+        """Register a callable function."""
+        self.functions[name] = func
+
+    async def execute(self, function_name: str, params: dict[str, Any], context: ExecutionContext) -> Any:
+        """Validate arguments and execute a registered function."""
+        if function_name not in self.functions:
+            raise ValueError(f"Function {function_name} not registered in agent {self.name}")
+        schema = next(
+            (
+                item
+                for item in self.get_function_schemas()
+                if item.get("name") == function_name
+            ),
+            None,
+        )
+        if schema is not None:
+            validate_arguments(schema.get("parameters", {}), params)
+        return await self.functions[function_name](params, context)
+
+
+# ─── Built-in Agents ────────────────────────────────────────────────────────
+
+
+class BlenderAgent(ToolAgent):
+    """Agent for direct Blender operations via daemon."""
+
+    def __init__(self, daemon_client: BlenderDaemonClient):
+        super().__init__("blender", "Direct Blender operations")
+        self.daemon = daemon_client
+        # Register all Blender functions
+        for fname in [
+            "add_primitive", "add_family", "add_custom_mesh", "add_sdf_mesh", "add_geometry_nodes",
+            "reload_geometry_nodes", "add_code_mesh", "boolean", "bevel", "transform", "set_material",
+            "set_camera", "set_lighting", "render", "export", "health_check", "clear_scene"
+        ]:
+            self.register_function(fname, self._make_daemon_call(fname))
+
+    def _make_daemon_call(self, func_name: str) -> Callable:
+        async def caller(params: dict[str, Any], context: ExecutionContext) -> Any:
+            return await self.daemon.call(func_name, params)
+        return caller
+
+    def get_system_prompt(self) -> str:
+        return """You are the Blender Agent. You execute low-level Blender operations
+via the ShapeForge Blender Daemon. You can create primitives, custom meshes, SDF meshes,
+Geometry Nodes, run code, apply modifiers, transform objects, set materials, cameras,
+lighting, render, and export."""
+
+    def get_function_schemas(self) -> list[dict[str, Any]]:
+        return get_schemas_by_category("blender")
+
+
+class ReconstructionError(RuntimeError):
+    """A reconstruction stage failed or rejected the input."""
+
+
+class ReconstructionAgent(ToolAgent):
+    """Agent for the photo-to-3D reconstruction pipeline.
+
+    The function-calling surface wraps the existing Photo-to-3D stages so the
+    orchestrator can run preprocessing, gatekeeping, analysis, deterministic
+    compilation, Blender execution, and criticism as a DAG.
+    """
+
+    def __init__(
+        self,
+        config=None,
+        preprocessing=None,
+        gatekeeper=None,
+        analyzer=None,
+        coder=None,
+        sandbox=None,
+        critic=None,
+    ) -> None:
+        super().__init__("reconstruction", "Photo-to-3D reconstruction pipeline")
+        self.config = config
+        self._preprocessing = preprocessing
+        self._gatekeeper = gatekeeper
+        self._analyzer = analyzer
+        self._coder = coder
+        self._sandbox = sandbox
+        self._critic = critic
+        self._contexts: dict[str, Any] = {}
+        self.register_function("gatekeeper_analyze", self._gatekeeper_analyze)
+        self.register_function("analyzer_decompose", self._analyzer_decompose)
+        self.register_function("modeler_build_scene", self._modeler_build_scene)
+        self.register_function("critic_critique", self._critic_critique)
+
+    # ─── Stage plumbing ────────────────────────────────────────────────
+
+    def _stage(self, name: str):
+        from photo_to_3d.pipeline.stages.analyzer_stage import AnalyzerStage
+        from photo_to_3d.pipeline.stages.coder_stage import CoderStage
+        from photo_to_3d.pipeline.stages.critic_stage import CriticStage
+        from photo_to_3d.pipeline.stages.gatekeeper_stage import GatekeeperStage
+        from photo_to_3d.pipeline.stages.preprocessing_stage import PreprocessingStage
+        from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
+
+        stages = {
+            "preprocessing": (self._preprocessing, PreprocessingStage),
+            "gatekeeper": (self._gatekeeper, GatekeeperStage),
+            "analyzer": (self._analyzer, AnalyzerStage),
+            "coder": (self._coder, CoderStage),
+            "sandbox": (self._sandbox, SandboxStage),
+            "critic": (self._critic, CriticStage),
+        }
+        current, factory = stages[name]
+        if current is None:
+            current = factory()
+            stages[name] = (current, factory)
+            if name == "preprocessing":
+                self._preprocessing = current
+            elif name == "gatekeeper":
+                self._gatekeeper = current
+            elif name == "analyzer":
+                self._analyzer = current
+            elif name == "coder":
+                self._coder = current
+            elif name == "sandbox":
+                self._sandbox = current
+            elif name == "critic":
+                self._critic = current
+        return current
+
+    def _get_context(self, params: dict[str, Any], context: ExecutionContext):
+        from pathlib import Path
+
+        from photo_to_3d.config import AppConfig
+        from photo_to_3d.models.input import ImageInput, PipelineInput
+        from photo_to_3d.pipeline.base import StageContext
+
+        session_id = context.session_id
+        cached = self._contexts.get(session_id)
+        if cached is not None:
+            return cached
+
+        config = self.config or AppConfig.from_env()
+        variables = context.variables
+        output_dir = params.get("output_dir") or variables.get("output_dir")
+        image_paths = params.get("image_paths") or variables.get("image_paths") or []
+        if not image_paths:
+            raise ReconstructionError("image_paths are required for reconstruction")
+
+        images = [ImageInput(path=Path(path)) for path in image_paths]
+        input_data = PipelineInput(
+            session_id=session_id,
+            images=images,
+            object_prompt=params.get("prompt") or variables.get("prompt") or context.user_prompt,
+            reference_dimension_m=params.get(
+                "reference_dimension_m", variables.get("reference_dimension_m")
+            ),
+            reference_axis=params.get("reference_axis", variables.get("reference_axis", "height")),
+            exif_focal_length_mm=params.get("focal_length_mm", variables.get("focal_length_mm")),
+            subject_distance_m=params.get(
+                "subject_distance_m", variables.get("subject_distance_m")
+            ),
+            output_dir=Path(output_dir) if output_dir else None,
+        )
+        paths = config.create_session_paths(session_id, custom_output_dir=input_data.output_dir)
+        paths.ensure_directories()
+        stage_context = StageContext(input=input_data, config=config, paths=paths)
+        self._contexts[session_id] = stage_context
+        return stage_context
+
+    async def _run_stage(self, context, stage_name: str):
+        stage = self._stage(stage_name)
+        context = await stage.execute(context)
+        if context.status.value in {"failed", "rejected", "cancelled"}:
+            raise ReconstructionError(context.error_message or f"{stage_name} failed")
+        return context
+
+    # ─── Function-calling methods ──────────────────────────────────────
+
+    async def _gatekeeper_analyze(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        stage_context = self._get_context(params, context)
+        if not stage_context.metadata.get("normalized_images"):
+            stage_context = await self._run_stage(stage_context, "preprocessing")
+        stage_context = await self._run_stage(stage_context, "gatekeeper")
+        self._contexts[context.session_id] = stage_context
+        return {
+            "passed": True,
+            "gatekeeper": stage_context.metadata.get("gatekeeper", {}),
+            "image_paths": [str(image.path) for image in stage_context.input.images],
+            "contact_sheet_path": stage_context.metadata.get("contact_sheet_path"),
+        }
+
+    async def _analyzer_decompose(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        stage_context = self._get_context(params, context)
+        if params.get("contact_sheet_path"):
+            stage_context.metadata["contact_sheet_path"] = params["contact_sheet_path"]
+        hint = params.get("hint")
+        if hint:
+            stage_context.input.object_prompt = hint
+        if stage_context.decomposition is None:
+            stage_context = await self._run_stage(stage_context, "analyzer")
+        self._contexts[context.session_id] = stage_context
+
+        decomposition = stage_context.decomposition
+        if decomposition is None:
+            raise ReconstructionError("AnalyzerStage produced no decomposition")
+        return {
+            "decomposition": decomposition.model_dump(mode="json"),
+            "decomposition_path": str(stage_context.paths.decomposition_file),
+            "scale": decomposition.scale.model_dump(mode="json"),
+            "family": (
+                decomposition.family.model_dump(mode="json")
+                if decomposition.family is not None
+                else None
+            ),
+        }
+
+    async def _modeler_build_scene(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        from photo_to_3d.models.decomposition import ObjectDecomposition
+
+        stage_context = self._get_context(params, context)
+        payload = params.get("decomposition")
+        if payload:
+            stage_context.decomposition = ObjectDecomposition.model_validate(payload)
+        if stage_context.decomposition is None:
+            raise ReconstructionError("modeler_build_scene requires a decomposition")
+
+        stage_context = await self._run_stage(stage_context, "coder")
+        stage_context = await self._run_stage(stage_context, "sandbox")
+        self._contexts[context.session_id] = stage_context
+        return {
+            "script_path": str(stage_context.paths.script_file),
+            "model_path": str(stage_context.model_path) if stage_context.model_path else None,
+            "blend_path": str(stage_context.blend_path) if stage_context.blend_path else None,
+            "renders": [str(render.path) for render in stage_context.renders],
+            "generated_code": stage_context.generated_code,
+        }
+
+    async def _critic_critique(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        from pathlib import Path
+
+        from photo_to_3d.models.common import ViewType
+        from photo_to_3d.models.decomposition import ObjectDecomposition
+        from photo_to_3d.models.output import RenderArtifact
+
+        stage_context = self._get_context(params, context)
+        payload = params.get("decomposition")
+        if payload:
+            stage_context.decomposition = ObjectDecomposition.model_validate(payload)
+        render_paths = params.get("render_paths") or []
+        if render_paths and not stage_context.renders:
+            stage_context.renders = [
+                RenderArtifact(view_name=ViewType.UNKNOWN, path=Path(path), width=1, height=1)
+                for path in render_paths
+            ]
+        if not stage_context.renders or not stage_context.generated_code:
+            return {
+                "critic_unavailable": True,
+                "reason": "critic_critique requires renders and generated_code",
+            }
+
+        stage_context = await self._run_stage(stage_context, "critic")
+        self._contexts[context.session_id] = stage_context
+        return {
+            "critic_evaluation": stage_context.metadata.get("critic_evaluation"),
+            "critic_score": stage_context.metadata.get("critic_score"),
+            "silhouette_iou": stage_context.metadata.get("silhouette_iou"),
+            "refinement_applied": stage_context.metadata.get("refinement_applied"),
+        }
+
+    def get_system_prompt(self) -> str:
+        return """You are the Reconstruction Agent. You run the photo-to-3D pipeline:
+1. Gatekeeper: check images for reconstruction suitability
+2. Analyzer: decompose images into a parametric object decomposition
+3. Modeler: compile the decomposition deterministically and build it in Blender
+4. Critic: compare renders with the source photos and optionally refine"""
+
+    def get_function_schemas(self) -> list[dict[str, Any]]:
+        return get_schemas_by_category("reconstruction")
+
+
+
+class GenerativeAgent(ToolAgent):
+    """Agent for text-to-parametric generative design."""
+
+    def __init__(self):
+        super().__init__("generative", "Text-to-parametric generative design")
+        self.register_function("planner_plan", self._planner_plan)
+        self.register_function("parametric_modeler_instantiate", self._parametric_modeler_instantiate)
+        self.register_function("layout_arrange", self._layout_arrange)
+
+    async def _planner_plan(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        return {"plan": {}, "steps": []}
+
+    async def _parametric_modeler_instantiate(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        return {"scene_spec": {}}
+
+    async def _layout_arrange(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        return {"scene_spec": {}}
+
+    def get_system_prompt(self) -> str:
+        return """You are the Generative Agent. You handle text-to-parametric design:
+1. Planner: Create execution plan from prompt and constraints
+2. Parametric Modeler: Instantiate parametric families
+3. Layout: Arrange objects using algorithmic layout"""
+
+    def get_function_schemas(self) -> list[dict[str, Any]]:
+        return get_schemas_by_category("generative")
+
+
+class KitbashAgent(ToolAgent):
+    """Agent for asset-based kitbash/assembly pipeline."""
+
+    def __init__(self):
+        super().__init__("kitbash", "Asset-based kitbash/assembly pipeline")
+        self.register_function("retriever_search", self._retriever_search)
+        self.register_function("composer_compose", self._composer_compose)
+        self.register_function("validator_validate", self._validator_validate)
+
+    async def _retriever_search(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        return {"assets": []}
+
+    async def _composer_compose(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        return {"scene_spec": {}}
+
+    async def _validator_validate(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        return {"valid": True, "issues": []}
+
+    def get_system_prompt(self) -> str:
+        return """You are the Kitbash Agent. You handle asset-based assembly:
+1. Retriever: Search asset library with semantic search
+2. Composer: Compose assets into scene layout
+3. Validator: Validate for collisions, bounds, style coherence"""
+
+    def get_function_schemas(self) -> list[dict[str, Any]]:
+        return get_schemas_by_category("kitbash")
+
+
+class ArbitraryGeometryAgent(ToolAgent):
+    """Agent for arbitrary geometry generation (SDF, GN, Code)."""
+
+    def __init__(
+        self,
+        daemon_client: BlenderDaemonClient,
+        llm_client: LLMClient | None = None,
+        code_agent=None,
+        gn_agent=None,
+    ):
+        super().__init__("arbitrary_geometry", "Arbitrary geometry generation")
+        self.daemon = daemon_client
+        self.llm_client = llm_client
+        self.code_agent = code_agent
+        self.gn_agent = gn_agent
+        self.register_function("sdf_agent_generate", self._sdf_agent_generate)
+        self.register_function("gn_agent_generate", self._gn_agent_generate)
+        self.register_function("code_agent_generate", self._code_agent_generate)
+
+    async def _sdf_agent_generate(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        # This would use an LLM to generate SDF code
+        params.get("description", "")
+        # Placeholder SDF for a sphere
+        sdf_code = """
+def sdf(x, y, z):
+    return (x*x + y*y + z*z)**0.5 - 1.0
+"""
+        result = await self.daemon.call("add_sdf_mesh", {
+            "name": f"sdf_{uuid.uuid4().hex[:8]}",
+            "sdf_code": sdf_code,
+            "bounds": {"min": [-2, -2, -2], "max": [2, 2, 2]},
+            "resolution": 64,
+        })
+        return {"object_id": result.get("object_id"), "sdf_code": sdf_code}
+
+    async def _gn_agent_generate(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        from shapeforge.gn_agent import GNAgent
+
+        description = str(params.get("description", "")).strip()
+        node_tree = params.get("node_tree")
+        if not description and node_tree is None:
+            raise ValueError("description or node_tree is required")
+        try:
+            version = int(params.get("version", 1))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("version must be an integer") from exc
+
+        agent = self.gn_agent or GNAgent(
+            llm_client=self.llm_client,
+            daemon_client=self.daemon,
+        )
+        result = await agent.generate(
+            description or "geometry nodes tree",
+            node_tree=node_tree,
+            name=str(params.get("name", "gn_object")),
+            version=version,
+        )
+        return result
+
+    async def _code_agent_generate(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        from pathlib import Path
+
+        from shapeforge.code_agent import CodeAgent
+
+        description = str(params.get("description", "")).strip()
+        python_code = params.get("python_code")
+        if not description and not python_code:
+            raise ValueError("description or python_code is required")
+
+        output_dir = params.get("output_dir") or (
+            Path("out") / "code_sandbox" / f"code_{uuid.uuid4().hex[:8]}"
+        )
+        agent = self.code_agent or CodeAgent(llm_client=self.llm_client)
+        result = await agent.generate(
+            description or "custom geometry",
+            output_dir,
+            python_code=python_code,
+            name=str(params.get("name", "code_mesh")),
+        )
+        return {
+            "success": result.success,
+            "object_id": result.object_id,
+            "glb_path": str(result.glb_path) if result.glb_path else None,
+            "blend_path": str(result.blend_path) if result.blend_path else None,
+            "vertex_count": result.vertex_count,
+            "face_count": result.face_count,
+            "attempts": result.attempts,
+            "error": result.error,
+            "code": result.code,
+            "duration_seconds": result.duration_seconds,
+        }
+
+    def get_system_prompt(self) -> str:
+        return """You are the Arbitrary Geometry Agent. You generate geometry through three sub-pipelines:
+1. SDF/Implicit: Write SDF functions, triangulated via marching cubes
+2. Geometry Nodes: Generate GN node trees, executed natively in Blender
+3. Code Sandbox: Write safe Python/bmesh code, executed in Blender"""
+
+    def get_function_schemas(self) -> list[dict[str, Any]]:
+        return get_schemas_by_category("arbitrary_geometry")
+
+
+# ─── Orchestrator ───────────────────────────────────────────────────────────
+
+
+class Orchestrator:
+    """Main orchestrator that plans, routes, and executes pipelines."""
+
+    def __init__(self, llm_client: LLMClient | None = None):
+        self.llm_client = llm_client
+        self.daemon_client = BlenderDaemonClient()
+        self.agents: dict[str, ToolAgent] = {}
+        self._register_default_agents()
+        self.session_store = SessionStore()
+
+    def _register_default_agents(self) -> None:
+        """Register default tool-agents."""
+        self.agents["blender"] = BlenderAgent(self.daemon_client)
+        self.agents["reconstruction"] = ReconstructionAgent()
+        self.agents["generative"] = GenerativeAgent()
+        self.agents["kitbash"] = KitbashAgent()
+        self.agents["arbitrary_geometry"] = ArbitraryGeometryAgent(
+            self.daemon_client, llm_client=self.llm_client
+        )
+
+    def register_agent(self, agent: ToolAgent) -> None:
+        """Register a custom tool-agent."""
+        self.agents[agent.name] = agent
+
+    def classify_intent(self, prompt: str) -> PipelineBranch:
+        """Classify user intent to determine pipeline branch."""
+        prompt_lower = prompt.lower()
+
+        # Reconstruction keywords
+        if any(kw in prompt_lower for kw in ["photo", "image", "reconstruct", "3d from", "picture"]):
+            return PipelineBranch.RECONSTRUCTION
+
+        # Generative keywords
+        if any(kw in prompt_lower for kw in ["design", "create", "generate", "parametric", "procedural"]):
+            return PipelineBranch.GENERATIVE
+
+        # Kitbash keywords
+        if any(kw in prompt_lower for kw in ["asset", "kitbash", "assemble", "library", "place", "arrange"]):
+            return PipelineBranch.KITBASH
+
+        # Arbitrary geometry keywords
+        if any(kw in prompt_lower for kw in ["sdf", "signed distance", "implicit", "marching cubes"]):
+            return PipelineBranch.SDF
+        if any(kw in prompt_lower for kw in ["geometry nodes", "gn ", "node tree"]):
+            return PipelineBranch.GEOMETRY_NODES
+        if any(kw in prompt_lower for kw in ["bmesh", "python code", "script", "custom mesh"]):
+            return PipelineBranch.CODE_SANDBOX
+
+        # Default to generative for open-ended prompts
+        return PipelineBranch.GENERATIVE
+
+    def create_plan(
+        self,
+        prompt: str,
+        branch: PipelineBranch | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> ExecutionPlan:
+        """Create execution plan from user prompt."""
+        if branch is None:
+            branch = self.classify_intent(prompt)
+
+        session_id = str(uuid.uuid4())[:8]
+        plan = ExecutionPlan(
+            session_id=session_id,
+            user_prompt=prompt,
+            branch=branch,
+            metadata=context or {},
+        )
+
+        # Build plan based on branch
+        if branch == PipelineBranch.RECONSTRUCTION:
+            plan.steps = self._plan_reconstruction(prompt, session_id, context)
+        elif branch == PipelineBranch.GENERATIVE:
+            plan.steps = self._plan_generative(prompt, session_id)
+        elif branch == PipelineBranch.KITBASH:
+            plan.steps = self._plan_kitbash(prompt, session_id)
+        elif branch in (PipelineBranch.SDF, PipelineBranch.GEOMETRY_NODES, PipelineBranch.CODE_SANDBOX):
+            plan.steps = self._plan_arbitrary_geometry(prompt, session_id, branch)
+        else:
+            plan.steps = self._plan_generative(prompt, session_id)
+
+        return plan
+
+    def _plan_reconstruction(
+        self,
+        prompt: str,
+        session_id: str,
+        context: dict[str, Any] | None = None,
+    ) -> list[PipelineStep]:
+        """Plan for reconstruction pipeline."""
+        context = context or {}
+        image_paths = context.get("image_paths", [])
+        output_dir = context.get("output_dir")
+        reference_dimension_m = context.get("reference_dimension_m")
+        reference_axis = context.get("reference_axis", "height")
+
+        gatekeeper_id = f"{session_id}_gatekeeper"
+        analyzer_id = f"{session_id}_analyzer"
+        modeler_id = f"{session_id}_modeler"
+
+        steps = [
+            PipelineStep(
+                id=gatekeeper_id,
+                name="Gatekeeper Analysis",
+                agent="reconstruction",
+                function="gatekeeper_analyze",
+                params={
+                    "image_paths": image_paths,
+                    "prompt": prompt,
+                    "output_dir": output_dir,
+                    "reference_dimension_m": reference_dimension_m,
+                    "reference_axis": reference_axis,
+                },
+            ),
+            PipelineStep(
+                id=analyzer_id,
+                name="Vision Decomposition",
+                agent="reconstruction",
+                function="analyzer_decompose",
+                params={
+                    "image_paths": f"{{{{{gatekeeper_id}.image_paths}}}}",
+                    "hint": prompt,
+                    "output_dir": output_dir,
+                    "reference_dimension_m": reference_dimension_m,
+                    "reference_axis": reference_axis,
+                },
+                depends_on=[gatekeeper_id],
+            ),
+            PipelineStep(
+                id=modeler_id,
+                name="Deterministic Build",
+                agent="reconstruction",
+                function="modeler_build_scene",
+                params={
+                    "decomposition": f"{{{{{analyzer_id}.decomposition}}}}",
+                    "output_dir": output_dir,
+                },
+                depends_on=[analyzer_id],
+            ),
+        ]
+        if context.get("enable_critic"):
+            steps.append(
+                PipelineStep(
+                    id=f"{session_id}_critic",
+                    name="Visual Critic",
+                    agent="reconstruction",
+                    function="critic_critique",
+                    params={
+                        "render_paths": f"{{{{{modeler_id}.renders}}}}",
+                        "reference_paths": image_paths,
+                        "decomposition": f"{{{{{analyzer_id}.decomposition}}}}",
+                        "output_dir": output_dir,
+                    },
+                    depends_on=[modeler_id],
+                )
+            )
+        return steps
+
+    def _plan_generative(self, prompt: str, session_id: str) -> list[PipelineStep]:
+        """Plan for generative pipeline."""
+        steps = [
+            PipelineStep(
+                id=f"{session_id}_planner",
+                name="Execution Planning",
+                agent="generative",
+                function="planner_plan",
+                params={"prompt": prompt, "constraints": {}},
+            ),
+            PipelineStep(
+                id=f"{session_id}_modeler",
+                name="Parametric Instantiation",
+                agent="generative",
+                function="parametric_modeler_instantiate",
+                params={"plan": {}, "families": []},
+                depends_on=[f"{session_id}_planner"],
+            ),
+            PipelineStep(
+                id=f"{session_id}_layout",
+                name="Layout Arrangement",
+                agent="generative",
+                function="layout_arrange",
+                params={"scene_spec": {}, "rules": {}},
+                depends_on=[f"{session_id}_modeler"],
+            ),
+        ]
+        return steps
+
+    def _plan_kitbash(self, prompt: str, session_id: str) -> list[PipelineStep]:
+        """Plan for kitbash pipeline."""
+        steps = [
+            PipelineStep(
+                id=f"{session_id}_retriever",
+                name="Asset Retrieval",
+                agent="kitbash",
+                function="retriever_search",
+                params={"query": prompt, "filters": {}, "limit": 20},
+            ),
+            PipelineStep(
+                id=f"{session_id}_composer",
+                name="Scene Composition",
+                agent="kitbash",
+                function="composer_compose",
+                params={"assets": [], "constraints": {}, "area": {}},
+                depends_on=[f"{session_id}_retriever"],
+            ),
+            PipelineStep(
+                id=f"{session_id}_validator",
+                name="Validation",
+                agent="kitbash",
+                function="validator_validate",
+                params={"scene_spec": {}, "checks": ["collision", "bounds", "style"]},
+                depends_on=[f"{session_id}_composer"],
+            ),
+        ]
+        return steps
+
+    def _plan_arbitrary_geometry(self, prompt: str, session_id: str, branch: PipelineBranch) -> list[PipelineStep]:
+        """Plan for arbitrary geometry pipelines."""
+        if branch == PipelineBranch.SDF:
+            func = "sdf_agent_generate"
+        elif branch == PipelineBranch.GEOMETRY_NODES:
+            func = "gn_agent_generate"
+        else:
+            func = "code_agent_generate"
+
+        steps = [
+            PipelineStep(
+                id=f"{session_id}_geometry",
+                name=f"{branch.value.title()} Generation",
+                agent="arbitrary_geometry",
+                function=func,
+                params={"description": prompt},
+            ),
+        ]
+        return steps
+
+    async def execute_plan(self, plan: ExecutionPlan) -> ExecutionContext:
+        """Execute an execution plan."""
+        context = ExecutionContext(
+            session_id=plan.session_id,
+            user_prompt=plan.user_prompt,
+            branch=plan.branch,
+            variables=dict(plan.metadata),
+        )
+
+        completed: set[str] = set()
+
+        while len(completed) < len(plan.steps):
+            ready_steps = plan.get_ready_steps(completed)
+            if not ready_steps:
+                # Check for failed steps
+                failed = [s for s in plan.steps if s.status == StepStatus.FAILED]
+                if failed:
+                    raise RuntimeError(f"Plan execution failed: {[f'{s.name}: {s.error}' for s in failed]}")
+                break
+
+            # Execute ready steps (could be parallelized)
+            for step in ready_steps:
+                await self._execute_step(step, context)
+                if step.status == StepStatus.COMPLETED:
+                    completed.add(step.id)
+                    context.set_artifact(step.id, step.result)
+                elif step.status == StepStatus.FAILED:
+                    completed.add(step.id)
+                    for pending in plan.steps:
+                        if pending.status == StepStatus.PENDING:
+                            pending.status = StepStatus.SKIPPED
+                    context.metadata["failed_step"] = step.name
+                    context.metadata["error"] = step.error
+                    return context
+
+        return context
+
+    async def _execute_step(self, step: PipelineStep, context: ExecutionContext) -> None:
+        """Execute a single pipeline step."""
+        logger.info(f"Executing step: {step.name} ({step.agent}.{step.function})")
+        step.status = StepStatus.RUNNING
+        step.started_at = datetime.now()
+
+        agent = self.agents.get(step.agent)
+        if not agent:
+            step.status = StepStatus.FAILED
+            step.error = f"Agent not found: {step.agent}"
+            return
+
+        try:
+            # Resolve parameter references from context
+            resolved_params = self._resolve_params(step.params, context)
+            step.result = await agent.execute(step.function, resolved_params, context)
+            step.status = StepStatus.COMPLETED
+        except Exception as e:
+            logger.exception(f"Step {step.name} failed")
+            step.status = StepStatus.FAILED
+            step.error = str(e)
+        finally:
+            step.completed_at = datetime.now()
+
+    def _resolve_params(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        """Resolve parameter references like {{step_id.field}}."""
+
+        def resolve_value(value: Any) -> Any:
+            if isinstance(value, str):
+                # Match {{step_id.field}} pattern
+                matches = re.findall(r'\{\{(\w+)\.(\w+)\}\}', value)
+                for step_id, field in matches:
+                    artifact = context.get_artifact(step_id)
+                    if artifact and isinstance(artifact, dict) and field in artifact:
+                        return artifact[field]
+            elif isinstance(value, dict):
+                return {k: resolve_value(v) for k, v in value.items()}
+            elif isinstance(value, list):
+                return [resolve_value(v) for v in value]
+            return value
+
+        return {k: resolve_value(v) for k, v in params.items()}
+
+    async def run(
+        self,
+        prompt: str,
+        branch: PipelineBranch | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> ExecutionContext:
+        """High-level run: use the LLM router when configured, else a plan."""
+        if self.llm_client is not None and branch is None:
+            return await self.run_with_llm(prompt, context=context)
+        plan = self.create_plan(prompt, branch, context)
+        self.session_store.save_plan(plan)
+        return await self.execute_plan(plan)
+
+    # ─── Function-calling router ────────────────────────────────────────
+
+    def _tool_schemas(self) -> list[dict[str, Any]]:
+        """Collect unique function schemas from all registered agents."""
+        schemas: dict[str, dict[str, Any]] = {}
+        for agent in self.agents.values():
+            for schema in agent.get_function_schemas():
+                name = schema.get("name")
+                if isinstance(name, str) and name not in schemas:
+                    schemas[name] = schema
+        return list(schemas.values())
+
+    def _find_tool_agent(self, function_name: str) -> ToolAgent | None:
+        for agent in self.agents.values():
+            if function_name in agent.functions:
+                return agent
+        return None
+
+    async def _dispatch_tool(
+        self,
+        function_name: str,
+        arguments: dict[str, Any],
+        context: ExecutionContext,
+    ) -> Any:
+        agent = self._find_tool_agent(function_name)
+        if agent is None:
+            raise ToolValidationError(f"Unknown tool: {function_name}")
+        return await agent.execute(function_name, arguments, context)
+
+    @staticmethod
+    def _extract_message(response: dict[str, Any]) -> dict[str, Any]:
+        choices = response.get("choices") or []
+        if not choices:
+            raise LLMError("LLM response contains no choices")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise LLMError("LLM response contains no message")
+        return message
+
+    @staticmethod
+    def _extract_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
+        calls = message.get("tool_calls") or []
+        if not calls and message.get("function_call"):
+            calls = [{
+                "id": "legacy_function_call",
+                "type": "function",
+                "function": message["function_call"],
+            }]
+        return [call for call in calls if isinstance(call, dict)]
+
+    def _router_system_prompt(self, functions: list[dict[str, Any]]) -> str:
+        names = ", ".join(schema["name"] for schema in functions)
+        return (
+            "You are the ShapeForge orchestrator. Use the provided tools to satisfy the "
+            "user's 3D request. Call one or more tools, inspect their results, and iterate. "
+            "Only call tools that are declared. When the task is complete, answer without "
+            f"a tool call. Available tools: {names}."
+        )
+
+    async def run_with_llm(
+        self,
+        prompt: str,
+        *,
+        context: dict[str, Any] | None = None,
+        max_steps: int = 8,
+        max_tool_errors: int = 4,
+    ) -> ExecutionContext:
+        """Run a real function-calling loop with the configured LLM client."""
+        if self.llm_client is None:
+            raise LLMError("No LLM client configured")
+
+        execution = ExecutionContext(
+            session_id=str(uuid.uuid4())[:8],
+            user_prompt=prompt,
+            branch=self.classify_intent(prompt),
+            variables=dict(context or {}),
+        )
+        functions = self._tool_schemas()
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self._router_system_prompt(functions)},
+        ]
+        if context:
+            messages.append({
+                "role": "system",
+                "content": "Session context (JSON): " + json.dumps(context, default=str),
+            })
+        messages.append({"role": "user", "content": prompt})
+
+        for step in range(max_steps):
+            response = await self.llm_client.chat_with_functions(messages, functions)
+            message = self._extract_message(response)
+            tool_calls = self._extract_tool_calls(message)
+            if not tool_calls:
+                execution.metadata["assistant_response"] = message.get("content", "")
+                break
+
+            messages.append({
+                "role": "assistant",
+                "content": message.get("content") or "",
+                "tool_calls": tool_calls,
+            })
+
+            for index, call in enumerate(tool_calls):
+                function = call.get("function") or {}
+                name = str(function.get("name", ""))
+                raw_arguments = function.get("arguments", "{}")
+                call_id = str(call.get("id") or f"call_{step}_{index}")
+                try:
+                    arguments = (
+                        json.loads(raw_arguments)
+                        if isinstance(raw_arguments, str)
+                        else dict(raw_arguments)
+                    )
+                    if not isinstance(arguments, dict):
+                        raise ToolValidationError("tool arguments must be a JSON object")
+                    result = await self._dispatch_tool(name, arguments, execution)
+                    payload: dict[str, Any] = {"ok": True, "result": result}
+                except Exception as exc:
+                    payload = {"ok": False, "error": str(exc)}
+                    execution.metadata.setdefault("tool_errors", []).append({
+                        "tool": name,
+                        "error": str(exc),
+                    })
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": name,
+                    "content": json.dumps(payload, default=str),
+                })
+                execution.set_artifact(f"tool_{step}_{index}_{name}", payload)
+
+                if len(execution.metadata.get("tool_errors", [])) > max_tool_errors:
+                    execution.metadata["tool_retry_limit_reached"] = True
+                    return execution
+        else:
+            execution.metadata["max_steps_reached"] = True
+
+        return execution
+
+    async def aclose(self) -> None:
+        """Release the LLM client's network resources."""
+        if self.llm_client is not None:
+            await self.llm_client.aclose()
+
+
+# ─── Main Entry Point ───────────────────────────────────────────────────────
+
+
+async def main():
+    """Demo entry point."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="ShapeForge Orchestrator")
+    parser.add_argument("prompt", nargs="?", help="User prompt")
+    parser.add_argument("--branch", choices=[b.value for b in PipelineBranch], help="Force pipeline branch")
+    parser.add_argument("--list-sessions", action="store_true", help="List saved sessions")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO)
+
+    orchestrator = Orchestrator()
+
+    if args.list_sessions:
+        sessions = orchestrator.session_store.list_sessions()
+        for s in sessions:
+            print(s)
+        return
+
+    if not args.prompt:
+        parser.print_help()
+        return
+
+    branch = PipelineBranch(args.branch) if args.branch else None
+    context = await orchestrator.run(args.prompt, branch)
+    print(f"Session: {context.session_id}")
+    print(f"Branch: {context.branch.value}")
+    print(f"Artifacts: {list(context.artifacts.keys())}")
+
+
+if __name__ == "__main__":
+    import asyncio
+    asyncio.run(main())
