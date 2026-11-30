@@ -50,6 +50,15 @@ class FakeDaemon:
         if self.fail_first:
             self.fail_first = False
             raise RuntimeError("node type failed in Blender")
+        if method == "add_procedural_material":
+            return {
+                "material": "SF_ProceduralWood",
+                "kind": "wood",
+                "node_count": 8,
+                "node_types": ["ShaderNodeBsdfPrincipled"],
+                "assigned": True,
+                "object_id": params.get("object_name"),
+            }
         return {
             "object_id": params.get("name", "gn_object"),
             "node_group": f"{params.get('name', 'gn_object')}_GN_v{params.get('version', 1)}",
@@ -163,3 +172,32 @@ def test_daemon_compiles_and_reloads_gn_tree(tmp_path):
             await client.stop_daemon()
 
     asyncio.run(scenario())
+
+
+def test_gn_agent_applies_procedural_material():
+    daemon = FakeDaemon()
+    agent = GNAgent(daemon_client=daemon)
+
+    result = asyncio.run(agent.generate(
+        "cube",
+        node_tree=get_tree("cube").to_dict(),
+        name="wood_cube",
+        material="wood",
+    ))
+
+    assert result["success"] is True
+    assert result["material"]["assigned"] is True
+    assert result["material_spec"]["kind"] == "wood"
+    assert daemon.calls[1][0] == "add_procedural_material"
+    assert daemon.calls[1][1]["object_name"] == "wood_cube"
+
+
+def test_gn_agent_rejects_invalid_material():
+    agent = GNAgent(daemon_client=FakeDaemon())
+    result = asyncio.run(agent.generate(
+        "cube",
+        node_tree=get_tree("cube").to_dict(),
+        material="unobtainium",
+    ))
+    assert result["success"] is False
+    assert "unobtainium" in result["error"]

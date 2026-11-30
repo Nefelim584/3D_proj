@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 from shapeforge.llm_clients import LLMClient
+from shapeforge.procedural_materials import ProceduralMaterialError, ProceduralMaterialSpec
 
 logger = logging.getLogger("shapeforge.gn_agent")
 
@@ -70,6 +71,7 @@ class GNAgent:
         node_tree: dict[str, Any] | None = None,
         name: str = "gn_object",
         version: int = 1,
+        material: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         from shapeforge.gn import GNTreeSpec, GNValidationError
 
@@ -77,8 +79,8 @@ class GNAgent:
             try:
                 tree = GNTreeSpec.from_dict(node_tree)
                 tree.version = version
-                return await self._compile(tree, name)
-            except GNValidationError as exc:
+                return await self._compile(tree, name, material=material)
+            except (GNValidationError, ProceduralMaterialError) as exc:
                 return {"success": False, "error": str(exc), "attempts": 1}
 
         if self.llm_client is None:
@@ -99,7 +101,7 @@ class GNAgent:
                 payload = self._extract_json(raw)
                 tree = GNTreeSpec.from_dict(payload)
                 tree.version = version
-                result = await self._compile(tree, name)
+                result = await self._compile(tree, name, material=material)
                 result["attempts"] = attempt
                 return result
             except Exception as exc:
@@ -113,7 +115,12 @@ class GNAgent:
 
         return {"success": False, "error": last_error, "attempts": self.max_attempts}
 
-    async def _compile(self, tree, name: str) -> dict[str, Any]:
+    async def _compile(
+        self,
+        tree,
+        name: str,
+        material: str | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if self.daemon_client is None:
             raise GNGenerationError("daemon_client is required to compile Geometry Nodes")
         result = await self.daemon_client.call(
@@ -124,13 +131,23 @@ class GNAgent:
                 "version": tree.version,
             },
         )
-        return {
+        object_id = result.get("object_id", name)
+        payload = {
             "success": True,
-            "object_id": result.get("object_id", name),
+            "object_id": object_id,
             "node_group": result.get("node_group"),
             "version": result.get("version", tree.version),
             "node_tree": tree.to_dict(),
         }
+        if material is not None:
+            spec = ProceduralMaterialSpec.from_value(material)
+            material_result = await self.daemon_client.call(
+                "add_procedural_material",
+                {"material": spec.to_dict(), "object_name": object_id},
+            )
+            payload["material"] = material_result
+            payload["material_spec"] = spec.to_dict()
+        return payload
 
     @staticmethod
     def _extract_message(response: dict[str, Any]) -> dict[str, Any]:

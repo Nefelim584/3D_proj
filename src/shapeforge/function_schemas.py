@@ -288,6 +288,19 @@ BLENDER_FUNCTIONS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "add_procedural_material": {
+        "name": "add_procedural_material",
+        "description": "Create a procedural wood/bark/stone/grass material and optionally assign it",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "material": {"oneOf": [{"type": "string"}, {"type": "object"}]},
+                "object_name": {"type": "string"},
+            },
+            "required": ["material"],
+            "additionalProperties": False,
+        },
+    },
     "set_material": {
         "name": "set_material",
         "description": "Set material on object",
@@ -585,6 +598,7 @@ ARBITRARY_GEOMETRY_FUNCTIONS: dict[str, dict[str, Any]] = {
                 "node_tree": {"type": "object"},
                 "name": {"type": "string"},
                 "version": {"type": "integer", "minimum": 1},
+                "material": {"oneOf": [{"type": "string"}, {"type": "object"}]},
             },
             "required": [],
             "additionalProperties": False,

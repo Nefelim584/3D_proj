@@ -680,6 +680,51 @@ def transform_op(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@register_method("add_procedural_material")
+def add_procedural_material(params: dict[str, Any]) -> dict[str, Any]:
+    """Create a procedural wood/bark/stone/grass material and optionally assign it."""
+    from shapeforge.blender.procedural_material import (
+        assign_material,
+        create_procedural_material,
+        material_node_types,
+    )
+    from shapeforge.procedural_materials import ProceduralMaterialError, ProceduralMaterialSpec
+
+    value = params.get("material")
+    if value is None:
+        raise JsonRpcError(INVALID_PARAMETER, "material is required")
+    try:
+        spec = ProceduralMaterialSpec.from_value(value)
+    except ProceduralMaterialError as exc:
+        raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
+    try:
+        material = create_procedural_material(spec)
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Failed to build material: {exc}") from exc
+
+    object_name = params.get("object_name")
+    assigned = False
+    if object_name:
+        obj = _ensure_object(str(object_name))
+        try:
+            assign_material(obj, material)
+        except Exception as exc:
+            bpy.data.materials.remove(material, do_unlink=True)
+            raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
+        assigned = True
+
+    node_types = material_node_types(material)
+    return {
+        "material": material.name,
+        "kind": spec.kind,
+        "version": spec.version,
+        "node_count": len(node_types),
+        "node_types": node_types,
+        "assigned": assigned,
+        "object_id": object_name,
+    }
+
+
 @register_method("set_material")
 def set_material(params: dict[str, Any]) -> dict[str, Any]:
     """Set material on object."""

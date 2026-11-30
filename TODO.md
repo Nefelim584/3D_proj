@@ -9,12 +9,12 @@
 
 ## Current State
 
-- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests, `GenerativeAgent` runs planner → modeler → layout → render, `KitbashAgent` runs retrieval → composition → validation → render, and `SDFAgent` generates/templates, validates, compiles, and builds meshes (fake-daemon unit tests + real Blender tests). LLM tool routing works against the local model. Existing suite: **491 passed, 2 skipped** (`pytest -q --no-cov`, 2026-11-30).
-- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`) are tracked and compile. The daemon/SDF/reconstruction/router/GN/code/generative/kitbash paths are wired internally; the orchestrator is still **not exported** through `shapeforge.__init__` or the CLI.
-- The daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative pipeline, kitbash pipeline, and LLM adapters are covered by unit tests and Blender integration tests; session/checkpoint coverage is still thin. Generative and kitbash renderers require the caller to start the daemon.
+- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests, `GenerativeAgent` runs planner → modeler → layout → render, `KitbashAgent` runs retrieval → composition → validation → render, `SDFAgent` generates/templates, validates, compiles, and builds meshes, and `GNAgent` optionally applies procedural materials (fake-daemon unit tests + real Blender tests). LLM tool routing works against the local model. Existing suite: **509 passed, 2 skipped** (`pytest -q --no-cov`, 2026-11-30); the default coverage gate now passes at **70.6%**.
+- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `procedural_materials.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`, `blender/procedural_material.py`) are tracked and compile. The daemon/SDF/reconstruction/router/GN/code/generative/kitbash paths are wired internally; the orchestrator is still **not exported** through `shapeforge.__init__` or the CLI.
+- The daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative pipeline, kitbash pipeline, session store, and LLM adapters are covered by unit tests and Blender integration tests. Automatic checkpointing from `execute_plan()` and resume remain open; generative and kitbash renderers require the caller to start the daemon.
 - `BlenderDaemonClient` has a bounded request queue, concurrent callers, a health watchdog, and auto-restart; only the >1h soak gate remains. `add_primitive` no longer double-links the operator-created object; `import_asset` preserves the requested transform when parenting imported meshes.
-- `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `orchestrator.py`, and `function_schemas.py` pass `ruff` and `mypy`; repo-wide checks still report pre-existing errors in other WIP modules (`structures/primitives.py`, `geometry.py`, `imaging/silhouette.py`): **47 ruff errors, 65 mypy errors in 8 files**.
-- `pytest -q` with the configured coverage gate fails at **67.4%** (uncovered `sdf.py`, `sdf_agent.py`, `sdf_examples.py`, `text_to_scene_prompts.py`, `session.py`); `--no-cov` is the current verification path.
+- `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `procedural_materials.py`, `gn_agent.py`, `orchestrator.py`, and `function_schemas.py` pass `ruff` and `mypy`; repo-wide checks still report pre-existing errors in other WIP modules (`structures/primitives.py`, `geometry.py`, `imaging/silhouette.py`): **47 ruff errors, 56 mypy errors in 7 files**.
+- The configured coverage gate passes: **70.6%** (`pytest -q`); the largest remaining gaps are `sdf_examples.py`, `text_to_scene_prompts.py`, and CLI/report modules.
 
 ---
 
@@ -82,7 +82,7 @@
 
 - [~] **0.1 Blender Daemon** — long-lived Blender process с JSON-RPC/gRPC интерфейсом
   - [x] JSON-RPC 2.0 server over stdio with request loop and structured errors (`blender/daemon.py`).
-  - [x] 18 methods: `add_primitive`, `add_family`, `import_asset`, `add_custom_mesh`, `add_sdf_mesh`, `add_geometry_nodes`, `reload_geometry_nodes`, `add_code_mesh`, `boolean`, `bevel`, `transform`, `set_material`, `set_camera`, `set_lighting`, `render`, `export`, `health_check`, `clear_scene`.
+  - [x] 19 methods: `add_primitive`, `add_family`, `import_asset`, `add_custom_mesh`, `add_sdf_mesh`, `add_geometry_nodes`, `reload_geometry_nodes`, `add_code_mesh`, `boolean`, `bevel`, `transform`, `add_procedural_material`, `set_material`, `set_camera`, `set_lighting`, `render`, `export`, `health_check`, `clear_scene`.
   - [x] `add_family` builds any registry structure through `shapeforge.core.create` and `Builder`.
   - [x] `BlenderDaemonClient` starts Blender, performs JSON-RPC request/response matching, enforces per-call timeouts, drains stderr, and shuts the process down cleanly.
   - [x] Bounded request queue, concurrent callers, per-call timeouts, and response matching.
@@ -90,7 +90,7 @@
   - [x] Fake-daemon tests cover concurrency, late responses, and crash recovery; Blender smoke test covers the real daemon.
   - [~] 5-second soak passed; the required >1 hour soak has not been run yet (`PHOTO3D_SOAK_SECONDS=3600`).
 - [~] **0.2 Function Calling Schema** — единая OpenAPI/JSON Schema для всех tool-агентов
-  - [x] 32 schemas across 5 categories (`blender` 18, `reconstruction` 4, `generative` 4, `kitbash` 3, `arbitrary_geometry` 3) and `export_openapi()`.
+  - [x] 33 schemas across 5 categories (`blender` 19, `reconstruction` 4, `generative` 4, `kitbash` 3, `arbitrary_geometry` 3) and `export_openapi()`.
   - [x] Runtime validation through `ToolAgent.execute` and `tool_validation.py`.
   - [ ] No contract test that every daemon method matches its schema.
 - [~] **0.3 Orchestrator Core** — planner + router, DAG execution, context management
@@ -102,6 +102,7 @@
   - [ ] `ExecutionPlan` generation stays template-based; no LLM-produced DAG, retries, parallel execution, or resume from checkpoint.
 - [~] **0.4 Session/Context Store** — JSON файлы + in-memory, checkpointing
   - [x] JSON store with LRU cache, atomic writes, plan/context save/load, checkpoints, session listing and cleanup.
+  - [x] Store/checkpoint/corruption/cleanup coverage in `tests/test_session.py`.
   - [ ] `execute_plan()` does not call `checkpoint()` automatically; resume path is untested.
 
 ---
@@ -209,8 +210,13 @@
 - [x] 5.1 **GN Node Schema** — `GNTreeSpec` validates interface, node ids/types, socket names, links, acyclicity, output node, and version.
 - [x] 5.2 **GN Agent** — `GNAgent` prompts the LLM for JSON, validates it, compiles it, and repairs errors for up to 3 attempts.
 - [x] 5.3 **GN Compiler** — `build_geometry_nodes_tree` creates interface sockets, nodes, properties, defaults, and links; invalid properties/links raise typed errors instead of being skipped.
-- [~] 5.4 **GN Library** — validated `cube`, `scatter`, `brick`, `deform`, and `subdivide` templates. Material-specific procedural wood shader groups are not implemented yet.
-- [x] 5.5 **Versioning** — specs carry a version; `reload_geometry_nodes` swaps an object's node group in place and removes the old group when unused.
+- [x] 5.4 **GN Library** — validated `cube`, `scatter`, `brick`, `deform`, and `subdivide` templates.
+  - [x] `procedural_materials.py` defines versioned, validated wood/bark/stone/grass specs (colors, roughness, scale, detail, distortion, bump, seed).
+  - [x] `blender/procedural_material.py` builds Principled + Texture Coordinate/Mapping + Wave/Noise/Voronoi + ColorRamp + Bump node trees.
+  - [x] Daemon `add_procedural_material` creates and optionally assigns a material, returning node types; `GNAgent` accepts `material` and assigns it after `add_geometry_nodes`.
+  - [x] Tests: spec/validation unit tests, fake-daemon GN material test, real-Blender test for all four materials plus a rendered wooden cube; `gn_agent_generate` schema carries `material`.
+- [x] 5.5 **Versioning** — specs carry a version; `reload_geometry_nodes` swaps an object's node group in place and removes the old group when unused; material specs store `version` in a custom property.
+- [ ] Material caching/deduplication and per-instance variation are not implemented; every call creates a new Blender material.
 
 ---
 
@@ -291,7 +297,7 @@
 | Asset retrieval | JSON catalog + sidecar metadata + field-weighted lexical search + MMR; content-hash versions | add ChromaDB/embedding backend when an embedding provider exists; auto-extract GLB metadata |
 | Asset import | daemon `import_asset` for GLB/GLTF/OBJ/FBX/STL under a named root; renderer dispatch; transform preserved | asset cache, TOML `type = "asset"`, bbox/anchor extraction |
 | SDF Representation | capability sandbox (`sdf_safety.py`): strict AST subset, stripped imports, empty builtins, math facade, size/pow limits; in-process, not OS-isolated | add a subprocess/wall-clock sandbox if untrusted multi-tenant execution is required |
-| GN Node Format | Formal `GNTreeSpec` + validator + compiler + library + versioned reload; no material shader groups | add procedural wood/material node groups |
+| GN Node Format | Formal `GNTreeSpec` + validator + compiler + library + versioned reload; procedural wood/bark/stone/grass materials via `add_procedural_material` | add material cache/dedupe and per-instance variation |
 | Sandbox Isolation | Isolated Blender subprocess with AST whitelist, timeout, restricted builtins, and output limits; daemon `add_code_mesh` remains in-process but validated | route or disable the in-process `add_code_mesh` endpoint |
 | State Persistence | JSON files + cache + checkpoints; executor does not checkpoint | call checkpoint from executor; add resume test |
 
@@ -304,7 +310,7 @@
 - [x] Kitbash pipeline работает end-to-end — GLB export → scan/sidecar metadata → MMR retrieval → composition → validation → `import_asset` → render (`tests/test_kitbash_e2e_blender.py`); retrieval is lexical, not ChromaDB.
 - [~] LLM planner для генеративной ветки — strict JSON, validation, and 3-attempt repair covered with a scripted client; no golden-prompt suite or local-model planning run.
 - [x] SDF pipeline генерирует валидные меши для screw thread, gyroid, lattice — capability sandbox, template/LLM agent, and real-daemon meshes at resolution 24 (`tests/test_sdf_examples_e2e_blender.py`); all 12 examples validate/compile.
-- [~] GN pipeline строит brick / scattering / deformation — schema, compiler, agent, and library templates are wired and Blender-tested; material-specific procedural wood shader groups are still missing.
+- [x] GN pipeline строит brick / scattering / deformation — schema, compiler, agent, library templates, and procedural wood/bark/stone/grass materials are wired and Blender-tested (`tests/test_gn_material_e2e_blender.py`); per-instance material variation remains open.
 - [x] Code sandbox исполняет bmesh код безопасно — AST whitelist + isolated Blender subprocess + limits; tested with cube, boolean, curve, timeout, and forbidden code.
 - [x] Reconstruction pipeline работает end-to-end через новый интерфейс — scripted vision + real Blender test (`tests/test_reconstruction_e2e_blender.py`); real VLM/CLI wiring still pending.
 - [x] Все существующие тесты проходят — 491 passed, 2 skipped (`pytest -q --no-cov`, 2026-11-30); daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative, and kitbash pipelines have unit/Blender coverage.

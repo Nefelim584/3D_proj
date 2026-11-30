@@ -105,7 +105,7 @@
 | RoofTile | ✅ | Overlapping tile array |
 | FenceProcedural | ✅ | Posts + rails + pickets |
 | Boolean Operations | ❌ | Blender modifier integration (deferred) |
-| Procedural Wood/Bark/Stone/Grass materials | ❌ | Shader node trees (deferred) |
+| Procedural Wood/Bark/Stone/Grass materials | ✅ | `procedural_materials.py` + daemon `add_procedural_material` + GN material assignment |
 | Per-instance material variation | ❌ | Random seed propagation (deferred) |
 
 **Verification:** `pytest -q tests/test_structures.py` + manual `shapeforge build --render`

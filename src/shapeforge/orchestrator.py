@@ -99,7 +99,8 @@ class BlenderAgent(ToolAgent):
         # Register all Blender functions
         for fname in [
             "add_primitive", "add_family", "import_asset", "add_custom_mesh", "add_sdf_mesh", "add_geometry_nodes",
-            "reload_geometry_nodes", "add_code_mesh", "boolean", "bevel", "transform", "set_material",
+            "reload_geometry_nodes", "add_code_mesh", "boolean", "bevel", "transform",
+            "add_procedural_material", "set_material",
             "set_camera", "set_lighting", "render", "export", "health_check", "clear_scene"
         ]:
             self.register_function(fname, self._make_daemon_call(fname))
@@ -575,6 +576,7 @@ class ArbitraryGeometryAgent(ToolAgent):
             node_tree=node_tree,
             name=str(params.get("name", "gn_object")),
             version=version,
+            material=params.get("material"),
         )
         return result
 
