@@ -1,34 +1,83 @@
 """SDF Agent for ShapeForge.
 
-Generates SDF code from natural language prompts, validates the code,
-and compiles it for execution in the Blender daemon.
+Generates SDF source from natural language, validates it against the capability
+sandbox, compiles it, and optionally builds a mesh through the Blender daemon.
 """
 
 from __future__ import annotations
 
-import ast
+import json
 import logging
-from dataclasses import dataclass, field
+import re
 from typing import Any
 
 from shapeforge.function_schemas import get_schemas_by_category
+from shapeforge.llm_clients import LLMClient
 from shapeforge.orchestrator import ExecutionContext, ToolAgent
-from shapeforge.sdf import get_operations, get_primitives, get_transforms
+from shapeforge.sdf import (
+    generate_sdf_code,
+    get_operations,
+    get_primitives,
+    get_transforms,
+)
+from shapeforge.sdf_safety import (
+    SDFSecurityError,
+    SDFValidation,
+    compile_sdf_code,
+    evaluate_sdf,
+    validate_sdf_code,
+)
 
 logger = logging.getLogger("shapeforge.sdf_agent")
 
+SDFValidationResult = SDFValidation
+TEST_POINTS = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
 
-# ─── SDF Agent ──────────────────────────────────────────────────────────────
+
+class SDFAgentError(RuntimeError):
+    """The agent could not produce a valid SDF."""
+
+
+SYSTEM_PROMPT = """You write Signed Distance Functions (SDFs) for ShapeForge.
+Return ONLY Python source, no markdown and no explanations.
+
+Preferred output: module-level composition ending in a callable named sdf.
+
+    sdf = union(sphere(1.0), translate(box((0.5, 0.5, 0.5)), 1.5, 0, 0))
+
+A function is also accepted:
+
+    def sdf(x, y, z):
+        return sqrt(x * x + y * y + z * z) - 1.0
+
+Rules:
+1. Only whitelisted names are callable: SDF primitives/operations/transforms and
+   min, max, abs, round, pow, float, int, plus math functions through the math facade.
+2. Attribute access is limited to math.sin/cos/... and math.pi/e/tau.
+3. Imports are optional and ignored at runtime; only "import math" and
+   "from shapeforge.sdf import ..." are accepted.
+4. No loops, comprehensions, lambdas, classes, try/except, with, global, del, or
+   attribute access other than the math facade.
+5. if-statements and conditional expressions are allowed.
+6. Pow exponents must be constant with |value| <= 32.
+7. The source must define a callable named sdf and stay under 20 KB / 1000 AST nodes.
+8. Use metric units; the caller supplies marching-cubes bounds.
+"""
 
 
 class SDFAgent(ToolAgent):
-    """Agent for generating and validating SDF functions."""
+    """Agent for generating, validating, compiling, and building SDF geometry."""
 
-    def __init__(self, daemon_client=None):
-        super().__init__("sdf_agent", "SDF function generation and validation")
+    def __init__(
+        self,
+        llm_client: LLMClient | None = None,
+        daemon_client: Any = None,
+        max_attempts: int = 3,
+    ) -> None:
+        super().__init__("sdf_agent", "SDF function generation, validation, and compilation")
+        self.llm_client = llm_client
         self.daemon_client = daemon_client
-
-        # Register functions
+        self.max_attempts = max_attempts
         self.register_function("generate_sdf", self._generate_sdf)
         self.register_function("validate_sdf", self._validate_sdf)
         self.register_function("compile_sdf", self._compile_sdf)
@@ -37,377 +86,370 @@ class SDFAgent(ToolAgent):
         self.register_function("list_transforms", self._list_transforms)
 
     def get_system_prompt(self) -> str:
-        primitives = get_primitives()
-        operations = get_operations()
-        transforms = get_transforms()
-
-        prim_names = ", ".join(primitives.keys())
-        op_names = ", ".join(operations.keys())
-        trans_names = ", ".join(transforms.keys())
-
-        return f"""You are the SDF Agent. You generate Signed Distance Functions (SDFs) for 3D geometry.
-
-Available primitives: {prim_names}
-Available operations: {op_names}
-Available transforms: {trans_names}
-
-Your task: Given a natural language description, generate Python code that defines an SDF function with signature:
-    def sdf(x: float, y: float, z: float) -> float:
-
-The SDF should return the signed distance to the surface (negative inside, positive outside, zero on surface).
-
-Rules:
-1. Only use whitelisted math functions: sin, cos, tan, sqrt, floor, ceil, fmod, pi, tau, min, max, abs, pow, round
-2. Use the provided primitives, operations, and transforms by importing from shapeforge.sdf
-3. Compose complex shapes by combining primitives with operations and transforms
-4. The final code must define a variable named 'sdf' that is callable as sdf(x, y, z)
-5. Do not use loops, conditionals, or complex control flow - keep it as a pure distance function
-6. Do not import modules other than math and shapeforge.sdf
-
-Example output:
-```python
-from shapeforge.sdf import sphere, box, union, translate, rotate_z
-import math
-
-# A twisted union of sphere and box
-sdf = union(
-    sphere(1.0),
-    translate(rotate_z(box((0.5, 0.5, 0.5)), math.pi/4), 1.5, 0, 0)
-)
-```"""
+        primitives = ", ".join(get_primitives())
+        operations = ", ".join(get_operations())
+        transforms = ", ".join(get_transforms())
+        return (
+            SYSTEM_PROMPT
+            + f"\nPrimitives: {primitives}\nOperations: {operations}\nTransforms: {transforms}"
+        )
 
     def get_function_schemas(self) -> list[dict[str, Any]]:
         return get_schemas_by_category("arbitrary_geometry")
 
-    # ─── Function Implementations ──────────────────────────────────────────
+    # ─── Public generation API ─────────────────────────────────────────
+
+    async def generate(
+        self,
+        description: str,
+        *,
+        sdf_code: str | None = None,
+        primitives: list[str] | None = None,
+        operations: list[str] | None = None,
+        name: str = "sdf_object",
+        bounds: dict[str, Any] | None = None,
+        resolution: int = 64,
+        transform: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Generate/validate/compile/build an SDF and return a JSON-ready result."""
+        description = str(description or "").strip()
+        if sdf_code:
+            return await self._finalize(
+                sdf_code,
+                name=name,
+                bounds=bounds or self._default_bounds(description),
+                resolution=resolution,
+                transform=transform,
+                attempts=1,
+            )
+        if self.llm_client is not None:
+            return await self._generate_with_llm(
+                description,
+                primitives=primitives or [],
+                operations=operations or [],
+                name=name,
+                bounds=bounds,
+                resolution=resolution,
+                transform=transform,
+            )
+        code, suggested_bounds = self._template(description)
+        return await self._finalize(
+            code,
+            name=name,
+            bounds=bounds or suggested_bounds,
+            resolution=resolution,
+            transform=transform,
+            attempts=1,
+        )
+
+    async def _generate_with_llm(
+        self,
+        description: str,
+        *,
+        primitives: list[str],
+        operations: list[str],
+        name: str,
+        bounds: dict[str, Any] | None,
+        resolution: int,
+        transform: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        request = description or "a simple signed distance shape"
+        hints = []
+        if primitives:
+            hints.append("Prefer primitives: " + ", ".join(primitives))
+        if operations:
+            hints.append("Prefer operations: " + ", ".join(operations))
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.get_system_prompt()},
+            {"role": "user", "content": request + ("\n" + "\n".join(hints) if hints else "")},
+        ]
+        last_error = "no attempt was made"
+        code = ""
+        for attempt in range(1, self.max_attempts + 1):
+            assert self.llm_client is not None
+            response = await self.llm_client.chat_with_functions(messages, [], None)
+            message = _response_message(response)
+            raw = str(message.get("content", ""))
+            code = _extract_code(raw)
+            result = await self._finalize(
+                code,
+                name=name,
+                bounds=bounds or self._default_bounds(description),
+                resolution=resolution,
+                transform=transform,
+                attempts=attempt,
+            )
+            if result["success"]:
+                return result
+            last_error = str(result.get("error") or "invalid SDF")
+            logger.warning("SDF attempt %s failed: %s", attempt, last_error)
+            messages.append({"role": "assistant", "content": raw})
+            messages.append({
+                "role": "user",
+                "content": f"The SDF failed validation: {last_error}\nReturn corrected Python source only.",
+            })
+        return {
+            "success": False,
+            "sdf_code": code,
+            "error": f"SDF generation failed after {self.max_attempts} attempts: {last_error}",
+            "attempts": self.max_attempts,
+            "validation": validate_sdf_code(code).to_dict(),
+        }
+
+    async def _finalize(
+        self,
+        code: str,
+        *,
+        name: str,
+        bounds: dict[str, Any] | None,
+        resolution: int,
+        transform: dict[str, Any] | None,
+        attempts: int,
+    ) -> dict[str, Any]:
+        validation = validate_sdf_code(code)
+        if not validation.valid:
+            return {
+                "success": False,
+                "sdf_code": code,
+                "error": validation.error,
+                "attempts": attempts,
+                "validation": validation.to_dict(),
+                "object_id": None,
+            }
+        try:
+            compiled = compile_sdf_code(code)
+        except SDFSecurityError as exc:
+            return {
+                "success": False,
+                "sdf_code": code,
+                "error": str(exc),
+                "attempts": attempts,
+                "validation": validation.to_dict(),
+                "object_id": None,
+            }
+
+        test_results = evaluate_sdf(compiled, TEST_POINTS)
+        numeric = sum(1 for value in test_results.values() if isinstance(value, float))
+        result: dict[str, Any] = {
+            "success": True,
+            "sdf_code": code,
+            "attempts": attempts,
+            "validation": validation.to_dict(),
+            "test_results": test_results,
+            "evaluated_points": numeric,
+            "object_id": None,
+            "vertex_count": None,
+            "face_count": None,
+        }
+        if self.daemon_client is not None:
+            normalized_bounds = self._normalize_bounds(bounds)
+            try:
+                resolution_value = int(resolution)
+            except (TypeError, ValueError) as exc:
+                return {
+                    **result,
+                    "success": False,
+                    "error": f"resolution must be an integer: {exc}",
+                }
+            if resolution_value < 1 or resolution_value > 256:
+                return {
+                    **result,
+                    "success": False,
+                    "error": "resolution must be between 1 and 256",
+                }
+            params: dict[str, Any] = {
+                "name": _safe_name(name),
+                "sdf_code": code,
+                "bounds": normalized_bounds,
+                "resolution": resolution_value,
+                "adaptive": True,
+                "compute_normals": True,
+            }
+            if transform:
+                params["transform"] = transform
+            try:
+                built = await self.daemon_client.call("add_sdf_mesh", params)
+            except Exception as exc:
+                return {**result, "success": False, "error": f"add_sdf_mesh failed: {exc}"}
+            result.update({
+                "object_id": built.get("object_id"),
+                "vertex_count": built.get("vertex_count"),
+                "face_count": built.get("face_count"),
+                "bounds": normalized_bounds,
+            })
+        return result
+
+    # ─── Tool functions ────────────────────────────────────────────────
 
     async def _generate_sdf(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        """Generate SDF code from description."""
-        description = params.get("description", "")
-        primitives = params.get("primitives", [])
-        operations = params.get("operations", [])
-
-        # This would typically call an LLM to generate the code
-        # For now, we provide a template-based generation
-        code = self._generate_sdf_from_description(description, primitives, operations)
-
-        # Validate the generated code
-        validation = self._validate_sdf_code(code)
-
-        return {
-            "sdf_code": code,
-            "validation": validation,
-            "description": description,
-        }
+        description = str(params.get("description") or context.user_prompt or "").strip()
+        if not description and not params.get("sdf_code"):
+            raise SDFAgentError("description or sdf_code is required")
+        return await self.generate(
+            description,
+            sdf_code=params.get("sdf_code"),
+            primitives=params.get("primitives") or [],
+            operations=params.get("operations") or [],
+            name=str(params.get("name") or "sdf_object"),
+            bounds=params.get("bounds"),
+            resolution=params.get("resolution", 64),
+            transform=params.get("transform"),
+        )
 
     async def _validate_sdf(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        """Validate SDF code."""
-        code = params.get("sdf_code", "")
-        return self._validate_sdf_code(code)
+        code = str(params.get("sdf_code") or "")
+        return validate_sdf_code(code).to_dict()
 
     async def _compile_sdf(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        """Compile SDF code for execution."""
-        code = params.get("sdf_code", "")
-        validation = self._validate_sdf_code(code)
-
-        if not validation["valid"]:
-            return {"success": False, "error": validation["error"], "details": validation["details"]}
-
-        # Compile and test
-        try:
-            compiled = self._compile_sdf_code(code)
-            # Test evaluation at a few points
-            test_points = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (0.5, 0.5, 0.5)]
-            results = {}
-            for pt in test_points:
-                try:
-                    results[str(pt)] = compiled(*pt)
-                except Exception as e:
-                    results[str(pt)] = f"Error: {e}"
-
+        code = str(params.get("sdf_code") or "")
+        validation = validate_sdf_code(code)
+        if not validation.valid:
             return {
-                "success": True,
-                "compiled": True,
-                "test_results": results,
+                "success": False,
+                "compiled": False,
+                "error": validation.error,
+                "validation": validation.to_dict(),
             }
-        except Exception as e:
-            return {"success": False, "error": str(e)}
+        try:
+            compiled = compile_sdf_code(code)
+        except SDFSecurityError as exc:
+            return {
+                "success": False,
+                "compiled": False,
+                "error": str(exc),
+                "validation": validation.to_dict(),
+            }
+        return {
+            "success": True,
+            "compiled": True,
+            "test_results": evaluate_sdf(compiled, TEST_POINTS),
+            "validation": validation.to_dict(),
+        }
 
     async def _list_primitives(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        """List available SDF primitives."""
-        return {"primitives": get_primitives()}
+        return {
+            "primitives": {
+                name: {"description": info.description, "parameters": info.parameters}
+                for name, info in get_primitives().items()
+            }
+        }
 
     async def _list_operations(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        """List available SDF operations."""
-        return {"operations": get_operations()}
+        return {
+            "operations": {
+                name: {"description": info.description, "parameters": info.parameters}
+                for name, info in get_operations().items()
+            }
+        }
 
     async def _list_transforms(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        """List available SDF transforms."""
-        return {"transforms": get_transforms()}
-
-    # ─── Code Generation Helpers ────────────────────────────────────────────
-
-    def _generate_sdf_from_description(
-        self, description: str, primitives: list[str], operations: list[str]
-    ) -> str:
-        """Generate SDF code from description (template-based fallback)."""
-        desc_lower = description.lower()
-
-        # Template-based generation for common patterns
-        if "screw" in desc_lower or "thread" in desc_lower:
-            return self._generate_screw_thread_sdf()
-        elif "gyroid" in desc_lower:
-            return self._generate_gyroid_sdf()
-        elif "lattice" in desc_lower:
-            return self._generate_lattice_sdf()
-        elif "spiral" in desc_lower or "helix" in desc_lower:
-            return self._generate_spiral_sdf()
-        elif "organic" in desc_lower or "blob" in desc_lower:
-            return self._generate_organic_sdf()
-        else:
-            # Default: simple sphere
-            return self._generate_default_sdf()
-
-    def _generate_default_sdf(self) -> str:
-        return """from shapeforge.sdf import sphere
-import math
-
-# Default: unit sphere
-sdf = sphere(1.0)"""
-
-    def _generate_screw_thread_sdf(self) -> str:
-        return """from shapeforge.sdf import screw_thread
-import math
-
-# Screw thread: pitch=1.0, radius=1.0, height=5.0
-sdf = screw_thread(pitch=1.0, radius=1.0, height=5.0, threads=5)"""
-
-    def _generate_gyroid_sdf(self) -> str:
-        return """from shapeforge.sdf import gyroid
-import math
-
-# Gyroid minimal surface
-sdf = gyroid(thickness=0.1)"""
-
-    def _generate_lattice_sdf(self) -> str:
-        return """from shapeforge.sdf import lattice
-import math
-
-# Cubic lattice
-sdf = lattice(spacing=1.0, radius=0.1)"""
-
-    def _generate_spiral_sdf(self) -> str:
-        return """from shapeforge.sdf import spiral
-import math
-
-# Spiral tube
-sdf = spiral(turns=3.0, radius=1.0, tube_radius=0.1)"""
-
-    def _generate_organic_sdf(self) -> str:
-        return """from shapeforge.sdf import sphere, smooth_union, translate
-import math
-
-# Organic blob: smooth union of spheres
-s1 = sphere(1.0)
-s2 = translate(sphere(0.7), 0.8, 0, 0)
-s3 = translate(sphere(0.5), -0.5, 0.6, 0)
-sdf = smooth_union(smooth_union(s1, s2, 0.3), s3, 0.3)"""
-
-    # ─── Validation ──────────────────────────────────────────────────────────
-
-    # Whitelisted names for SDF code
-    WHITELISTED_NAMES = {
-        # math module
-        "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
-        "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
-        "sqrt", "floor", "ceil", "fmod", "fabs",
-        "pi", "e", "tau", "inf", "nan",
-        "pow", "exp", "log", "log10", "log2",
-        "degrees", "radians",
-        "hypot", "dist",
-        # Built-ins
-        "min", "max", "abs", "round", "pow",
-        # shapeforge.sdf functions
-        "sphere", "box", "cylinder", "cone", "torus", "plane",
-        "hex_prism", "capsule", "ellipsoid",
-        "gyroid", "schwarz_p", "schwarz_d",
-        "lattice", "diamond_lattice", "screw_thread", "spiral",
-        "union", "difference", "intersection",
-        "smooth_union", "smooth_difference", "smooth_intersection",
-        "translate", "scale", "uniform_scale",
-        "rotate_x", "rotate_y", "rotate_z",
-        "twist", "bend",
-        "repeat", "mirror", "shell", "offset", "onion",
-        "displace", "noise_distort",
-        "blend", "morph",
-    }
-
-    FORBIDDEN_NODES = (
-        ast.Import, ast.ImportFrom,  # imports (only allowed at top level)
-        ast.For, ast.While, ast.AsyncFor, ast.AsyncWith,  # loops
-        ast.If, ast.IfExp,  # conditionals (except ternary in expressions)
-        ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda,  # function definitions
-        ast.ClassDef,  # class definitions
-        ast.Try, ast.ExceptHandler, ast.Raise,  # exception handling
-        ast.With, ast.AsyncWith,  # context managers
-        ast.Match,  # pattern matching
-        ast.Global, ast.Nonlocal,  # variable scope
-        ast.Delete,  # del statements
-        ast.Assert,  # assert
-        ast.Yield, ast.YieldFrom,  # generators
-        ast.Await,  # await
-    )
-
-    def _validate_sdf_code(self, code: str) -> dict[str, Any]:
-        """Validate SDF Python code for safety and correctness."""
-        errors = []
-        warnings = []
-
-        if not code or not code.strip():
-            return {"valid": False, "error": "Empty code", "details": [], "warnings": []}
-
-        try:
-            tree = ast.parse(code)
-        except SyntaxError as e:
-            return {"valid": False, "error": f"Syntax error: {e}", "details": [], "warnings": []}
-
-        # Check for forbidden constructs
-        for node in ast.walk(tree):
-            if isinstance(node, self.FORBIDDEN_NODES):
-                # Allow imports only at module level (first statements)
-                if isinstance(node, (ast.Import, ast.ImportFrom)):
-                    # Check if it's at module level
-                    if node in tree.body[:5]:  # Allow first 5 statements to be imports
-                        continue
-                errors.append(f"Forbidden construct: {type(node).__name__}")
-
-        # Check for sdf function definition or assignment
-        has_sdf = False
-        for node in tree.body:
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "sdf":
-                        has_sdf = True
-            elif isinstance(node, ast.FunctionDef) and node.name == "sdf":
-                has_sdf = True
-
-        if not has_sdf:
-            errors.append("Code must define an 'sdf' variable or function")
-
-        # Check name usage
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name):
-                if node.id not in self.WHITELISTED_NAMES and not node.id.startswith("_"):
-                    # Allow common variable names
-                    if node.id not in {"x", "y", "z", "sdf", "math", "shapeforge"}:
-                        warnings.append(f"Potentially unsafe name: {node.id}")
-
-            elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name):
-                    if node.func.id not in self.WHITELISTED_NAMES:
-                        warnings.append(f"Call to unrecognized function: {node.func.id}")
-                elif isinstance(node.func, ast.Attribute):
-                    # Method calls like math.sin
-                    if isinstance(node.func.value, ast.Name):
-                        if node.func.value.id == "math" and node.func.attr not in self.WHITELISTED_NAMES:
-                            warnings.append(f"Unrecognized math function: math.{node.func.attr}")
-
-        valid = len(errors) == 0
         return {
-            "valid": valid,
-            "error": "; ".join(errors) if errors else None,
-            "details": errors,
-            "warnings": warnings,
+            "transforms": {
+                name: {"description": info.description, "parameters": info.parameters}
+                for name, info in get_transforms().items()
+            }
         }
 
-    def _compile_sdf_code(self, code: str) -> callable:
-        """Compile SDF code into a callable function."""
-        # Create restricted namespace
-        namespace = {
-            "math": __import__("math"),
-            "shapeforge": __import__("shapeforge.sdf", fromlist=["sdf"]),
-        }
+    # ─── Templates and bounds ──────────────────────────────────────────
 
-        # Add all shapeforge.sdf functions to namespace
-        import shapeforge.sdf as sdf_module
-        for name in dir(sdf_module):
-            if not name.startswith("_"):
-                namespace[name] = getattr(sdf_module, name)
+    def _template(self, description: str) -> tuple[str, dict[str, Any]]:
+        text = description.lower()
+        if "screw" in text or "thread" in text:
+            return (
+                "sdf = screw_thread(pitch=1.0, radius=1.0, height=5.0, threads=5)",
+                _bounds_xyz(-2, 2, -2, 2, -3, 3),
+            )
+        if "gyroid" in text:
+            return (
+                "sdf = gyroid(thickness=0.1)",
+                _bounds_xyz(-2, 2, -2, 2, -2, 2),
+            )
+        if "lattice" in text:
+            return (
+                "sdf = lattice(spacing=1.0, radius=0.1)",
+                _bounds_xyz(-2, 2, -2, 2, -2, 2),
+            )
+        if "spiral" in text or "helix" in text:
+            return (
+                "sdf = spiral(turns=3.0, radius=1.0, tube_radius=0.1)",
+                _bounds_xyz(-2, 2, -2, 2, -1, 1),
+            )
+        if "organic" in text or "blob" in text:
+            code = (
+                "s1 = sphere(1.0)\n"
+                "s2 = translate(sphere(0.7), 0.8, 0, 0)\n"
+                "s3 = translate(sphere(0.5), -0.5, 0.6, 0)\n"
+                "sdf = smooth_union(smooth_union(s1, s2, 0.3), s3, 0.3)"
+            )
+            return code, _bounds_xyz(-2, 2, -2, 2, -2, 2)
+        return "sdf = sphere(1.0)", _bounds_xyz(-1.5, 1.5, -1.5, 1.5, -1.5, 1.5)
 
-        # Execute code
-        exec(code, namespace)
+    def _default_bounds(self, description: str) -> dict[str, Any]:
+        return self._template(description)[1]
 
-        # Get sdf callable
-        if "sdf" not in namespace:
-            raise ValueError("Code did not define 'sdf'")
-
-        sdf_obj = namespace["sdf"]
-        if not callable(sdf_obj):
-            raise ValueError("'sdf' is not callable")
-
-        return sdf_obj
-
-
-# ─── Validation Dataclass ───────────────────────────────────────────────────
-
-
-@dataclass
-class SDFValidationResult:
-    """Result of SDF validation."""
-    valid: bool
-    error: str | None = None
-    details: list[str] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
-
-
-# ─── SDF Code Generator (for LLM integration) ───────────────────────────────
+    @staticmethod
+    def _normalize_bounds(bounds: dict[str, Any] | None) -> dict[str, list[float]]:
+        if not isinstance(bounds, dict) or "min" not in bounds or "max" not in bounds:
+            raise SDFAgentError("bounds must contain min and max arrays")
+        normalized: dict[str, list[float]] = {}
+        for key in ("min", "max"):
+            values = list(bounds[key])
+            if len(values) != 3:
+                raise SDFAgentError(f"bounds.{key} must have three numbers")
+            try:
+                normalized[key] = [float(value) for value in values]
+            except (TypeError, ValueError) as exc:
+                raise SDFAgentError(f"bounds.{key} must be numeric") from exc
+        if any(high <= low for low, high in zip(normalized["min"], normalized["max"])):
+            raise SDFAgentError("bounds.max must be greater than bounds.min on every axis")
+        return normalized
 
 
 class SDFCodeGenerator:
-    """Generates SDF code from structured specifications."""
-
-    def __init__(self):
-        self.primitives = get_primitives()
-        self.operations = get_operations()
-        self.transforms = get_transforms()
+    """Generate SDF source from a structured primitive specification."""
 
     def generate_from_spec(self, spec: dict[str, Any]) -> str:
-        """Generate SDF code from a structured specification."""
-        # This would be used by the LLM-based agent
-        # For now, return a simple template
-        pass
+        name = str(spec.get("name") or spec.get("primitive") or "sphere")
+        params = {
+            key: value for key, value in spec.items()
+            if key not in {"name", "primitive", "operations"}
+        }
+        return generate_sdf_code(name, **params)
 
 
-if __name__ == "__main__":
-    # Test the agent
-    import asyncio
+def _response_message(response: dict[str, Any]) -> dict[str, Any]:
+    choices = response.get("choices") or []
+    if not choices or not isinstance(choices[0].get("message"), dict):
+        raise SDFAgentError("LLM response contains no message")
+    return choices[0]["message"]
 
-    async def test():
-        agent = SDFAgent()
 
-        # Test listing
-        prims = await agent._list_primitives({}, None)
-        print(f"Primitives: {list(prims['primitives'].keys())}")
+def _extract_code(content: str) -> str:
+    text = content.strip()
+    if "```" in text:
+        parts = text.split("```")
+        if len(parts) >= 3:
+            text = parts[1]
+            if text.lstrip().lower().startswith("python"):
+                text = text.lstrip()[6:]
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            payload = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            for key in ("sdf_code", "code", "python"):
+                if isinstance(payload.get(key), str):
+                    return payload[key]
+    return text.strip() + "\n"
 
-        ops = await agent._list_operations({}, None)
-        print(f"Operations: {list(ops['operations'].keys())}")
 
-        trans = await agent._list_transforms({}, None)
-        print(f"Transforms: {list(trans['transforms'].keys())}")
+def _safe_name(value: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("_")
+    return name[:60] or "sdf_object"
 
-        # Test generation
-        result = await agent._generate_sdf({"description": "screw thread"}, None)
-        print("Generated SDF for screw thread:")
-        print(result["sdf_code"])
-        print(f"Validation: {result['validation']}")
 
-        # Test validation
-        code = result["sdf_code"]
-        validation = await agent._validate_sdf({"sdf_code": code}, None)
-        print(f"\nValidation result: {validation}")
-
-        # Test compilation
-        compile_result = await agent._compile_sdf({"sdf_code": code}, None)
-        print(f"\nCompilation result: {compile_result}")
-
-    asyncio.run(test())
+def _bounds_xyz(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float) -> dict[str, list[float]]:
+    return {"min": [x0, y0, z0], "max": [x1, y1, z1]}

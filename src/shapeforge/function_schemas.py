@@ -558,15 +558,20 @@ KITBASH_FUNCTIONS: dict[str, dict[str, Any]] = {
 ARBITRARY_GEOMETRY_FUNCTIONS: dict[str, dict[str, Any]] = {
     "sdf_agent_generate": {
         "name": "sdf_agent_generate",
-        "description": "Generate SDF code for arbitrary geometry",
+        "description": "Generate, validate, compile, and build SDF geometry",
         "parameters": {
             "type": "object",
             "properties": {
                 "description": {"type": "string"},
+                "sdf_code": {"type": "string"},
                 "primitives": {"type": "array", "items": {"type": "string"}},
                 "operations": {"type": "array", "items": {"type": "string"}},
+                "name": {"type": "string"},
+                "bounds": BOUNDS_SCHEMA,
+                "resolution": {"type": "integer", "minimum": 1, "maximum": 256, "default": 64},
+                "transform": TRANSFORM_SCHEMA,
             },
-            "required": ["description"],
+            "required": [],
             "additionalProperties": False,
         },
     },

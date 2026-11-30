@@ -409,29 +409,12 @@ def add_sdf_mesh(params: dict[str, Any]) -> dict[str, Any]:
     if resolution < 1:
         raise JsonRpcError(INVALID_PARAMETER, "resolution must be >= 1")
 
+    from shapeforge.sdf_safety import SDFSecurityError, compile_sdf_code
+
     try:
-        safe_globals: dict[str, Any] = {
-            "math": __import__("math"),
-            "min": min,
-            "max": max,
-            "abs": abs,
-            "pow": pow,
-            "round": round,
-        }
-        for fname in ["sin", "cos", "tan", "sqrt", "floor", "ceil", "fmod", "pi", "tau"]:
-            safe_globals[fname] = getattr(__import__("math"), fname)
-
-        compiled = compile(sdf_code, "<sdf>", "exec")
-        exec(compiled, safe_globals)
-
-        if "sdf" not in safe_globals:
-            raise JsonRpcError(INVALID_PARAMETER, "SDF code must define a function named 'sdf(x, y, z)'")
-
-        sdf_func = cast(Callable[[float, float, float], float], safe_globals["sdf"])
-    except JsonRpcError:
-        raise
-    except Exception as exc:
-        raise JsonRpcError(EXECUTION_FAILED, f"Failed to compile SDF: {exc}") from exc
+        sdf_func = compile_sdf_code(sdf_code)
+    except SDFSecurityError as exc:
+        raise JsonRpcError(INVALID_PARAMETER, f"Unsafe or invalid SDF: {exc}") from exc
 
     from shapeforge.marching_cubes import adaptive_marching_cubes
 

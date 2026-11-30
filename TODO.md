@@ -9,11 +9,11 @@
 
 ## Current State
 
-- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests, `GenerativeAgent` runs planner → modeler → layout → render, and `KitbashAgent` runs retrieval → composition → validation → render (fake-daemon unit tests + real Blender tests). LLM tool routing works against the local model. Existing suite: **464 passed, 2 skipped** (`pytest -q --no-cov`, 2026-11-30).
-- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `generative.py`, `assets.py`, `kitbash.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`) are tracked and compile. The daemon/SDF/reconstruction/router/GN/code/generative/kitbash paths are wired internally; the orchestrator is still **not exported** through `shapeforge.__init__` or the CLI.
-- The daemon client, SDF executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative pipeline, kitbash pipeline, and LLM adapters are covered by unit tests and Blender integration tests; session/checkpoint coverage is still thin. Generative and kitbash renderers require the caller to start the daemon.
+- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests, `GenerativeAgent` runs planner → modeler → layout → render, `KitbashAgent` runs retrieval → composition → validation → render, and `SDFAgent` generates/templates, validates, compiles, and builds meshes (fake-daemon unit tests + real Blender tests). LLM tool routing works against the local model. Existing suite: **491 passed, 2 skipped** (`pytest -q --no-cov`, 2026-11-30).
+- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`) are tracked and compile. The daemon/SDF/reconstruction/router/GN/code/generative/kitbash paths are wired internally; the orchestrator is still **not exported** through `shapeforge.__init__` or the CLI.
+- The daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative pipeline, kitbash pipeline, and LLM adapters are covered by unit tests and Blender integration tests; session/checkpoint coverage is still thin. Generative and kitbash renderers require the caller to start the daemon.
 - `BlenderDaemonClient` has a bounded request queue, concurrent callers, a health watchdog, and auto-restart; only the >1h soak gate remains. `add_primitive` no longer double-links the operator-created object; `import_asset` preserves the requested transform when parenting imported meshes.
-- `generative.py`, `assets.py`, `kitbash.py`, `orchestrator.py`, and `function_schemas.py` pass `ruff` and `mypy`; repo-wide checks still report pre-existing errors in other WIP modules (`structures/primitives.py`, `geometry.py`, `sdf_agent.py`, `imaging/silhouette.py`): **47 ruff errors, 65 mypy errors in 8 files**.
+- `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `orchestrator.py`, and `function_schemas.py` pass `ruff` and `mypy`; repo-wide checks still report pre-existing errors in other WIP modules (`structures/primitives.py`, `geometry.py`, `imaging/silhouette.py`): **47 ruff errors, 65 mypy errors in 8 files**.
 - `pytest -q` with the configured coverage gate fails at **67.4%** (uncovered `sdf.py`, `sdf_agent.py`, `sdf_examples.py`, `text_to_scene_prompts.py`, `session.py`); `--no-cov` is the current verification path.
 
 ---
@@ -170,16 +170,21 @@
 
 ---
 
-## Phase 4: Arbitrary Geometry — SDF/Implicit Pipeline — 🟡 executor wired, agent not
+## Phase 4: Arbitrary Geometry — SDF/Implicit Pipeline — ✅ implemented
 
-- [~] 4.1 **SDF Function Schema** — Python function signature + whitelisted math ops
+`sdf_safety.py` is the security boundary: generated SDF source is validated as a capability subset, compiled with empty builtins, and only then executed by the agent or the Blender daemon. `SDFAgent` now supports LLM generation with repair, templates, test-point evaluation, and `add_sdf_mesh` execution.
+
+- [x] 4.1 **SDF Function Schema** — Python function signature + whitelisted math ops
   - [x] `SDF = Callable[[float, float, float], float]`; 16 primitives, 6 operations, 13 transforms in `sdf.py`.
-  - [x] `SDFAgent.WHITELISTED_NAMES`.
-  - [ ] Validation is advisory: top-level imports are allowed in the first 5 statements, unknown names produce warnings, and compilation uses plain `exec` with builtins; this is not a safe sandbox.
-- [~] 4.2 **SDF Agent** — промпт: "напиши SDF для X" → валидация → компиляция
-  - [x] `generate_sdf`, `validate_sdf`, `compile_sdf` methods and test-point evaluation.
-  - [x] Template/keyword generation for screw thread, gyroid, lattice, spiral, organic blob.
-  - [ ] No LLM call, no daemon call, no tests; generated code is not sent to Blender.
+  - [x] Strict AST validator: only `def sdf(x, y, z)` or module-level composition ending in `sdf`; no loops/comprehensions/lambdas/classes/try/with/global/del/dunder names; attribute access only through a small `math` facade.
+  - [x] Imports are limited to `import math` and `from shapeforge.sdf import ...`, then stripped before compilation; the namespace has `__builtins__ = {}` and only whitelisted math/SDF callables.
+  - [x] Limits: 20 KB source, 1000 AST nodes, numeric constants ≤ 1e6, pow exponent ≤ 32; `pow()` calls checked separately.
+  - [~] This is an in-process capability sandbox, not an OS process sandbox; CPU cost is bounded by the AST/pow limits, not a wall-clock timeout.
+- [x] 4.2 **SDF Agent** — промпт: "напиши SDF для X" → валидация → компиляция
+  - [x] `generate`, `validate_sdf`, `compile_sdf`, primitive/operation/transform listing; test-point evaluation.
+  - [x] LLM generation with strict source extraction and 3-attempt repair; template fallback for screw thread, gyroid, lattice, spiral, organic blob, default sphere.
+  - [x] `add_sdf_mesh` integration with bounds/resolution/transform; `ArbitraryGeometryAgent.sdf_agent_generate` now dispatches to `SDFAgent`.
+  - [x] Tests: `tests/test_sdf_safety.py` (26 cases with parametrized hostile sources) and `tests/test_sdf_agent.py` (templates, LLM repair, tool functions, fake daemon).
 - [x] 4.3 **Marching Cubes Executor** — Blender side: adaptive octree, dual contouring, sharp features
   - [x] Adaptive octree and uniform grid, vertex interpolation, normals (`marching_cubes.py`).
   - [x] Max-depth leaves are sampled and marked before extraction; unit sphere at resolution 16 now emits 812 vertices / 1656 faces (was 22 triangles).
@@ -195,6 +200,7 @@
   - [x] Transforms: translate, scale, uniform_scale, rotate_x/y/z, twist, bend, repeat, mirror, shell, offset, onion.
 - [x] 4.5 **Examples** — screw thread, gyroid, lattice, organic forms
   - [x] 12 examples in `sdf_examples.py`: screw_thread, gyroid, lattice, diamond_lattice, organic_blob, rock, mechanical_part, repeating_pattern, morphing, shell, onion, spiral.
+  - [x] All 12 examples validate and compile under `sdf_safety`; screw thread, gyroid, and cubic lattice are built through the real daemon at resolution 24 (`tests/test_sdf_examples_e2e_blender.py`). Unsafe source is rejected by the daemon.
 
 ---
 
@@ -284,7 +290,7 @@
 | Generative layout | deterministic AABB/Poisson/wall/anchor/circulation solver in pure Python | add a real NavMesh/constraint solver if indoor scenes need it |
 | Asset retrieval | JSON catalog + sidecar metadata + field-weighted lexical search + MMR; content-hash versions | add ChromaDB/embedding backend when an embedding provider exists; auto-extract GLB metadata |
 | Asset import | daemon `import_asset` for GLB/GLTF/OBJ/FBX/STL under a named root; renderer dispatch; transform preserved | asset cache, TOML `type = "asset"`, bbox/anchor extraction |
-| SDF Representation | Python source + `exec`; tetrahedra/DC executor wired into daemon; validation is advisory | restrict builtins/imports; compile in isolation |
+| SDF Representation | capability sandbox (`sdf_safety.py`): strict AST subset, stripped imports, empty builtins, math facade, size/pow limits; in-process, not OS-isolated | add a subprocess/wall-clock sandbox if untrusted multi-tenant execution is required |
 | GN Node Format | Formal `GNTreeSpec` + validator + compiler + library + versioned reload; no material shader groups | add procedural wood/material node groups |
 | Sandbox Isolation | Isolated Blender subprocess with AST whitelist, timeout, restricted builtins, and output limits; daemon `add_code_mesh` remains in-process but validated | route or disable the in-process `add_code_mesh` endpoint |
 | State Persistence | JSON files + cache + checkpoints; executor does not checkpoint | call checkpoint from executor; add resume test |
@@ -297,11 +303,11 @@
 - [x] Text→parametric pipeline работает end-to-end — deterministic planner + registry modeler + deterministic layout + real Blender render/export (`tests/test_generative_e2e_blender.py`).
 - [x] Kitbash pipeline работает end-to-end — GLB export → scan/sidecar metadata → MMR retrieval → composition → validation → `import_asset` → render (`tests/test_kitbash_e2e_blender.py`); retrieval is lexical, not ChromaDB.
 - [~] LLM planner для генеративной ветки — strict JSON, validation, and 3-attempt repair covered with a scripted client; no golden-prompt suite or local-model planning run.
-- [~] SDF pipeline генерирует валидные меши для screw thread, gyroid, lattice — sphere is wired and tested through the daemon; screw/gyroid/lattice examples are not yet exercised end-to-end.
+- [x] SDF pipeline генерирует валидные меши для screw thread, gyroid, lattice — capability sandbox, template/LLM agent, and real-daemon meshes at resolution 24 (`tests/test_sdf_examples_e2e_blender.py`); all 12 examples validate/compile.
 - [~] GN pipeline строит brick / scattering / deformation — schema, compiler, agent, and library templates are wired and Blender-tested; material-specific procedural wood shader groups are still missing.
 - [x] Code sandbox исполняет bmesh код безопасно — AST whitelist + isolated Blender subprocess + limits; tested with cube, boolean, curve, timeout, and forbidden code.
 - [x] Reconstruction pipeline работает end-to-end через новый интерфейс — scripted vision + real Blender test (`tests/test_reconstruction_e2e_blender.py`); real VLM/CLI wiring still pending.
-- [x] Все существующие тесты проходят — 464 passed, 2 skipped (`pytest -q --no-cov`, 2026-11-30); daemon client, SDF executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative, and kitbash pipelines have unit/Blender coverage.
+- [x] Все существующие тесты проходят — 491 passed, 2 skipped (`pytest -q --no-cov`, 2026-11-30); daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative, and kitbash pipelines have unit/Blender coverage.
 - [~] Blender daemon работает стабильно >1 час под нагрузкой — short soak passed; 1h run not performed.
 - [~] Хотя бы один integration test на каждый новый модуль — agent pipelines and the daemon are covered; session/checkpoint storage still lacks integration coverage.
 - [ ] Orchestrator доступен через `photo-to-3d` или `shapeforge` CLI

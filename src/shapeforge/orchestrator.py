@@ -518,31 +518,39 @@ class ArbitraryGeometryAgent(ToolAgent):
         llm_client: LLMClient | None = None,
         code_agent=None,
         gn_agent=None,
+        sdf_agent=None,
     ):
         super().__init__("arbitrary_geometry", "Arbitrary geometry generation")
         self.daemon = daemon_client
         self.llm_client = llm_client
         self.code_agent = code_agent
         self.gn_agent = gn_agent
+        self.sdf_agent = sdf_agent
         self.register_function("sdf_agent_generate", self._sdf_agent_generate)
         self.register_function("gn_agent_generate", self._gn_agent_generate)
         self.register_function("code_agent_generate", self._code_agent_generate)
 
     async def _sdf_agent_generate(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        # This would use an LLM to generate SDF code
-        params.get("description", "")
-        # Placeholder SDF for a sphere
-        sdf_code = """
-def sdf(x, y, z):
-    return (x*x + y*y + z*z)**0.5 - 1.0
-"""
-        result = await self.daemon.call("add_sdf_mesh", {
-            "name": f"sdf_{uuid.uuid4().hex[:8]}",
-            "sdf_code": sdf_code,
-            "bounds": {"min": [-2, -2, -2], "max": [2, 2, 2]},
-            "resolution": 64,
-        })
-        return {"object_id": result.get("object_id"), "sdf_code": sdf_code}
+        from shapeforge.sdf_agent import SDFAgent
+
+        description = str(params.get("description") or "").strip()
+        sdf_code = params.get("sdf_code")
+        if not description and not sdf_code:
+            raise ValueError("description or sdf_code is required")
+        agent = self.sdf_agent or SDFAgent(
+            llm_client=self.llm_client,
+            daemon_client=self.daemon,
+        )
+        return await agent.generate(
+            description,
+            sdf_code=sdf_code,
+            primitives=params.get("primitives") or [],
+            operations=params.get("operations") or [],
+            name=str(params.get("name") or f"sdf_{uuid.uuid4().hex[:8]}"),
+            bounds=params.get("bounds"),
+            resolution=params.get("resolution", 64),
+            transform=params.get("transform"),
+        )
 
     async def _gn_agent_generate(
         self, params: dict[str, Any], context: ExecutionContext
