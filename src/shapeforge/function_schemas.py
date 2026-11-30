@@ -479,6 +479,20 @@ GENERATIVE_FUNCTIONS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "render_scene": {
+        "name": "render_scene",
+        "description": "Build a scene spec in Blender, set up camera/lighting, render and export GLB/BLEND",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "scene_spec": {"type": "object"},
+                "settings": {"type": "object"},
+                "output_dir": {"type": "string"},
+            },
+            "required": ["scene_spec"],
+            "additionalProperties": False,
+        },
+    },
 }
 
 KITBASH_FUNCTIONS: dict[str, dict[str, Any]] = {

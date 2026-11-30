@@ -224,8 +224,9 @@ def add_primitive(params: dict[str, Any]) -> dict[str, Any]:
 
     _apply_transform(obj, transform)
 
-    # Link to scene collection
-    bpy.context.collection.objects.link(obj)
+    # The operator already linked the object to the active collection.
+    if bpy.context.collection not in obj.users_collection:
+        bpy.context.collection.objects.link(obj)
 
     return {"object_id": name, "type": prim_type}
 

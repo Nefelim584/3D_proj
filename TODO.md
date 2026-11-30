@@ -9,12 +9,12 @@
 
 ## Current State
 
-- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests. LLM tool routing works against the local model. Existing suite: **436 passed, 2 skipped** (`pytest -q --no-cov`, 2026-11-30).
-- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`) are untracked and compile. The daemon/SDF/reconstruction/router/GN/code paths are wired internally; the orchestrator is still **not exported** through `shapeforge.__init__` or the CLI.
-- The daemon client, SDF executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, and LLM adapters are covered by unit tests and Blender integration tests; session/checkpoint coverage is still thin.
-- `BlenderDaemonClient` now has a bounded request queue, concurrent callers, a health watchdog, and auto-restart; only the >1h soak gate remains.
-- Phase 0.1, 1, 4.3, 5, 6, and 8.2/8.3 files pass `ruff` and `mypy`; repo-wide checks still report pre-existing errors in other WIP modules (`sdf_agent.py`, `orchestrator.py`, etc.).
-- `TODO.md` is currently untracked.
+- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests, and the new `GenerativeAgent` runs planner → modeler → layout → render end-to-end (fake daemon unit test + real Blender test). LLM tool routing works against the local model. Existing suite: **451 passed, 2 skipped** (`pytest -q --no-cov`, 2026-11-30).
+- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `generative.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`) are tracked (commit `bd63170`) and compile. The daemon/SDF/reconstruction/router/GN/code/generative paths are wired internally; the orchestrator is still **not exported** through `shapeforge.__init__` or the CLI.
+- The daemon client, SDF executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative pipeline, and LLM adapters are covered by unit tests and Blender integration tests; session/checkpoint coverage is still thin, and the generative renderer requires the caller to start the daemon.
+- `BlenderDaemonClient` has a bounded request queue, concurrent callers, a health watchdog, and auto-restart; only the >1h soak gate remains. `add_primitive` no longer double-links the operator-created object.
+- `generative.py`, `orchestrator.py`, and `function_schemas.py` pass `ruff` and `mypy`; repo-wide checks still report pre-existing errors in other WIP modules (`structures/primitives.py`, `geometry.py`, `sdf_agent.py`, `imaging/silhouette.py`): **47 ruff errors, 65 mypy errors in 8 files**.
+- `pytest -q` with the configured coverage gate fails at **66.7%** (uncovered `sdf.py`, `sdf_agent.py`, `sdf_examples.py`, `text_to_scene_prompts.py`, `session.py`); `--no-cov` is the current verification path. `TODO.md` is tracked.
 
 ---
 
@@ -82,7 +82,7 @@
 
 - [~] **0.1 Blender Daemon** — long-lived Blender process с JSON-RPC/gRPC интерфейсом
   - [x] JSON-RPC 2.0 server over stdio with request loop and structured errors (`blender/daemon.py`).
-  - [x] 16 methods: `add_primitive`, `add_family`, `add_custom_mesh`, `add_sdf_mesh`, `add_geometry_nodes`, `add_code_mesh`, `boolean`, `bevel`, `transform`, `set_material`, `set_camera`, `set_lighting`, `render`, `export`, `health_check`, `clear_scene`.
+  - [x] 17 methods: `add_primitive`, `add_family`, `add_custom_mesh`, `add_sdf_mesh`, `add_geometry_nodes`, `reload_geometry_nodes`, `add_code_mesh`, `boolean`, `bevel`, `transform`, `set_material`, `set_camera`, `set_lighting`, `render`, `export`, `health_check`, `clear_scene`.
   - [x] `add_family` builds any registry structure through `shapeforge.core.create` and `Builder`.
   - [x] `BlenderDaemonClient` starts Blender, performs JSON-RPC request/response matching, enforces per-call timeouts, drains stderr, and shuts the process down cleanly.
   - [x] Bounded request queue, concurrent callers, per-call timeouts, and response matching.
@@ -90,16 +90,17 @@
   - [x] Fake-daemon tests cover concurrency, late responses, and crash recovery; Blender smoke test covers the real daemon.
   - [~] 5-second soak passed; the required >1 hour soak has not been run yet (`PHOTO3D_SOAK_SECONDS=3600`).
 - [~] **0.2 Function Calling Schema** — единая OpenAPI/JSON Schema для всех tool-агентов
-  - [x] 29 schemas across 5 categories (`blender`, `reconstruction`, `generative`, `kitbash`, `arbitrary_geometry`) and `export_openapi()`.
+  - [x] 31 schemas across 5 categories (`blender` 17, `reconstruction` 4, `generative` 4, `kitbash` 3, `arbitrary_geometry` 3) and `export_openapi()`.
   - [x] Runtime validation through `ToolAgent.execute` and `tool_validation.py`.
   - [ ] No contract test that every daemon method matches its schema.
 - [~] **0.3 Orchestrator Core** — planner + router, DAG execution, context management
   - [x] `ExecutionPlan` DAG, topological ordering, sequential executor, `{{step.field}}` artifact resolution.
   - [x] Keyword intent router for 6 branches: reconstruction, generative, kitbash, SDF, geometry nodes, code sandbox.
   - [x] Hardcoded plan templates for each branch.
-  - [ ] LLM planning: `OpenAICompatibleClient` exists, but `Orchestrator` never calls `self.llm_client`.
-  - [ ] Retries, parallel execution, resume from checkpoint; branch agents contain placeholders.
-- [x] **0.4 Session/Context Store** — JSON файлы + in-memory, checkpointing
+  - [x] LLM tool router: `Orchestrator.run()` uses `run_with_llm` when a client is configured; fake-LLM tests cover tool calls, validation errors, error budget, legacy `function_call`, and `max_steps`.
+  - [x] LLM JSON planning for the generative branch: `GenerativePlanner` validates/repairs plans for up to 3 attempts; the deterministic keyword planner is the no-LLM fallback.
+  - [ ] `ExecutionPlan` generation stays template-based; no LLM-produced DAG, retries, parallel execution, or resume from checkpoint.
+- [~] **0.4 Session/Context Store** — JSON файлы + in-memory, checkpointing
   - [x] JSON store with LRU cache, atomic writes, plan/context save/load, checkpoints, session listing and cleanup.
   - [ ] `execute_plan()` does not call `checkpoint()` automatically; resume path is untested.
 
@@ -117,14 +118,28 @@
 
 ---
 
-## Phase 2: Generative Design Pipeline (Text→Parametric) — 🔴 not started
+## Phase 2: Generative Design Pipeline (Text→Parametric) — ✅ implemented
 
-`GenerativeAgent` has three placeholder methods; there is no planner, modeler, layout, or render implementation.
+`GenerativeAgent` now runs a four-step DAG through `generative.py`; every stage is also callable directly. Unit tests use deterministic planning and a fake daemon; the Blender test renders a room with a table and four chairs.
 
-- [ ] 2.1 **Planner Agent** — `plan(prompt, constraints) → PlanDAG`
-- [ ] 2.2 **Parametric Modeler Agent** — `instantiate_families(plan) → SceneSpec`
-- [ ] 2.3 **Layout Agent** — `layout(scene, rules) → SceneSpec` (Poisson disk, navmesh, anchor snapping)
-- [ ] 2.4 **Render Agent** — `render(scene, settings) → RenderResult`
+- [x] 2.1 **Planner Agent** — `plan(prompt, constraints) → PlanDAG`
+  - `GenerativePlanner` validates family names/params through the registry, unique ids, acyclic dependencies, roles, and placement modes.
+  - LLM path requests strict JSON, repairs validation failures for up to 3 attempts; deterministic keyword/synonym planner (with counts, area parsing, indoor/outdoor inference) is the no-LLM fallback.
+  - `PlanDAG` supports `count`, `depends_on`, `placement`, `environment`, and `area`.
+- [x] 2.2 **Parametric Modeler Agent** — `instantiate(plan) → SceneSpec`
+  - Instantiates through `shapeforge.core.create`, normalizes params to meters, computes local AABBs with `Group.world_bounds()`, expands counts into unique objects, and filters by family.
+- [x] 2.3 **Layout Agent** — `layout(scene_spec, rules) → SceneSpec`
+  - Deterministic modes: explicit, floor (grid search), wall snapping, anchor stacking, perimeter seating around a table, and seeded Poisson-disk scattering with grid fallback.
+  - AABB collision avoidance, area clamping, and rectangular circulation keep-out (`rules["circulation"]`). This is a keep-out solver, not a full NavMesh.
+  - Layout warnings are recorded in `SceneSpec.metadata["layout_warnings"]`; repeated runs on serialized scenes are deterministic.
+- [x] 2.4 **Render Agent** — `render(scene, settings) → RenderResult`
+  - Clears the daemon scene, builds each family through `add_family`, optional ground plane, bounds-fitted ¾ camera, three-point lighting, still render, GLB and BLEND export.
+  - Verifies that the daemon actually wrote all three files; engines CYCLES/EEVEE/WORKBENCH.
+  - Requires a started `BlenderDaemonClient`; daemon/CLI lifecycle remains Phase 7/9.
+- [x] 2.5 **Integration** — `_plan_generative` wires planner → modeler → layout → render with `{{step.field}}` artifacts; `render_scene` was added to `GENERATIVE_FUNCTIONS` (31 schemas total).
+- [x] 2.6 **Tests** — `tests/test_generative_pipeline.py` (14 unit/integration tests) and `tests/test_generative_e2e_blender.py` (real Blender render). The daemon `add_primitive` double-link bug found by the ground-plane path is fixed.
+- [ ] LLM planner is covered with a scripted client; no golden-prompt regression or local-model planning run yet.
+- [ ] No CLI entry point for generative scenes (Phase 9).
 
 ---
 
@@ -238,8 +253,9 @@
 ## Priority Order (updated from actual gaps)
 
 1. **Phase 0.1 residual** — run the manual >1h soak gate (`PHOTO3D_SOAK_SECONDS=3600`).
-2. **Phase 2 + 3** — generative and kitbash pipelines.
-3. **Phase 7 + 9** — harden the interface and migrate/delete the old linear path.
+2. **Phase 3** — kitbash pipeline (asset import/library from backlog Phase G/H is a prerequisite).
+3. **Phase 0.2/0.4/7 + Phase 9** — schema contract test, automatic checkpoints, mesh readback/retry, CLI migration.
+4. **LLM quality gates** — golden prompts, local-model generative planning, prompt regression tests.
 
 ---
 
@@ -247,23 +263,26 @@
 
 | Decision | Current state | Next action |
 |----------|---------------|-------------|
-| Blender RPC | JSON-RPC over stdio server + async client + `add_family`; no queue/restart | add queue/auto-restart; >1h soak test |
-| LLM Provider | OpenAI-compatible + Gemini adapter; router executes tools; local model verified | wire provider selection into CLI; add golden-prompt tests |
+| Blender RPC | JSON-RPC over stdio server + async client + bounded queue + watchdog/auto-restart; 17 methods | run >1h soak; add mesh readback |
+| LLM Provider | OpenAI-compatible + Gemini adapter; router and generative planner execute tools; local model verified for routing, fake-LLM tests for planning | wire provider selection into CLI; golden-prompt tests |
+| Generative layout | deterministic AABB/Poisson/wall/anchor/circulation solver in pure Python | add a real NavMesh/constraint solver if indoor scenes need it |
 | SDF Representation | Python source + `exec`; tetrahedra/DC executor wired into daemon; validation is advisory | restrict builtins/imports; compile in isolation |
 | GN Node Format | Formal `GNTreeSpec` + validator + compiler + library + versioned reload; no material shader groups | add procedural wood/material node groups |
 | Sandbox Isolation | Isolated Blender subprocess with AST whitelist, timeout, restricted builtins, and output limits; daemon `add_code_mesh` remains in-process but validated | route or disable the in-process `add_code_mesh` endpoint |
-| State Persistence | JSON files + cache + checkpoints | call checkpoint from executor; add resume test |
+| State Persistence | JSON files + cache + checkpoints; executor does not checkpoint | call checkpoint from executor; add resume test |
 
 ---
 
 ## Success Criteria
 
-- [~] Orchestrator правильно маршрутизирует 5+ типов запросов — deterministic keyword router covers 6 branches; LLM tool router works with the local model, but full multi-agent routing is not yet regression-tested.
+- [~] Orchestrator правильно маршрутизирует 5+ типов запросов — deterministic keyword router covers 6 branches; reconstruction and generative branches run end-to-end DAG tests; kitbash remains a placeholder.
+- [x] Text→parametric pipeline работает end-to-end — deterministic planner + registry modeler + deterministic layout + real Blender render/export (`tests/test_generative_e2e_blender.py`).
+- [~] LLM planner для генеративной ветки — strict JSON, validation, and 3-attempt repair covered with a scripted client; no golden-prompt suite or local-model planning run.
 - [~] SDF pipeline генерирует валидные меши для screw thread, gyroid, lattice — sphere is wired and tested through the daemon; screw/gyroid/lattice examples are not yet exercised end-to-end.
 - [~] GN pipeline строит brick / scattering / deformation — schema, compiler, agent, and library templates are wired and Blender-tested; material-specific procedural wood shader groups are still missing.
 - [x] Code sandbox исполняет bmesh код безопасно — AST whitelist + isolated Blender subprocess + limits; tested with cube, boolean, curve, timeout, and forbidden code.
 - [x] Reconstruction pipeline работает end-to-end через новый интерфейс — scripted vision + real Blender test (`tests/test_reconstruction_e2e_blender.py`); real VLM/CLI wiring still pending.
-- [x] Все существующие тесты проходят — 436 passed, 2 skipped (2026-11-30); daemon client, SDF executor, reconstruction DAG, router, validation, GN pipeline, and code sandbox have unit/Blender coverage.
-- [~] Blender daemon работает стабильно >1 час под нагрузкой — 5s soak passed; 1h run not performed.
+- [x] Все существующие тесты проходят — 451 passed, 2 skipped (`pytest -q --no-cov`, 2026-11-30); daemon client, SDF executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, and generative pipeline have unit/Blender coverage.
+- [~] Blender daemon работает стабильно >1 час под нагрузкой — short soak passed; 1h run not performed.
 - [ ] Хотя бы один integration test на каждый новый модуль
 - [ ] Orchestrator доступен через `photo-to-3d` или `shapeforge` CLI

@@ -20,6 +20,13 @@ from typing import Any
 
 from shapeforge.blender.client import BlenderDaemonClient
 from shapeforge.function_schemas import get_schemas_by_category
+from shapeforge.generative import (
+    GenerativeError,
+    GenerativeModeler,
+    GenerativePlanner,
+    GenerativeRenderer,
+    SceneLayout,
+)
 from shapeforge.llm_clients import LLMClient, LLMError
 from shapeforge.session import SessionStore
 from shapeforge.tool_validation import ToolValidationError, validate_arguments
@@ -345,28 +352,82 @@ class ReconstructionAgent(ToolAgent):
 class GenerativeAgent(ToolAgent):
     """Agent for text-to-parametric generative design."""
 
-    def __init__(self):
+    def __init__(self, daemon_client: Any = None, llm_client: LLMClient | None = None) -> None:
         super().__init__("generative", "Text-to-parametric generative design")
+        self.daemon = daemon_client
+        self.llm_client = llm_client
+        self.planner = GenerativePlanner(llm_client)
+        self.modeler = GenerativeModeler()
+        self.layout = SceneLayout()
+        self.renderer = GenerativeRenderer(daemon_client)
         self.register_function("planner_plan", self._planner_plan)
         self.register_function("parametric_modeler_instantiate", self._parametric_modeler_instantiate)
         self.register_function("layout_arrange", self._layout_arrange)
+        self.register_function("render_scene", self._render_scene)
 
     async def _planner_plan(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        return {"plan": {}, "steps": []}
+        prompt = str(params.get("prompt") or context.user_prompt or "").strip()
+        if not prompt:
+            raise GenerativeError("prompt is required")
+        constraints = params.get("constraints") or {}
+        plan = await self.planner.plan(prompt, constraints)
+        return {
+            "plan": plan.to_dict(),
+            "node_count": len(plan.nodes),
+            "environment": plan.environment,
+        }
 
     async def _parametric_modeler_instantiate(
         self, params: dict[str, Any], context: ExecutionContext
     ) -> dict[str, Any]:
-        return {"scene_spec": {}}
+        payload = params.get("plan")
+        if not payload:
+            raise GenerativeError("plan is required")
+        scene = self.modeler.instantiate(payload, families=params.get("families") or None)
+        return {
+            "scene_spec": scene.to_dict(),
+            "object_count": len(scene.objects),
+        }
 
-    async def _layout_arrange(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        return {"scene_spec": {}}
+    async def _layout_arrange(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        payload = params.get("scene_spec")
+        if not payload:
+            raise GenerativeError("scene_spec is required")
+        scene = self.layout.arrange(payload, params.get("rules") or {})
+        return {
+            "scene_spec": scene.to_dict(),
+            "object_count": len(scene.objects),
+            "warnings": list(scene.metadata.get("layout_warnings", [])),
+        }
+
+    async def _render_scene(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        from pathlib import Path
+
+        payload = params.get("scene_spec")
+        if not payload:
+            raise GenerativeError("scene_spec is required")
+        output_dir = params.get("output_dir") or (
+            Path("out") / "generative" / context.session_id
+        )
+        result = await self.renderer.render(
+            payload,
+            output_dir=output_dir,
+            settings=params.get("settings") or {},
+            daemon_client=self.daemon,
+            session_id=context.session_id,
+        )
+        return result.to_dict()
 
     def get_system_prompt(self) -> str:
         return """You are the Generative Agent. You handle text-to-parametric design:
-1. Planner: Create execution plan from prompt and constraints
-2. Parametric Modeler: Instantiate parametric families
-3. Layout: Arrange objects using algorithmic layout"""
+1. Planner: Create a validated PlanDAG from the prompt and constraints
+2. Parametric Modeler: Instantiate registry families and compute their bounds
+3. Layout: Place objects on the floor, against walls, around anchors, or by scattering
+4. Render: Build the scene in Blender, frame a camera, render and export GLB/BLEND"""
 
     def get_function_schemas(self) -> list[dict[str, Any]]:
         return get_schemas_by_category("generative")
@@ -523,7 +584,7 @@ class Orchestrator:
         """Register default tool-agents."""
         self.agents["blender"] = BlenderAgent(self.daemon_client)
         self.agents["reconstruction"] = ReconstructionAgent()
-        self.agents["generative"] = GenerativeAgent()
+        self.agents["generative"] = GenerativeAgent(self.daemon_client, llm_client=self.llm_client)
         self.agents["kitbash"] = KitbashAgent()
         self.agents["arbitrary_geometry"] = ArbitraryGeometryAgent(
             self.daemon_client, llm_client=self.llm_client
@@ -582,7 +643,7 @@ class Orchestrator:
         if branch == PipelineBranch.RECONSTRUCTION:
             plan.steps = self._plan_reconstruction(prompt, session_id, context)
         elif branch == PipelineBranch.GENERATIVE:
-            plan.steps = self._plan_generative(prompt, session_id)
+            plan.steps = self._plan_generative(prompt, session_id, context)
         elif branch == PipelineBranch.KITBASH:
             plan.steps = self._plan_kitbash(prompt, session_id)
         elif branch in (PipelineBranch.SDF, PipelineBranch.GEOMETRY_NODES, PipelineBranch.CODE_SANDBOX):
@@ -667,31 +728,59 @@ class Orchestrator:
             )
         return steps
 
-    def _plan_generative(self, prompt: str, session_id: str) -> list[PipelineStep]:
+    def _plan_generative(
+        self,
+        prompt: str,
+        session_id: str,
+        context: dict[str, Any] | None = None,
+    ) -> list[PipelineStep]:
         """Plan for generative pipeline."""
+        context = context or {}
+        planner_id = f"{session_id}_planner"
+        modeler_id = f"{session_id}_modeler"
+        layout_id = f"{session_id}_layout"
+        render_id = f"{session_id}_render"
+
+        render_params: dict[str, Any] = {"scene_spec": f"{{{{{layout_id}.scene_spec}}}}"}
+        if context.get("render_settings"):
+            render_params["settings"] = context["render_settings"]
+        if context.get("output_dir"):
+            render_params["output_dir"] = context["output_dir"]
+
         steps = [
             PipelineStep(
-                id=f"{session_id}_planner",
+                id=planner_id,
                 name="Execution Planning",
                 agent="generative",
                 function="planner_plan",
-                params={"prompt": prompt, "constraints": {}},
+                params={"prompt": prompt, "constraints": context.get("constraints") or {}},
             ),
             PipelineStep(
-                id=f"{session_id}_modeler",
+                id=modeler_id,
                 name="Parametric Instantiation",
                 agent="generative",
                 function="parametric_modeler_instantiate",
-                params={"plan": {}, "families": []},
-                depends_on=[f"{session_id}_planner"],
+                params={"plan": f"{{{{{planner_id}.plan}}}}"},
+                depends_on=[planner_id],
             ),
             PipelineStep(
-                id=f"{session_id}_layout",
+                id=layout_id,
                 name="Layout Arrangement",
                 agent="generative",
                 function="layout_arrange",
-                params={"scene_spec": {}, "rules": {}},
-                depends_on=[f"{session_id}_modeler"],
+                params={
+                    "scene_spec": f"{{{{{modeler_id}.scene_spec}}}}",
+                    "rules": context.get("layout_rules") or {},
+                },
+                depends_on=[modeler_id],
+            ),
+            PipelineStep(
+                id=render_id,
+                name="Render & Export",
+                agent="generative",
+                function="render_scene",
+                params=render_params,
+                depends_on=[layout_id],
             ),
         ]
         return steps
