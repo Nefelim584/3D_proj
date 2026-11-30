@@ -1,6 +1,6 @@
-# TODO — ShapeForge & Photo-to-3D Studio
+# Backlog — ShapeForge & Photo-to-3D Studio
 
-*Consolidated from backlog.md (remediation complete) + todo.md (feature roadmap)*
+*Historical roadmap and deferred items, consolidated from the earlier remediation plan.*
 *Last updated: 2026-11-26*
 
 ---
