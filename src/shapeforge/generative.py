@@ -716,9 +716,17 @@ class SceneSpec:
                 children[dep].append(group_id)
 
         queue = [group_id for group_id in order if in_degree[group_id] == 0]
+        positions = {group_id: index for index, group_id in enumerate(order)}
+
+        def priority(group_id: str) -> tuple[int, int]:
+            role = groups[group_id][0].role
+            rank = {"structure": 0, "furniture": 1, "prop": 2, "scatter": 3}.get(role, 2)
+            return (rank, positions[group_id])
+
         ordered: list[SceneObject] = []
         while queue:
-            current = queue.pop(0)
+            current = min(queue, key=priority)
+            queue.remove(current)
             ordered.extend(groups[current])
             for child in children[current]:
                 in_degree[child] -= 1
@@ -1070,6 +1078,10 @@ class SceneLayout:
                 anchor_lo, anchor_hi = anchor.world_aabb()
                 x = (anchor_lo[0] + anchor_hi[0]) / 2
                 y = (anchor_lo[1] + anchor_hi[1]) / 2
+                if placement.get("offset"):
+                    offset_x, offset_y = _vec2(placement["offset"], "anchor offset")
+                    x += offset_x
+                    y += offset_y
                 z = anchor_hi[2] - obj.local_min[2]
                 if "rotation" in placement:
                     obj.rotation = _vec3(placement["rotation"], f"object {obj.id} rotation")
@@ -1266,7 +1278,7 @@ def _overlaps_any(
             continue
         gap_x = max(lo[0] - other_hi[0], other_lo[0] - hi[0])
         gap_y = max(lo[1] - other_hi[1], other_lo[1] - hi[1])
-        if gap_x < clearance and gap_y < clearance:
+        if gap_x < clearance - 1e-9 and gap_y < clearance - 1e-9:
             return True
     return False
 
@@ -1385,19 +1397,36 @@ class GenerativeRenderer:
         for obj in scene.objects:
             name = _blender_name(obj.id, used_names)
             used_names.add(name)
-            try:
-                result = await daemon.call("add_family", {
-                    "family": obj.family,
-                    "name": name,
-                    "params": obj.params,
-                    "transform": {"location": list(obj.position), "rotation": list(obj.rotation)},
-                })
-            except Exception as exc:
-                raise GenerativeRenderError(f"add_family {obj.family!r} ({obj.id}) failed: {exc}") from exc
+            transform = {"location": list(obj.position), "rotation": list(obj.rotation)}
+            if obj.family == "asset":
+                asset_path = obj.params.get("path")
+                if not asset_path:
+                    raise GenerativeRenderError(f"asset {obj.id!r} has no file path")
+                try:
+                    result = await daemon.call("import_asset", {
+                        "path": str(asset_path),
+                        "name": name,
+                        "transform": transform,
+                    })
+                except Exception as exc:
+                    raise GenerativeRenderError(f"import_asset {obj.id!r} failed: {exc}") from exc
+                kind = "asset"
+            else:
+                try:
+                    result = await daemon.call("add_family", {
+                        "family": obj.family,
+                        "name": name,
+                        "params": obj.params,
+                        "transform": transform,
+                    })
+                except Exception as exc:
+                    raise GenerativeRenderError(f"add_family {obj.family!r} ({obj.id}) failed: {exc}") from exc
+                kind = "family"
             built.append({
                 "id": obj.id,
                 "object_id": result.get("object_id", name),
                 "family": obj.family,
+                "kind": kind,
                 "mesh_count": result.get("mesh_count"),
             })
 

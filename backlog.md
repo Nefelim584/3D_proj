@@ -1,7 +1,7 @@
 # Backlog — ShapeForge & Photo-to-3D Studio
 
 *Historical roadmap and deferred items, consolidated from the earlier remediation plan.*
-*Last updated: 2026-11-26*
+*Last updated: 2026-11-30*
 
 ---
 
@@ -117,7 +117,9 @@
 **Goal:** Import external GLB/OBJ/FBX as first-class Scene objects.
 
 - [ ] G.1 `type = "asset"` in TOML with `path`, `scale`, `rotation`, `position`, `anchor`
-- [ ] G.2 GLB/OBJ/FBX import via Blender's `import_scene.gltf` / `import_scene.obj`
+- [~] G.2 GLB/OBJ/FBX import via Blender's `import_scene.gltf` / `import_scene.obj`
+  - [x] Daemon `import_asset` handles GLB/GLTF/OBJ/FBX/STL under a named root, preserves the transform, and returns bounds/mesh count (used by the kitbash renderer).
+  - [ ] Scene TOML `type = "asset"` and metadata extraction remain open.
 - [ ] G.3 Auto-extract bounding box, materials, anchor points on import
 - [ ] G.4 Cache imported assets (avoid re-import on rebuild)
 - [ ] G.5 `.meta.json` schema: id, category, style, tags, dimensions, anchor_points, placement_constraints

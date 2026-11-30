@@ -18,6 +18,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from shapeforge.assets import AssetDatabase, default_asset_database
 from shapeforge.blender.client import BlenderDaemonClient
 from shapeforge.function_schemas import get_schemas_by_category
 from shapeforge.generative import (
@@ -27,6 +28,7 @@ from shapeforge.generative import (
     GenerativeRenderer,
     SceneLayout,
 )
+from shapeforge.kitbash import AssetRetriever, KitbashError, SceneComposer, SceneValidator
 from shapeforge.llm_clients import LLMClient, LLMError
 from shapeforge.session import SessionStore
 from shapeforge.tool_validation import ToolValidationError, validate_arguments
@@ -96,7 +98,7 @@ class BlenderAgent(ToolAgent):
         self.daemon = daemon_client
         # Register all Blender functions
         for fname in [
-            "add_primitive", "add_family", "add_custom_mesh", "add_sdf_mesh", "add_geometry_nodes",
+            "add_primitive", "add_family", "import_asset", "add_custom_mesh", "add_sdf_mesh", "add_geometry_nodes",
             "reload_geometry_nodes", "add_code_mesh", "boolean", "bevel", "transform", "set_material",
             "set_camera", "set_lighting", "render", "export", "health_check", "clear_scene"
         ]:
@@ -436,26 +438,72 @@ class GenerativeAgent(ToolAgent):
 class KitbashAgent(ToolAgent):
     """Agent for asset-based kitbash/assembly pipeline."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        database: AssetDatabase | None = None,
+        daemon_client: Any = None,
+        llm_client: LLMClient | None = None,
+    ) -> None:
         super().__init__("kitbash", "Asset-based kitbash/assembly pipeline")
+        self.database = database or AssetDatabase()
+        self.daemon = daemon_client
+        self.llm_client = llm_client
+        self.retriever = AssetRetriever(self.database)
+        self.composer = SceneComposer()
+        self.validator = SceneValidator()
         self.register_function("retriever_search", self._retriever_search)
         self.register_function("composer_compose", self._composer_compose)
         self.register_function("validator_validate", self._validator_validate)
 
-    async def _retriever_search(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        return {"assets": []}
+    async def _retriever_search(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        query = str(params.get("query") or context.user_prompt or "").strip()
+        if not query:
+            raise KitbashError("query is required")
+        assets = self.retriever.search(
+            query,
+            filters=params.get("filters") or {},
+            limit=params.get("limit", 20),
+            diversify=bool(params.get("diversify", True)),
+        )
+        return {"assets": [asset.to_dict() for asset in assets], "count": len(assets)}
 
-    async def _composer_compose(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        return {"scene_spec": {}}
+    async def _composer_compose(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        payload = params.get("assets")
+        if not payload:
+            raise KitbashError("assets are required")
+        scene = self.composer.compose(
+            payload,
+            constraints=params.get("constraints") or {},
+            area=params.get("area"),
+        )
+        return {
+            "scene_spec": scene.to_dict(),
+            "object_count": len(scene.objects),
+            "warnings": list(scene.metadata.get("layout_warnings", [])),
+            "elements": scene.metadata.get("composition", {}).get("elements", []),
+        }
 
-    async def _validator_validate(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        return {"valid": True, "issues": []}
+    async def _validator_validate(
+        self, params: dict[str, Any], context: ExecutionContext
+    ) -> dict[str, Any]:
+        payload = params.get("scene_spec")
+        if not payload:
+            raise KitbashError("scene_spec is required")
+        report = self.validator.validate(payload, checks=params.get("checks") or None)
+        if bool(params.get("strict", True)) and not report.valid:
+            errors = [issue.message for issue in report.issues if issue.severity == "error"]
+            raise KitbashError("validation failed: " + "; ".join(errors))
+        return {**report.to_dict(), "scene_spec": payload}
 
     def get_system_prompt(self) -> str:
         return """You are the Kitbash Agent. You handle asset-based assembly:
-1. Retriever: Search asset library with semantic search
-2. Composer: Compose assets into scene layout
-3. Validator: Validate for collisions, bounds, style coherence"""
+1. Retriever: Search the asset catalog with metadata search and MMR diversification
+2. Composer: Place assets with the shared deterministic layout engine
+3. Validator: Check collisions, bounds, floating objects, anchors, and style coherence"""
 
     def get_function_schemas(self) -> list[dict[str, Any]]:
         return get_schemas_by_category("kitbash")
@@ -585,7 +633,11 @@ class Orchestrator:
         self.agents["blender"] = BlenderAgent(self.daemon_client)
         self.agents["reconstruction"] = ReconstructionAgent()
         self.agents["generative"] = GenerativeAgent(self.daemon_client, llm_client=self.llm_client)
-        self.agents["kitbash"] = KitbashAgent()
+        self.agents["kitbash"] = KitbashAgent(
+            default_asset_database(),
+            daemon_client=self.daemon_client,
+            llm_client=self.llm_client,
+        )
         self.agents["arbitrary_geometry"] = ArbitraryGeometryAgent(
             self.daemon_client, llm_client=self.llm_client
         )
@@ -645,7 +697,7 @@ class Orchestrator:
         elif branch == PipelineBranch.GENERATIVE:
             plan.steps = self._plan_generative(prompt, session_id, context)
         elif branch == PipelineBranch.KITBASH:
-            plan.steps = self._plan_kitbash(prompt, session_id)
+            plan.steps = self._plan_kitbash(prompt, session_id, context)
         elif branch in (PipelineBranch.SDF, PipelineBranch.GEOMETRY_NODES, PipelineBranch.CODE_SANDBOX):
             plan.steps = self._plan_arbitrary_geometry(prompt, session_id, branch)
         else:
@@ -785,31 +837,73 @@ class Orchestrator:
         ]
         return steps
 
-    def _plan_kitbash(self, prompt: str, session_id: str) -> list[PipelineStep]:
+    def _plan_kitbash(
+        self,
+        prompt: str,
+        session_id: str,
+        context: dict[str, Any] | None = None,
+    ) -> list[PipelineStep]:
         """Plan for kitbash pipeline."""
+        context = context or {}
+        retriever_id = f"{session_id}_retriever"
+        composer_id = f"{session_id}_composer"
+        validator_id = f"{session_id}_validator"
+        render_id = f"{session_id}_render"
+
+        composer_params: dict[str, Any] = {
+            "assets": f"{{{{{retriever_id}.assets}}}}",
+            "constraints": context.get("constraints") or {},
+        }
+        if context.get("area"):
+            composer_params["area"] = context["area"]
+
+        render_params: dict[str, Any] = {
+            "scene_spec": f"{{{{{validator_id}.scene_spec}}}}"
+        }
+        if context.get("render_settings"):
+            render_params["settings"] = context["render_settings"]
+        if context.get("output_dir"):
+            render_params["output_dir"] = context["output_dir"]
+
         steps = [
             PipelineStep(
-                id=f"{session_id}_retriever",
+                id=retriever_id,
                 name="Asset Retrieval",
                 agent="kitbash",
                 function="retriever_search",
-                params={"query": prompt, "filters": {}, "limit": 20},
+                params={
+                    "query": prompt,
+                    "filters": context.get("filters") or {},
+                    "limit": int(context.get("asset_limit", 20)),
+                },
             ),
             PipelineStep(
-                id=f"{session_id}_composer",
+                id=composer_id,
                 name="Scene Composition",
                 agent="kitbash",
                 function="composer_compose",
-                params={"assets": [], "constraints": {}, "area": {}},
-                depends_on=[f"{session_id}_retriever"],
+                params=composer_params,
+                depends_on=[retriever_id],
             ),
             PipelineStep(
-                id=f"{session_id}_validator",
+                id=validator_id,
                 name="Validation",
                 agent="kitbash",
                 function="validator_validate",
-                params={"scene_spec": {}, "checks": ["collision", "bounds", "style"]},
-                depends_on=[f"{session_id}_composer"],
+                params={
+                    "scene_spec": f"{{{{{composer_id}.scene_spec}}}}",
+                    "checks": context.get("checks")
+                    or ["collision", "bounds", "floating", "anchor", "style", "geometry"],
+                },
+                depends_on=[composer_id],
+            ),
+            PipelineStep(
+                id=render_id,
+                name="Render & Export",
+                agent="generative",
+                function="render_scene",
+                params=render_params,
+                depends_on=[validator_id],
             ),
         ]
         return steps

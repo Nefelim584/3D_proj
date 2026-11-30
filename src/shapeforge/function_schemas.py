@@ -109,6 +109,20 @@ BLENDER_FUNCTIONS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "import_asset": {
+        "name": "import_asset",
+        "description": "Import a GLB/GLTF/OBJ/FBX/STL asset under a named root empty",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "name": {"type": "string"},
+                "transform": TRANSFORM_SCHEMA,
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
     "add_custom_mesh": {
         "name": "add_custom_mesh",
         "description": "Add a custom mesh from explicit vertices and faces",
@@ -505,6 +519,7 @@ KITBASH_FUNCTIONS: dict[str, dict[str, Any]] = {
                 "query": {"type": "string"},
                 "filters": {"type": "object"},
                 "limit": {"type": "integer", "default": 20},
+                "diversify": {"type": "boolean", "default": True},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -532,6 +547,7 @@ KITBASH_FUNCTIONS: dict[str, dict[str, Any]] = {
             "properties": {
                 "scene_spec": {"type": "object"},
                 "checks": {"type": "array", "items": {"type": "string"}},
+                "strict": {"type": "boolean", "default": True},
             },
             "required": ["scene_spec"],
             "additionalProperties": False,

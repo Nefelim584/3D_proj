@@ -14,7 +14,7 @@ from typing import Any, cast
 
 import bmesh
 import bpy
-from mathutils import Euler
+from mathutils import Euler, Vector
 
 # Blender runs this file directly, so the package root is not on sys.path.
 PROJECT_SRC = Path(__file__).resolve().parents[2]
@@ -274,6 +274,78 @@ def add_family(params: dict[str, Any]) -> dict[str, Any]:
         "object_id": root.name,
         "family": family,
         "mesh_count": mesh_count,
+    }
+
+
+@register_method("import_asset")
+def import_asset(params: dict[str, Any]) -> dict[str, Any]:
+    """Import a GLB/GLTF/OBJ/FBX/STL asset under a named root empty."""
+    path_value = params.get("path")
+    if not isinstance(path_value, str) or not path_value:
+        raise JsonRpcError(INVALID_PARAMETER, "path is required")
+    path = Path(path_value)
+    if not path.is_file():
+        raise JsonRpcError(INVALID_PARAMETER, f"asset file not found: {path}")
+
+    name = str(params.get("name") or path.stem)
+    transform = params.get("transform")
+    suffix = path.suffix.lower()
+    before = set(bpy.data.objects)
+    try:
+        if suffix in {".glb", ".gltf"}:
+            bpy.ops.import_scene.gltf(filepath=str(path))
+        elif suffix == ".obj":
+            bpy.ops.wm.obj_import(filepath=str(path))
+        elif suffix == ".fbx":
+            bpy.ops.import_scene.fbx(filepath=str(path))
+        elif suffix == ".stl":
+            importer = getattr(bpy.ops.wm, "stl_import", None)
+            if importer is None:
+                importer = getattr(bpy.ops.import_mesh, "stl", None)
+            if importer is None:
+                raise JsonRpcError(INVALID_PARAMETER, "STL import operator is unavailable")
+            importer(filepath=str(path))
+        else:
+            raise JsonRpcError(INVALID_PARAMETER, f"Unsupported asset format: {suffix}")
+    except JsonRpcError:
+        raise
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Failed to import {path.name}: {exc}") from exc
+
+    imported = [obj for obj in bpy.data.objects if obj not in before]
+    mesh_objects = [obj for obj in imported if obj.type == "MESH"]
+    if not mesh_objects:
+        raise JsonRpcError(EXECUTION_FAILED, f"Asset {path.name} contains no mesh objects")
+
+    root = bpy.data.objects.new(name, None)
+    bpy.context.scene.collection.objects.link(root)
+    root.empty_display_type = "PLAIN_AXES"
+    root.empty_display_size = 0.25
+    bpy.context.view_layer.update()
+    imported_set = set(imported)
+    parent_inverse = root.matrix_world.inverted()
+    for obj in imported:
+        if obj.parent is None or obj.parent not in imported_set:
+            obj.parent = root
+            obj.matrix_parent_inverse = parent_inverse
+    _apply_transform(root, transform)
+    bpy.context.view_layer.update()
+
+    points = [
+        obj.matrix_world @ Vector(corner)
+        for obj in mesh_objects
+        for corner in obj.bound_box
+    ]
+    bounds = {
+        "min": [min(point[axis] for point in points) for axis in range(3)],
+        "max": [max(point[axis] for point in points) for axis in range(3)],
+    }
+    return {
+        "object_id": root.name,
+        "name": name,
+        "mesh_count": len(mesh_objects),
+        "object_count": len(imported),
+        "bounds": bounds,
     }
 
 
