@@ -171,6 +171,19 @@ BLENDER_FUNCTIONS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "get_mesh": {
+        "name": "get_mesh",
+        "description": "Read vertices, faces, UVs, normals, materials, and transform from a mesh object",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "world_space": {"type": "boolean"},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
     "add_sdf_mesh": {
         "name": "add_sdf_mesh",
         "description": "Generate mesh from Signed Distance Function using marching cubes",

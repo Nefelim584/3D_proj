@@ -386,6 +386,72 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
     return {"object_id": name, "vertex_count": len(vertices), "face_count": len(faces)}
 
 
+@register_method("get_mesh")
+def get_mesh(params: dict[str, Any]) -> dict[str, Any]:
+    """Read vertices, faces, UVs, normals, materials, and transform from a mesh object."""
+    name = params.get("name")
+    if not name:
+        raise JsonRpcError(INVALID_PARAMETER, "name is required")
+
+    obj = bpy.data.objects.get(str(name))
+    if obj is None:
+        raise JsonRpcError(INVALID_PARAMETER, f"object not found: {name}")
+    if obj.type != "MESH" or obj.data is None:
+        raise JsonRpcError(INVALID_PARAMETER, f"object is not a mesh: {name}")
+    mesh = obj.data
+
+    world_space = bool(params.get("world_space", False))
+    matrix = None
+    if world_space:
+        bpy.context.view_layer.update()
+        matrix = obj.matrix_world
+
+    vertices: list[list[float]] = []
+    normals: list[list[float]] = []
+    for vertex in mesh.vertices:
+        co = matrix @ vertex.co if matrix is not None else vertex.co
+        vertices.append([float(co.x), float(co.y), float(co.z)])
+        normal = vertex.normal
+        if matrix is not None:
+            normal = matrix.to_3x3() @ normal
+            normal.normalize()
+        normals.append([float(normal.x), float(normal.y), float(normal.z)])
+
+    faces = [[int(index) for index in polygon.vertices] for polygon in mesh.polygons]
+
+    uv_by_vertex: list[list[float] | None] = [None] * len(mesh.vertices)
+    if mesh.uv_layers:
+        uv_layer = mesh.uv_layers.active or mesh.uv_layers[0]
+        for polygon in mesh.polygons:
+            for loop_index in polygon.loop_indices:
+                vertex_index = mesh.loops[loop_index].vertex_index
+                uv = uv_layer.data[loop_index].uv
+                if uv_by_vertex[vertex_index] is None:
+                    uv_by_vertex[vertex_index] = [float(uv.x), float(uv.y)]
+    uvs = [uv if uv is not None else [0.0, 0.0] for uv in uv_by_vertex]
+
+    location = obj.location
+    rotation = obj.rotation_euler
+    scale = obj.scale
+    return {
+        "object_id": obj.name,
+        "mesh_name": mesh.name,
+        "vertex_count": len(vertices),
+        "face_count": len(faces),
+        "vertices": vertices,
+        "faces": faces,
+        "uvs": uvs,
+        "normals": normals,
+        "materials": [material.name for material in mesh.materials if material is not None],
+        "transform": {
+            "location": [float(location.x), float(location.y), float(location.z)],
+            "rotation": [float(rotation.x), float(rotation.y), float(rotation.z)],
+            "scale": [float(scale.x), float(scale.y), float(scale.z)],
+        },
+        "world_space": world_space,
+    }
+
+
 @register_method("add_sdf_mesh")
 def add_sdf_mesh(params: dict[str, Any]) -> dict[str, Any]:
     """Add a mesh generated from an SDF through the marching-cubes executor."""

@@ -98,3 +98,70 @@ def test_daemon_health_and_add_family():
             await client.stop_daemon()
 
     asyncio.run(scenario())
+
+
+def test_daemon_mesh_readback_roundtrip():
+    assert BLENDER is not None
+    vertices = [
+        [-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, 0.5, -0.5], [-0.5, 0.5, -0.5],
+        [-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5],
+    ]
+    faces = [
+        [0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1],
+        [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0],
+    ]
+
+    async def scenario():
+        client = BlenderDaemonClient()
+        await client.start_daemon(
+            command=[BLENDER, "--background", "--factory-startup", "--python", str(DAEMON_SCRIPT)],
+            startup_timeout=90,
+        )
+        try:
+            await client.call("clear_scene", {}, timeout=30)
+            added = await client.call(
+                "add_custom_mesh",
+                {"name": "roundtrip_cube", "vertices": vertices, "faces": faces},
+                timeout=30,
+            )
+            assert added["vertex_count"] == 8
+
+            read = await client.call("get_mesh", {"name": "roundtrip_cube"}, timeout=30)
+            assert read["object_id"] == "roundtrip_cube"
+            assert read["vertex_count"] == 8
+            assert read["face_count"] == 6
+            assert len(read["vertices"]) == 8
+            assert len(read["uvs"]) == 8
+            assert len(read["normals"]) == 8
+            assert read["faces"] == faces
+            assert read["transform"]["scale"] == [1.0, 1.0, 1.0]
+
+            await client.call(
+                "transform",
+                {"name": "roundtrip_cube", "transform": {"location": [2.0, 0.0, 0.0]}},
+                timeout=30,
+            )
+            world = await client.call(
+                "get_mesh", {"name": "roundtrip_cube", "world_space": True}, timeout=30
+            )
+            assert world["vertices"][0][0] == pytest.approx(1.5)
+            local = await client.call("get_mesh", {"name": "roundtrip_cube"}, timeout=30)
+            assert local["vertices"][0][0] == pytest.approx(-0.5)
+
+            await client.call("clear_scene", {}, timeout=30)
+            await client.call(
+                "add_custom_mesh",
+                {"name": "roundtrip_again", "vertices": read["vertices"], "faces": read["faces"]},
+                timeout=30,
+            )
+            reread = await client.call("get_mesh", {"name": "roundtrip_again"}, timeout=30)
+            assert reread["vertex_count"] == 8
+            assert reread["face_count"] == 6
+            assert reread["faces"] == faces
+
+            with pytest.raises(BlenderDaemonError, match="object not found"):
+                await client.call("get_mesh", {"name": "missing_mesh"}, timeout=30)
+        finally:
+            await client.stop_daemon()
+
+    asyncio.run(scenario())
