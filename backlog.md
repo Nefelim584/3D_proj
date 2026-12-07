@@ -124,8 +124,8 @@
 - [ ] G.4 Cache imported assets (avoid re-import on rebuild)
 - [x] G.5 `.meta.json` schema: id, category, style, tags, dimensions, anchor_points, placement_constraints — `AssetRecord` + sidecar loader in `assets.py`
 - [ ] G.6 Auto-generate metadata on first import
-- [ ] G.7 CLI: `shapeforge asset scan assets/` — batch generate metadata
-- [ ] G.8 CLI: `shapeforge asset list` / `shapeforge asset info <id>`
+- [x] G.7 CLI: `shapeforge asset scan assets/` — batch generate metadata
+- [x] G.8 CLI: `shapeforge asset list` / `shapeforge asset info <id>`
 - [x] G.9 Asset versioning (hash-based) — content hash in `AssetRecord.version`
 
 **Verification:** Scene with `type = "asset"` renders correctly; asset CLI works. Daemon import + kitbash render path covered by `tests/test_kitbash_e2e_blender.py`.
@@ -144,7 +144,7 @@
 - [ ] H.6 ChromaDB/Qdrant local instance + embedding model (blocked: no embedding provider in `llm_clients`)
 - [ ] H.7 Index: description + tags + style + materials + category (lexical field-weighted index exists in `assets.py`)
 - [x] H.8 MMR diversification for retrieval — `mmr_select` in `kitbash.py`
-- [ ] H.9 CLI: `shapeforge asset index`, `shapeforge asset search "query"`, `shapeforge asset stats`
+- [~] H.9 CLI: `shapeforge asset index`, `shapeforge asset search "query"`, `shapeforge asset stats` — `search` shipped; `index`/`stats` open
 
 **Verification:** Semantic search returns relevant assets; MMR diversifies
 
@@ -231,7 +231,7 @@ Phase C (Ref Dimension):  ██████████████████
 Phase D (Compiler):       ████████████████████ 100% ✅
 Phase E (Blender Tests):  ████████████████████ 100% ✅
 Phase F (Primitives):     ████████████████████ 100% ✅
-Phase G (Asset Import):   ██████░░░░░░░░░░░░░░  30%
+Phase G (Asset Import):   ██████████░░░░░░░░░░  50%
 Phase H (Asset Library):  ███░░░░░░░░░░░░░░░░░  15%
 Phase I (Composition):    ████████████████░░░░  80%
 Phase J (Polish):         ░░░░░░░░░░░░░░░░░░░░  0%
@@ -243,8 +243,8 @@ Phase K (Infra):          █████████░░░░░░░░░
 ## Priority Order
 
 1. **Soak gate** — `PHOTO3D_SOAK_SECONDS=3600` daemon run (verification, not a feature)
-2. **Phase 9 remainder** — add `shapeforge generative`/`kitbash`/`asset` commands, migrate `photo-to-3d`; `shapeforge compose` (I.6) is shipped
-3. **G remainder** — `type = "asset"` TOML, mesh metadata extraction, import cache, asset CLI
+2. **Phase 9 remainder** — migrate `photo-to-3d`; `shapeforge compose`/`generative`/`asset` are shipped
+3. **G remainder** — `type = "asset"` TOML, mesh metadata extraction, import cache
 4. **H.6–H.7** — vector/embedding backend, only when an embedding provider exists
 5. **J** — Polish
 6. **K** — Ongoing hygiene

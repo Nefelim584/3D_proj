@@ -16,8 +16,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .assets import AssetDatabase
+from .assets import AssetDatabase, AssetError
 from .core import REGISTRY, StructureError
+from .llm_clients import LLMError, create_llm_client
 from .orchestrator import Orchestrator
 from .scene import Scene
 from .types import ExecutionContext, PipelineBranch
@@ -317,6 +318,24 @@ def _load_json_object(path: str, what: str) -> dict[str, Any]:
     return payload
 
 
+def _render_settings(args: argparse.Namespace) -> dict[str, Any]:
+    resolution_x, resolution_y = _parse_resolution(args.resolution)
+    if args.samples < 1:
+        raise ValueError("--samples must be at least 1")
+    settings: dict[str, Any] = {
+        "render": {
+            "engine": args.engine,
+            "resolution_x": resolution_x,
+            "resolution_y": resolution_y,
+            "samples": args.samples,
+            "denoise": not args.no_denoiser,
+        }
+    }
+    if getattr(args, "ground", None) is not None:
+        settings["ground"] = bool(args.ground)
+    return settings
+
+
 def _compose_context(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
     try:
         filters = json.loads(args.filters or "{}")
@@ -333,22 +352,8 @@ def _compose_context(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
         raise ValueError("constraints.area must be an object with width/depth")
     if args.limit < 1:
         raise ValueError("--limit must be at least 1")
-    if args.samples < 1:
-        raise ValueError("--samples must be at least 1")
 
-    resolution_x, resolution_y = _parse_resolution(args.resolution)
-    settings: dict[str, Any] = {
-        "render": {
-            "engine": args.engine,
-            "resolution_x": resolution_x,
-            "resolution_y": resolution_y,
-            "samples": args.samples,
-            "denoise": not args.no_denoiser,
-        }
-    }
-    if args.ground is not None:
-        settings["ground"] = bool(args.ground)
-
+    settings = _render_settings(args)
     output_dir = Path(args.output) if args.output else (
         Path("out") / "compose" / datetime.now().strftime("%Y%m%d-%H%M%S")
     )
@@ -389,6 +394,39 @@ def _step_artifact(execution: ExecutionContext, suffix: str) -> dict[str, Any]:
         if step_id.endswith(suffix) and isinstance(value, dict):
             return value
     return {}
+
+
+async def _execute_pipeline(
+    args: argparse.Namespace,
+    context: dict[str, Any],
+    orchestrator: Orchestrator,
+    branch: PipelineBranch,
+) -> ExecutionContext | None:
+    started = False
+    try:
+        if not getattr(orchestrator.daemon_client, "is_running", False):
+            try:
+                blender = args.blender or find_blender()
+            except SystemExit as exc:
+                print(str(exc), file=sys.stderr)
+                return None
+            await orchestrator.daemon_client.start_daemon(blender_executable=blender)
+            started = True
+        return await orchestrator.run(args.prompt, branch=branch, context=context)
+    except Exception as exc:
+        print(f"Pipeline failed: {exc}", file=sys.stderr)
+        return None
+    finally:
+        if started:
+            await orchestrator.daemon_client.stop_daemon()
+        await orchestrator.aclose()
+
+
+def _write_report(output_dir: Path, filename: str, report: dict[str, Any]) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / filename
+    path.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
+    return path
 
 
 def _build_compose_report(
@@ -439,37 +477,12 @@ async def _run_compose(
     output_dir: Path,
     orchestrator: Orchestrator,
 ) -> int:
-    started = False
-    execution: ExecutionContext | None = None
-    try:
-        if not getattr(orchestrator.daemon_client, "is_running", False):
-            try:
-                blender = args.blender or find_blender()
-            except SystemExit as exc:
-                print(str(exc), file=sys.stderr)
-                return 1
-            await orchestrator.daemon_client.start_daemon(blender_executable=blender)
-            started = True
-        try:
-            execution = await orchestrator.run(
-                args.prompt, branch=PipelineBranch.KITBASH, context=context
-            )
-        except Exception as exc:
-            print(f"Compose failed: {exc}", file=sys.stderr)
-            return 1
-    finally:
-        if started:
-            await orchestrator.daemon_client.stop_daemon()
-        await orchestrator.aclose()
-
+    execution = await _execute_pipeline(args, context, orchestrator, PipelineBranch.KITBASH)
     if execution is None:
-        print("Compose failed: no execution context was produced", file=sys.stderr)
         return 1
 
     report = _build_compose_report(args.prompt, execution, output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    report_path = output_dir / "composition_report.json"
-    report_path.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
+    report_path = _write_report(output_dir, "composition_report.json", report)
 
     if report["status"] != "ok":
         print(
@@ -504,6 +517,252 @@ def cmd_compose(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     return asyncio.run(_run_compose(args, context, output_dir, orchestrator))
+
+
+def _generative_context(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
+    constraints = _load_json_object(args.constraints, "constraints file") if args.constraints else {}
+    if args.area:
+        constraints["area"] = _parse_area(args.area)
+    area = constraints.get("area")
+    if area is not None and not isinstance(area, dict):
+        raise ValueError("constraints.area must be an object with width/depth")
+
+    layout_rules: dict[str, Any] = {}
+    if args.seed is not None:
+        layout_rules["seed"] = args.seed
+    settings = _render_settings(args)
+    output_dir = Path(args.output) if args.output else (
+        Path("out") / "generative" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    )
+    context: dict[str, Any] = {
+        "constraints": constraints,
+        "layout_rules": layout_rules,
+        "render_settings": settings,
+        "output_dir": str(output_dir),
+    }
+    return context, output_dir
+
+
+def _build_generative_orchestrator(args: argparse.Namespace) -> Orchestrator:
+    llm_client = None
+    if args.provider:
+        llm_client = create_llm_client(
+            args.provider,
+            base_url=args.base_url,
+            api_key=args.api_key,
+            model=args.model,
+        )
+    return Orchestrator(llm_client=llm_client)
+
+
+def _build_generative_report(
+    prompt: str,
+    execution: ExecutionContext,
+    output_dir: Path,
+) -> dict[str, Any]:
+    planner = _step_artifact(execution, "_planner")
+    modeler = _step_artifact(execution, "_modeler")
+    layout = _step_artifact(execution, "_layout")
+    rendered = _step_artifact(execution, "_render")
+    report: dict[str, Any] = {
+        "status": "ok",
+        "prompt": prompt,
+        "session_id": execution.session_id,
+        "branch": execution.branch.value,
+        "plan": planner.get("plan", {}),
+        "modeler": {"object_count": modeler.get("object_count")},
+        "layout": {
+            "object_count": layout.get("object_count"),
+            "warnings": layout.get("warnings", []),
+        },
+        "render": rendered,
+        "outputs": {
+            "render": rendered.get("render_path"),
+            "glb": rendered.get("glb_path"),
+            "blend": rendered.get("blend_path"),
+            "report": str(output_dir / "generative_report.json"),
+        },
+    }
+    error = execution.metadata.get("error")
+    if error:
+        report["status"] = "failed"
+        report["error"] = error
+        report["failed_step"] = execution.metadata.get("failed_step")
+    return report
+
+
+async def _run_generative(
+    args: argparse.Namespace,
+    context: dict[str, Any],
+    output_dir: Path,
+    orchestrator: Orchestrator,
+) -> int:
+    execution = await _execute_pipeline(args, context, orchestrator, PipelineBranch.GENERATIVE)
+    if execution is None:
+        return 1
+
+    report = _build_generative_report(args.prompt, execution, output_dir)
+    report_path = _write_report(output_dir, "generative_report.json", report)
+
+    if report["status"] != "ok":
+        print(
+            f"Generative pipeline failed at {report.get('failed_step')}: {report.get('error')}",
+            file=sys.stderr,
+        )
+        print(f"Report: {report_path}", file=sys.stderr)
+        return 1
+
+    plan = report["plan"] or {}
+    modeler = report["modeler"]
+    layout = report["layout"]
+    warnings = layout.get("warnings") or []
+    print(
+        f"Planned {len(plan.get('nodes') or [])} family node(s); "
+        f"generated {modeler.get('object_count') or 0} object(s)"
+    )
+    print(f"Layout warnings: {len(warnings)}")
+    for label, key in (("Render", "render"), ("GLB", "glb"), ("Blend", "blend")):
+        path = report["outputs"].get(key)
+        if path:
+            print(f"  {label}: {path}")
+    print(f"  Report: {report_path}")
+    return 0
+
+
+def cmd_generative(args: argparse.Namespace) -> int:
+    try:
+        context, output_dir = _generative_context(args)
+        orchestrator = _build_generative_orchestrator(args)
+    except (ValueError, LLMError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    return asyncio.run(_run_generative(args, context, output_dir, orchestrator))
+
+
+def _asset_catalog_path(args: argparse.Namespace) -> Path:
+    return Path(
+        args.catalog
+        or os.environ.get("SHAPEFORGE_ASSET_CATALOG", "assets/.shapeforge_catalog.json")
+    )
+
+
+def _load_asset_database(args: argparse.Namespace) -> AssetDatabase:
+    catalog = _asset_catalog_path(args)
+    if not catalog.is_file():
+        raise FileNotFoundError(f"asset catalog not found: {catalog}")
+    return AssetDatabase(catalog)
+
+
+def _format_dimensions(record: Any) -> str:
+    dimensions = record.dimensions
+    if not dimensions:
+        return "-"
+    return (
+        f"{dimensions['width']:.2f}x{dimensions['depth']:.2f}x"
+        f"{dimensions['height']:.2f}m"
+    )
+
+
+def cmd_asset_scan(args: argparse.Namespace) -> int:
+    catalog = _asset_catalog_path(args)
+    library = Path(
+        args.directory
+        or os.environ.get("SHAPEFORGE_ASSET_LIBRARY", "assets/library")
+    )
+    try:
+        database = AssetDatabase(catalog)
+        records = database.scan(library, recursive=not args.no_recursive, save=True)
+    except (AssetError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Indexed {len(records)} asset(s) from {library}")
+    print(f"Catalog: {catalog} ({len(database)} total)")
+    return 0
+
+
+def cmd_asset_list(args: argparse.Namespace) -> int:
+    try:
+        database = _load_asset_database(args)
+    except (AssetError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    records = database.all()
+    if args.category:
+        records = [record for record in records if record.category == args.category]
+    if args.style:
+        records = [record for record in records if (record.style or "") == args.style]
+    if args.json:
+        print(json.dumps([record.to_dict() for record in records], indent=2, default=str))
+        return 0
+    if not records:
+        print("No assets in catalog.")
+        return 0
+    print(f"{'id':<24} {'category':<12} {'style':<12} {'dimensions':<20} name")
+    for record in records:
+        print(
+            f"{record.id:<24} {record.category:<12} {record.style or '-':<12} "
+            f"{_format_dimensions(record):<20} {record.name}"
+        )
+    return 0
+
+
+def cmd_asset_info(args: argparse.Namespace) -> int:
+    try:
+        database = _load_asset_database(args)
+    except (AssetError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    record = database.get(args.asset_id)
+    if record is None:
+        print(
+            f"Unknown asset {args.asset_id!r}. Run 'shapeforge asset list'.",
+            file=sys.stderr,
+        )
+        return 1
+    if args.json:
+        print(json.dumps(record.to_dict(), indent=2, default=str))
+        return 0
+    print(f"{record.id}: {record.name}")
+    print(f"  category: {record.category}")
+    print(f"  style: {record.style or '-'}")
+    print(f"  tags: {', '.join(record.tags) or '-'}")
+    print(f"  dimensions: {_format_dimensions(record)}")
+    print(f"  path: {record.path or '-'}")
+    print(f"  version: {record.version or '-'}")
+    if record.anchors:
+        print(f"  anchors: {len(record.anchors)}")
+    return 0
+
+
+def cmd_asset_search(args: argparse.Namespace) -> int:
+    try:
+        database = _load_asset_database(args)
+    except (AssetError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    filters: dict[str, Any] = {}
+    if args.category:
+        filters["category"] = args.category
+    if args.style:
+        filters["style"] = args.style
+    matches = database.search(args.query, filters, limit=args.limit)
+    if args.json:
+        print(json.dumps(
+            [{"asset": match.asset.to_dict(), "score": match.score} for match in matches],
+            indent=2,
+            default=str,
+        ))
+        return 0
+    if not matches:
+        print("No matching assets.")
+        return 0
+    print(f"{'id':<24} {'score':>6}  {'category':<12} name")
+    for match in matches:
+        print(
+            f"{match.asset.id:<24} {match.score:6.2f}  "
+            f"{match.asset.category:<12} {match.asset.name}"
+        )
+    return 0
 
 
 def cmd_open(args: argparse.Namespace) -> int:
@@ -622,6 +881,66 @@ def main(argv: list[str] | None = None) -> int:
                         help="Disable the ground plane")
     p.add_argument("--blender", help="Blender executable (default: autodetect)")
     p.set_defaults(func=cmd_compose)
+    p = sub.add_parser(
+        "generative",
+        help="Generate a parametric scene from text and render it",
+        description="Plan, instantiate, lay out, and render a parametric scene from a text prompt.",
+        epilog="Example: shapeforge generative \"wooden table with 4 chairs\" --area 5x5m",
+    )
+    p.add_argument("prompt", help="Text description of the scene")
+    p.add_argument("-o", "--output", help="Output directory (default: out/generative/<timestamp>)")
+    p.add_argument("--constraints", help="JSON file with planner constraints (nodes, environment, area, name, ...)")
+    p.add_argument("--area", help="Scene area as WIDTHxDEPTH, e.g. 5x5m")
+    p.add_argument("--seed", type=int, help="Layout seed")
+    p.add_argument("--provider", choices=["local", "ollama", "openai", "llamacpp", "gemini"],
+                   help="LLM provider for the planner (default: deterministic planner)")
+    p.add_argument("--model", default="qwen3.5-4b", help="Model name for --provider")
+    p.add_argument("--base-url", help="Custom API base URL for --provider")
+    p.add_argument("--api-key", help="API key for cloud providers")
+    p.add_argument("--engine", choices=["CYCLES", "EEVEE", "WORKBENCH"], default="CYCLES",
+                   help="Render engine (default: CYCLES)")
+    p.add_argument("--resolution", default="1600x1000", help="Render resolution as WIDTHxHEIGHT")
+    p.add_argument("--samples", type=int, default=256, help="Render samples")
+    p.add_argument("--no-denoiser", action="store_true", help="Disable denoiser (Cycles only)")
+    ground = p.add_mutually_exclusive_group()
+    ground.add_argument("--ground", dest="ground", action="store_true", default=None,
+                        help="Force a ground plane")
+    ground.add_argument("--no-ground", dest="ground", action="store_false", default=None,
+                        help="Disable the ground plane")
+    p.add_argument("--blender", help="Blender executable (default: autodetect)")
+    p.set_defaults(func=cmd_generative)
+    p = sub.add_parser("asset", help="Manage the asset catalog")
+    asset_sub = p.add_subparsers(dest="asset_command", required=True)
+
+    ap = asset_sub.add_parser("scan", help="Index a mesh directory into the catalog")
+    ap.add_argument("directory", nargs="?",
+                    help="Directory with GLB/GLTF/OBJ/FBX/STL files (default: SHAPEFORGE_ASSET_LIBRARY)")
+    ap.add_argument("--catalog", help="Catalog JSON path (default: SHAPEFORGE_ASSET_CATALOG)")
+    ap.add_argument("--no-recursive", action="store_true", help="Only scan the top directory")
+    ap.set_defaults(func=cmd_asset_scan)
+
+    lp = asset_sub.add_parser("list", help="List catalog assets")
+    lp.add_argument("--catalog", help="Catalog JSON path (default: SHAPEFORGE_ASSET_CATALOG)")
+    lp.add_argument("--category", help="Only show this category")
+    lp.add_argument("--style", help="Only show this style")
+    lp.add_argument("--json", action="store_true", help="Print full asset records as JSON")
+    lp.set_defaults(func=cmd_asset_list)
+
+    ip = asset_sub.add_parser("info", help="Show one catalog asset")
+    ip.add_argument("asset_id", help="Asset id")
+    ip.add_argument("--catalog", help="Catalog JSON path (default: SHAPEFORGE_ASSET_CATALOG)")
+    ip.add_argument("--json", action="store_true", help="Print the full asset record as JSON")
+    ip.set_defaults(func=cmd_asset_info)
+
+    sp = asset_sub.add_parser("search", help="Search catalog assets")
+    sp.add_argument("query", help="Search query")
+    sp.add_argument("--catalog", help="Catalog JSON path (default: SHAPEFORGE_ASSET_CATALOG)")
+    sp.add_argument("--category", help="Only search this category")
+    sp.add_argument("--style", help="Only search this style")
+    sp.add_argument("--limit", type=int, default=10, help="Maximum results (default: 10)")
+    sp.add_argument("--json", action="store_true", help="Print results with scores as JSON")
+    sp.set_defaults(func=cmd_asset_search)
+
     p = sub.add_parser("detail", help="Post-process .blend with Geometry Nodes detail modifiers")
     p.add_argument("blend", help="Input .blend file")
     p.add_argument("-o", "--output", help="Output .blend file (default: overwrite input)")
