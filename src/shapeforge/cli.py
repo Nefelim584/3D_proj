@@ -401,10 +401,11 @@ async def _execute_pipeline(
     context: dict[str, Any],
     orchestrator: Orchestrator,
     branch: PipelineBranch,
+    start_daemon: bool = True,
 ) -> ExecutionContext | None:
     started = False
     try:
-        if not getattr(orchestrator.daemon_client, "is_running", False):
+        if start_daemon and not getattr(orchestrator.daemon_client, "is_running", False):
             try:
                 blender = args.blender or find_blender()
             except SystemExit as exc:
@@ -765,6 +766,142 @@ def cmd_asset_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reconstruct_context(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
+    images: list[str] = []
+    for raw in args.images:
+        path = Path(raw).expanduser()
+        if not path.is_file():
+            raise ValueError(f"input photo not found: {path}")
+        images.append(str(path.resolve()))
+    if args.reference_dimension is not None and args.reference_dimension <= 0:
+        raise ValueError("--reference-dimension must be positive")
+    output_dir = Path(args.output) if args.output else (
+        Path("out") / "reconstruct" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    )
+    context: dict[str, Any] = {
+        "image_paths": images,
+        "output_dir": str(output_dir),
+        "prompt": args.prompt or "",
+        "reference_dimension_m": args.reference_dimension,
+        "reference_axis": args.reference_axis,
+        "enable_critic": bool(args.enable_critic),
+    }
+    return context, output_dir
+
+
+def _build_reconstruct_orchestrator(args: argparse.Namespace) -> Orchestrator:
+    from photo_to_3d.config import AppConfig
+
+    config = AppConfig.from_env()
+    if args.provider:
+        config.models.provider = args.provider
+    if args.vision_model:
+        config.models.vision_model = args.vision_model
+    if args.api_key:
+        config.models.api_key = args.api_key
+    if args.base_url:
+        config.models.base_url = args.base_url
+    if args.blender:
+        config.blender.executable = Path(args.blender)
+    config.models.resolve_vision_model()
+    return Orchestrator(reconstruction_config=config)
+
+
+def _build_reconstruct_report(
+    prompt: str,
+    execution: ExecutionContext,
+    output_dir: Path,
+) -> dict[str, Any]:
+    gatekeeper = _step_artifact(execution, "_gatekeeper")
+    analyzer = _step_artifact(execution, "_analyzer")
+    modeler = _step_artifact(execution, "_modeler")
+    critic = _step_artifact(execution, "_critic")
+    report: dict[str, Any] = {
+        "status": "ok",
+        "prompt": prompt,
+        "session_id": execution.session_id,
+        "branch": execution.branch.value,
+        "gatekeeper": {
+            "passed": gatekeeper.get("passed"),
+            "contact_sheet_path": gatekeeper.get("contact_sheet_path"),
+            "image_paths": gatekeeper.get("image_paths", []),
+        },
+        "decomposition": analyzer.get("decomposition"),
+        "model": {
+            "model_path": modeler.get("model_path"),
+            "blend_path": modeler.get("blend_path"),
+            "script_path": modeler.get("script_path"),
+            "renders": modeler.get("renders", []),
+        },
+        "critic": critic or None,
+        "outputs": {
+            "model": modeler.get("model_path"),
+            "blend": modeler.get("blend_path"),
+            "renders": modeler.get("renders", []),
+            "report": str(output_dir / "reconstruction_report.json"),
+        },
+    }
+    error = execution.metadata.get("error")
+    if error:
+        report["status"] = "failed"
+        report["error"] = error
+        report["failed_step"] = execution.metadata.get("failed_step")
+    return report
+
+
+async def _run_reconstruct(
+    args: argparse.Namespace,
+    context: dict[str, Any],
+    output_dir: Path,
+    orchestrator: Orchestrator,
+) -> int:
+    execution = await _execute_pipeline(
+        args,
+        context,
+        orchestrator,
+        PipelineBranch.RECONSTRUCTION,
+        start_daemon=False,
+    )
+    if execution is None:
+        return 1
+
+    report = _build_reconstruct_report(args.prompt or "", execution, output_dir)
+    report_path = _write_report(output_dir, "reconstruction_report.json", report)
+
+    if report["status"] != "ok":
+        print(
+            f"Reconstruction failed at {report.get('failed_step')}: {report.get('error')}",
+            file=sys.stderr,
+        )
+        print(f"Report: {report_path}", file=sys.stderr)
+        return 1
+
+    model = report["model"]
+    decomposition = report["decomposition"] or {}
+    family = decomposition.get("family") if isinstance(decomposition, dict) else None
+    label = family.get("type") if isinstance(family, dict) else "object"
+    renders = model.get("renders") or []
+    print(f"Reconstructed {label}: {model.get('model_path')}")
+    if model.get("blend_path"):
+        print(f"  Blend: {model['blend_path']}")
+    print(f"  Renders: {len(renders)}")
+    critic = report.get("critic") or {}
+    if critic.get("critic_score") is not None:
+        print(f"  Critic score: {critic['critic_score']}")
+    print(f"  Report: {report_path}")
+    return 0
+
+
+def cmd_reconstruct(args: argparse.Namespace) -> int:
+    try:
+        context, output_dir = _reconstruct_context(args)
+        orchestrator = _build_reconstruct_orchestrator(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    return asyncio.run(_run_reconstruct(args, context, output_dir, orchestrator))
+
+
 def cmd_open(args: argparse.Namespace) -> int:
     forwarded = ["--ui"]
     if args.scene:
@@ -940,6 +1077,29 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--limit", type=int, default=10, help="Maximum results (default: 10)")
     sp.add_argument("--json", action="store_true", help="Print results with scores as JSON")
     sp.set_defaults(func=cmd_asset_search)
+
+    p = sub.add_parser(
+        "reconstruct",
+        help="Reconstruct a 3D model from photos",
+        description="Run preprocessing, gatekeeping, vision decomposition, deterministic build, "
+                    "and an optional visual critic through the Orchestrator.",
+        epilog="Example: shapeforge reconstruct chair.jpg --prompt \"wooden chair\" -o out/chair",
+    )
+    p.add_argument("images", nargs="+", help="Input photo paths")
+    p.add_argument("-o", "--output", help="Output directory (default: out/reconstruct/<timestamp>)")
+    p.add_argument("--prompt", help="Object description hint")
+    p.add_argument("--reference-dimension", type=float,
+                   help="Known physical dimension in meters for scale resolution")
+    p.add_argument("--reference-axis", choices=["width", "depth", "height"], default="height",
+                   help="Axis described by --reference-dimension (default: height)")
+    p.add_argument("--enable-critic", action="store_true",
+                   help="Run the visual critic after the build")
+    p.add_argument("--provider", help="Vision provider: local, ollama, openai, gemini")
+    p.add_argument("--vision-model", help="VLM model identifier")
+    p.add_argument("--api-key", help="API key for cloud providers")
+    p.add_argument("--base-url", help="Custom API base URL for --provider")
+    p.add_argument("--blender", help="Blender executable (default: autodetect)")
+    p.set_defaults(func=cmd_reconstruct)
 
     p = sub.add_parser("detail", help="Post-process .blend with Geometry Nodes detail modifiers")
     p.add_argument("blend", help="Input .blend file")

@@ -637,12 +637,14 @@ class Orchestrator:
         *,
         daemon_client: Any = None,
         asset_database: AssetDatabase | None = None,
+        reconstruction_config: Any = None,
     ):
         self.llm_client = llm_client
         self.daemon_client = (
             daemon_client if daemon_client is not None else BlenderDaemonClient()
         )
         self.asset_database = asset_database
+        self.reconstruction_config = reconstruction_config
         self.agents: dict[str, ToolAgent] = {}
         self._register_default_agents()
         self.session_store = SessionStore()
@@ -655,7 +657,7 @@ class Orchestrator:
             else default_asset_database()
         )
         self.agents["blender"] = BlenderAgent(self.daemon_client)
-        self.agents["reconstruction"] = ReconstructionAgent()
+        self.agents["reconstruction"] = ReconstructionAgent(config=self.reconstruction_config)
         self.agents["generative"] = GenerativeAgent(self.daemon_client, llm_client=self.llm_client)
         self.agents["kitbash"] = KitbashAgent(
             database,

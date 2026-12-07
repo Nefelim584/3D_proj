@@ -243,7 +243,7 @@ Phase K (Infra):          █████████░░░░░░░░░
 ## Priority Order
 
 1. **Soak gate** — `PHOTO3D_SOAK_SECONDS=3600` daemon run (verification, not a feature)
-2. **Phase 9 remainder** — migrate `photo-to-3d`; `shapeforge compose`/`generative`/`asset` are shipped
+2. **Phase 9 remainder** — point `photo-to-3d` at `ReconstructionAgent` (the `shapeforge reconstruct` path ships); `shapeforge compose`/`generative`/`asset` are shipped
 3. **G remainder** — `type = "asset"` TOML, mesh metadata extraction, import cache
 4. **H.6–H.7** — vector/embedding backend, only when an embedding provider exists
 5. **J** — Polish
