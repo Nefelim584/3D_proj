@@ -29,6 +29,7 @@ from .core import (
     text,
 )
 from .materials import PRESETS, Material
+from .orchestrator import Orchestrator
 from .scene import Scene
 from .structures import __all__ as _structure_names
 from .structures import *  # noqa: F401,F403
@@ -58,8 +59,8 @@ def unregister() -> None:
 
 
 __all__ = [
-    "REGISTRY", "Group", "Material", "PRESETS", "Params", "Part", "Scene", "Structure", "StructureError",
-    "Transform", "angle", "choice", "create", "default_unit", "flag", "integer", "items", "length",
-    "material", "nested", "number", "parse_angle", "parse_length", "structure", "text",
+    "Orchestrator", "REGISTRY", "Group", "Material", "PRESETS", "Params", "Part", "Scene", "Structure",
+    "StructureError", "Transform", "angle", "choice", "create", "default_unit", "flag", "integer", "items",
+    "length", "material", "nested", "number", "parse_angle", "parse_length", "structure", "text",
     *_structure_names,
 ]

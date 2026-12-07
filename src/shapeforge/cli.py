@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import textwrap
 from dataclasses import MISSING
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
+from .assets import AssetDatabase
 from .core import REGISTRY, StructureError
+from .orchestrator import Orchestrator
 from .scene import Scene
-from .units import format_length
+from .types import ExecutionContext, PipelineBranch
+from .units import UnitError, format_length, parse_length
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 ENTRY = PACKAGE_DIR / "blender" / "entry.py"
@@ -188,7 +196,6 @@ def cmd_detail(args: argparse.Namespace) -> int:
         return 1
 
 def cmd_generate(args: argparse.Namespace) -> int:
-    import asyncio
     from .gateway.factory import ModelGatewayFactory
     from .text_to_scene_prompts import build_messages, load_few_shot_examples
     from .scene import Scene
@@ -274,6 +281,231 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     return 0
 
+
+def _parse_resolution(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"\s*(\d+)\s*[x×]\s*(\d+)\s*", value)
+    if match is None:
+        raise ValueError(f"invalid resolution {value!r}; expected WIDTHxHEIGHT")
+    width, height = int(match.group(1)), int(match.group(2))
+    if width <= 0 or height <= 0:
+        raise ValueError("resolution must be positive")
+    return width, height
+
+
+def _parse_area(value: str) -> dict[str, float]:
+    parts = re.split(r"\s*[x×]\s*", value.strip())
+    if len(parts) != 2 or not all(parts):
+        raise ValueError(f"invalid area {value!r}; expected WIDTHxDEPTH (e.g. 6x4m)")
+    try:
+        width, depth = (parse_length(part) for part in parts)
+    except UnitError as exc:
+        raise ValueError(str(exc)) from None
+    if width <= 0 or depth <= 0:
+        raise ValueError("area dimensions must be positive")
+    return {"width": width, "depth": depth}
+
+
+def _load_json_object(path: str, what: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValueError(f"cannot read {what} {path}: {exc}") from None
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in {what} {path}: {exc}") from None
+    if not isinstance(payload, dict):
+        raise ValueError(f"{what} must contain a JSON object")
+    return payload
+
+
+def _compose_context(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
+    try:
+        filters = json.loads(args.filters or "{}")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--filters is not valid JSON: {exc}") from None
+    if not isinstance(filters, dict):
+        raise ValueError("--filters must be a JSON object")
+
+    constraints = _load_json_object(args.constraints, "constraints file") if args.constraints else {}
+    if args.seed is not None:
+        constraints["seed"] = args.seed
+    area = _parse_area(args.area) if args.area else constraints.get("area")
+    if area is not None and not isinstance(area, dict):
+        raise ValueError("constraints.area must be an object with width/depth")
+    if args.limit < 1:
+        raise ValueError("--limit must be at least 1")
+    if args.samples < 1:
+        raise ValueError("--samples must be at least 1")
+
+    resolution_x, resolution_y = _parse_resolution(args.resolution)
+    settings: dict[str, Any] = {
+        "render": {
+            "engine": args.engine,
+            "resolution_x": resolution_x,
+            "resolution_y": resolution_y,
+            "samples": args.samples,
+            "denoise": not args.no_denoiser,
+        }
+    }
+    if args.ground is not None:
+        settings["ground"] = bool(args.ground)
+
+    output_dir = Path(args.output) if args.output else (
+        Path("out") / "compose" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    )
+    context: dict[str, Any] = {
+        "filters": filters,
+        "constraints": constraints,
+        "asset_limit": args.limit,
+        "diversify": not args.no_diversify,
+        "render_settings": settings,
+        "output_dir": str(output_dir),
+    }
+    if area is not None:
+        context["area"] = area
+    return context, output_dir
+
+
+def _build_compose_orchestrator(args: argparse.Namespace) -> Orchestrator:
+    database: AssetDatabase | None = None
+    if args.catalog or args.library:
+        catalog = Path(
+            args.catalog
+            or os.environ.get("SHAPEFORGE_ASSET_CATALOG", "assets/.shapeforge_catalog.json")
+        )
+        library = Path(
+            args.library
+            or os.environ.get("SHAPEFORGE_ASSET_LIBRARY", "assets/library")
+        )
+        database = AssetDatabase(catalog)
+        if library.is_dir():
+            database.scan(library, save=True)
+        elif args.library:
+            raise ValueError(f"asset library not found: {library}")
+    return Orchestrator(asset_database=database)
+
+
+def _step_artifact(execution: ExecutionContext, suffix: str) -> dict[str, Any]:
+    for step_id, value in execution.artifacts.items():
+        if step_id.endswith(suffix) and isinstance(value, dict):
+            return value
+    return {}
+
+
+def _build_compose_report(
+    prompt: str,
+    execution: ExecutionContext,
+    output_dir: Path,
+) -> dict[str, Any]:
+    retrieved = _step_artifact(execution, "_retriever")
+    composed = _step_artifact(execution, "_composer")
+    validated = _step_artifact(execution, "_validator")
+    rendered = _step_artifact(execution, "_render")
+    validation = dict(validated)
+    validation.pop("scene_spec", None)
+    report: dict[str, Any] = {
+        "status": "ok",
+        "prompt": prompt,
+        "session_id": execution.session_id,
+        "branch": execution.branch.value,
+        "retrieved": {
+            "count": retrieved.get("count"),
+            "assets": retrieved.get("assets", []),
+        },
+        "composition": {
+            "object_count": composed.get("object_count"),
+            "elements": composed.get("elements", []),
+            "warnings": composed.get("warnings", []),
+        },
+        "validation": validation,
+        "render": rendered,
+        "outputs": {
+            "render": rendered.get("render_path"),
+            "glb": rendered.get("glb_path"),
+            "blend": rendered.get("blend_path"),
+            "report": str(output_dir / "composition_report.json"),
+        },
+    }
+    error = execution.metadata.get("error")
+    if error:
+        report["status"] = "failed"
+        report["error"] = error
+        report["failed_step"] = execution.metadata.get("failed_step")
+    return report
+
+
+async def _run_compose(
+    args: argparse.Namespace,
+    context: dict[str, Any],
+    output_dir: Path,
+    orchestrator: Orchestrator,
+) -> int:
+    started = False
+    execution: ExecutionContext | None = None
+    try:
+        if not getattr(orchestrator.daemon_client, "is_running", False):
+            try:
+                blender = args.blender or find_blender()
+            except SystemExit as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            await orchestrator.daemon_client.start_daemon(blender_executable=blender)
+            started = True
+        try:
+            execution = await orchestrator.run(
+                args.prompt, branch=PipelineBranch.KITBASH, context=context
+            )
+        except Exception as exc:
+            print(f"Compose failed: {exc}", file=sys.stderr)
+            return 1
+    finally:
+        if started:
+            await orchestrator.daemon_client.stop_daemon()
+        await orchestrator.aclose()
+
+    if execution is None:
+        print("Compose failed: no execution context was produced", file=sys.stderr)
+        return 1
+
+    report = _build_compose_report(args.prompt, execution, output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    report_path = output_dir / "composition_report.json"
+    report_path.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
+
+    if report["status"] != "ok":
+        print(
+            f"Compose failed at {report.get('failed_step')}: {report.get('error')}",
+            file=sys.stderr,
+        )
+        print(f"Report: {report_path}", file=sys.stderr)
+        return 1
+
+    composition = report["composition"]
+    retrieved = report["retrieved"]
+    validation = report["validation"]
+    print(
+        f"Composed {composition['object_count'] or 0} object(s) "
+        f"from {retrieved['count'] or 0} retrieved asset(s)"
+    )
+    issues = validation.get("issues") or []
+    print(f"Validation: {'ok' if validation.get('valid') else 'failed'} ({len(issues)} issue(s))")
+    for label, key in (("Render", "render"), ("GLB", "glb"), ("Blend", "blend")):
+        path = report["outputs"].get(key)
+        if path:
+            print(f"  {label}: {path}")
+    print(f"  Report: {report_path}")
+    return 0
+
+
+def cmd_compose(args: argparse.Namespace) -> int:
+    try:
+        context, output_dir = _compose_context(args)
+        orchestrator = _build_compose_orchestrator(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    return asyncio.run(_run_compose(args, context, output_dir, orchestrator))
+
+
 def cmd_open(args: argparse.Namespace) -> int:
     forwarded = ["--ui"]
     if args.scene:
@@ -320,21 +552,21 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("types", help="List available structure types").set_defaults(func=cmd_types)
 
     p = sub.add_parser("describe", help="Show the parameters of a structure type")
-    p.add_argument("type")
+    p.add_argument("type", help="Structure type name, e.g. table")
     p.add_argument("--toml", action="store_true", help="Print a ready-to-edit TOML snippet")
     p.set_defaults(func=cmd_describe)
 
     p = sub.add_parser("check", help="Validate a scene file and print derived measurements")
-    p.add_argument("scene")
+    p.add_argument("scene", help="Scene file (.toml or .json)")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("build", help="Build a scene in Blender (headless)")
-    p.add_argument("scene")
+    p.add_argument("scene", help="Scene file (.toml or .json)")
     p.add_argument("-o", "--output", help="Output .blend (default: next to the scene file)")
     p.add_argument("--glb", help="Also export a .glb")
     p.add_argument("--render", help="Also render a .png")
-    p.add_argument("--resolution", default="1600x1000")
-    p.add_argument("--samples", type=int, default=256)
+    p.add_argument("--resolution", default="1600x1000", help="Render resolution as WIDTHxHEIGHT")
+    p.add_argument("--samples", type=int, default=256, help="Render samples")
     p.add_argument("--engine", choices=["CYCLES", "EEVEE", "WORKBENCH"], default="CYCLES",
                    help="Render engine (default: CYCLES)")
     p.add_argument("--hdri", help="Path to HDRI/EXR environment map for world lighting")
@@ -347,35 +579,65 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", default="qwen3.5-4b", help="Model name")
     p.add_argument("--base-url", help="Custom API base URL")
     p.add_argument("--api-key", help="API key for cloud providers")
-    p.add_argument("--temperature", type=float, default=0.1)
-    p.add_argument("--max-tokens", type=int, default=4096)
+    p.add_argument("--temperature", type=float, default=0.1, help="Sampling temperature")
+    p.add_argument("--max-tokens", type=int, default=4096, help="Maximum response tokens")
     p.add_argument("--examples-dir", help="Directory with few-shot examples (.toml + .txt pairs)")
     p.add_argument("--build", action="store_true", help="Also build and render the generated scene")
     p.add_argument("--render", help="Render output path (requires --build)")
     p.add_argument("--glb", help="GLB output path (requires --build)")
     p.add_argument("--blend", help="Blend output path (requires --build)")
-    p.add_argument("--resolution", default="1600x1000")
-    p.add_argument("--samples", type=int, default=256)
-    p.add_argument("--engine", choices=["CYCLES", "EEVEE", "WORKBENCH"], default="CYCLES")
+    p.add_argument("--resolution", default="1600x1000", help="Render resolution as WIDTHxHEIGHT")
+    p.add_argument("--samples", type=int, default=256, help="Render samples")
+    p.add_argument("--engine", choices=["CYCLES", "EEVEE", "WORKBENCH"], default="CYCLES",
+                   help="Render engine (default: CYCLES)")
     p.add_argument("--hdri", help="HDRI path for rendering (requires --build)")
-    p.add_argument("--no-denoiser", action="store_true")
+    p.add_argument("--no-denoiser", action="store_true", help="Disable denoiser (Cycles only)")
     p.set_defaults(func=cmd_generate)
+    p = sub.add_parser(
+        "compose",
+        help="Compose a scene from the asset library and render it",
+        description="Compose a scene from the asset library and render it with Blender.",
+        epilog="Example: shapeforge compose \"cozy cabin in autumn forest\" "
+               "--library assets/library --area 6x4m",
+    )
+    p.add_argument("prompt", help="Text description of the scene")
+    p.add_argument("-o", "--output", help="Output directory (default: out/compose/<timestamp>)")
+    p.add_argument("--catalog", help="Asset catalog JSON (default: SHAPEFORGE_ASSET_CATALOG)")
+    p.add_argument("--library", help="Asset library directory to scan (default: SHAPEFORGE_ASSET_LIBRARY)")
+    p.add_argument("--filters", default="{}", help='Retriever filters as JSON, e.g. \'{"category": "furniture"}\'')
+    p.add_argument("--constraints", help="JSON file with composer constraints (elements, area, circulation, ...)")
+    p.add_argument("--area", help="Scene area as WIDTHxDEPTH, e.g. 6x4m")
+    p.add_argument("--limit", type=int, default=20, help="Maximum retrieved assets (default: 20)")
+    p.add_argument("--no-diversify", action="store_true", help="Disable MMR diversification")
+    p.add_argument("--seed", type=int, help="Layout seed")
+    p.add_argument("--engine", choices=["CYCLES", "EEVEE", "WORKBENCH"], default="CYCLES",
+                   help="Render engine (default: CYCLES)")
+    p.add_argument("--resolution", default="1600x1000", help="Render resolution as WIDTHxHEIGHT")
+    p.add_argument("--samples", type=int, default=256, help="Render samples")
+    p.add_argument("--no-denoiser", action="store_true", help="Disable denoiser (Cycles only)")
+    ground = p.add_mutually_exclusive_group()
+    ground.add_argument("--ground", dest="ground", action="store_true", default=None,
+                        help="Force a ground plane")
+    ground.add_argument("--no-ground", dest="ground", action="store_false", default=None,
+                        help="Disable the ground plane")
+    p.add_argument("--blender", help="Blender executable (default: autodetect)")
+    p.set_defaults(func=cmd_compose)
     p = sub.add_parser("detail", help="Post-process .blend with Geometry Nodes detail modifiers")
     p.add_argument("blend", help="Input .blend file")
     p.add_argument("-o", "--output", help="Output .blend file (default: overwrite input)")
     p.add_argument("--level", choices=["none", "low", "medium", "high"], default="medium",
                    help="Detail level: none=none, low=bark, medium=bark+leaves+grass, high=all")
-    p.add_argument("--bark-scale", type=float, default=50.0)
-    p.add_argument("--bark-detail", type=float, default=8.0)
-    p.add_argument("--bark-strength", type=float, default=0.02)
-    p.add_argument("--leaf-density", type=float, default=20.0)
-    p.add_argument("--leaf-scale", type=float, default=1.0)
-    p.add_argument("--grass-density", type=float, default=5000.0)
-    p.add_argument("--grass-length", type=float, default=0.15)
+    p.add_argument("--bark-scale", type=float, default=50.0, help="Bark noise scale")
+    p.add_argument("--bark-detail", type=float, default=8.0, help="Bark noise detail")
+    p.add_argument("--bark-strength", type=float, default=0.02, help="Bark displacement strength (meters)")
+    p.add_argument("--leaf-density", type=float, default=20.0, help="Leaf instances per area unit")
+    p.add_argument("--leaf-scale", type=float, default=1.0, help="Leaf scale multiplier")
+    p.add_argument("--grass-density", type=float, default=5000.0, help="Grass blades per area unit")
+    p.add_argument("--grass-length", type=float, default=0.15, help="Grass blade length (meters)")
     p.set_defaults(func=cmd_detail)
 
     p = sub.add_parser("open", help="Open Blender with the scene built and the ShapeForge UI loaded")
-    p.add_argument("scene", nargs="?")
+    p.add_argument("scene", nargs="?", help="Scene file to open (optional)")
     p.set_defaults(func=cmd_open)
 
     sub.add_parser(

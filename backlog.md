@@ -1,7 +1,7 @@
 # Backlog — ShapeForge & Photo-to-3D Studio
 
 *Historical roadmap and deferred items, consolidated from the earlier remediation plan.*
-*Last updated: 2026-11-30*
+*Last updated: 2026-12-07 · Phase G–K statuses resynced with code*
 
 ---
 
@@ -120,15 +120,15 @@
 - [~] G.2 GLB/OBJ/FBX import via Blender's `import_scene.gltf` / `import_scene.obj`
   - [x] Daemon `import_asset` handles GLB/GLTF/OBJ/FBX/STL under a named root, preserves the transform, and returns bounds/mesh count (used by the kitbash renderer).
   - [ ] Scene TOML `type = "asset"` and metadata extraction remain open.
-- [ ] G.3 Auto-extract bounding box, materials, anchor points on import
+- [ ] G.3 Auto-extract bounding box, materials, anchor points on import (scan never opens the mesh; dimensions come from sidecars)
 - [ ] G.4 Cache imported assets (avoid re-import on rebuild)
-- [ ] G.5 `.meta.json` schema: id, category, style, tags, dimensions, anchor_points, placement_constraints
+- [x] G.5 `.meta.json` schema: id, category, style, tags, dimensions, anchor_points, placement_constraints — `AssetRecord` + sidecar loader in `assets.py`
 - [ ] G.6 Auto-generate metadata on first import
 - [ ] G.7 CLI: `shapeforge asset scan assets/` — batch generate metadata
 - [ ] G.8 CLI: `shapeforge asset list` / `shapeforge asset info <id>`
-- [ ] G.9 Asset versioning (hash-based)
+- [x] G.9 Asset versioning (hash-based) — content hash in `AssetRecord.version`
 
-**Verification:** Scene with `type = "asset"` renders correctly; asset CLI works
+**Verification:** Scene with `type = "asset"` renders correctly; asset CLI works. Daemon import + kitbash render path covered by `tests/test_kitbash_e2e_blender.py`.
 
 ---
 
@@ -141,9 +141,9 @@
 - [ ] H.3 Quality filters: polycount, texture resolution, UV validity
 - [ ] H.4 Auto-tag from filename/path; manual curation for style tags
 - [ ] H.5 Anchor points from mesh (bottom center, top surface, snap points)
-- [ ] H.6 ChromaDB/Qdrant local instance + embedding model
-- [ ] H.7 Index: description + tags + style + materials + category
-- [ ] H.8 MMR diversification for retrieval
+- [ ] H.6 ChromaDB/Qdrant local instance + embedding model (blocked: no embedding provider in `llm_clients`)
+- [ ] H.7 Index: description + tags + style + materials + category (lexical field-weighted index exists in `assets.py`)
+- [x] H.8 MMR diversification for retrieval — `mmr_select` in `kitbash.py`
 - [ ] H.9 CLI: `shapeforge asset index`, `shapeforge asset search "query"`, `shapeforge asset stats`
 
 **Verification:** Semantic search returns relevant assets; MMR diversifies
@@ -154,14 +154,14 @@
 
 **Goal:** Plan → Retrieve → Compose → Validate → Render pipeline.
 
-- [ ] I.1 Planner Agent: user query → structured JSON plan (scene_type, key_elements[role, query, count], constraints)
-- [ ] I.2 Retriever Agent: query vector DB per element, filter category/style, oversample → MMR → select top-k
-- [ ] I.3 Composer: hero placement, ground coverage, Poisson disk (veg/rocks), NavMesh/constraint solver (furniture), anchor snapping, collision avoidance
-- [ ] I.4 Validator Agent: hard checks (collisions, bounds, floating, missing supports) + soft LLM checks (style, balance)
-- [ ] I.5 Pipeline orchestration: `ShapeForgeScenePipeline` with retry loop (max 3), checkpointing
-- [ ] I.6 CLI: `shapeforge compose "cozy cabin in autumn forest"` — outputs `.blend`, `.glb`, `.png`, `composition_report.json`
+- [~] I.1 Planner Agent: user query → structured JSON plan (scene_type, key_elements[role, query, count], constraints) — deterministic `SceneComposer._derive_elements` fills missing elements; no LLM planner
+- [x] I.2 Retriever Agent: query vector DB per element, filter category/style, oversample → MMR → select top-k — lexical `AssetRetriever` + `mmr_select`; vector backend remains H.6
+- [x] I.3 Composer: hero placement, ground coverage, Poisson disk (veg/rocks), NavMesh/constraint solver (furniture), anchor snapping, collision avoidance — `SceneComposer`/`SceneLayout` with AABB, wall/anchor/around modes, circulation keep-out; no NavMesh
+- [~] I.4 Validator Agent: hard checks (collisions, bounds, floating, missing supports) + soft LLM checks (style, balance) — `SceneValidator` hard checks and style warnings; no LLM soft checks
+- [~] I.5 Pipeline orchestration: `ShapeForgeScenePipeline` with retry loop (max 3), checkpointing — `KitbashAgent` in `orchestrator.py` runs retriever → composer → validator → render; no retry loop or automatic checkpointing
+- [x] I.6 CLI: `shapeforge compose "cozy cabin in autumn forest"` — outputs `render.png`, `scene.glb`, `scene.blend`, `composition_report.json`; accepts `--catalog/--library/--filters/--constraints/--area` and render settings; covered by `tests/test_compose_cli.py`
 
-**Verification:** "wooden table with 4 chairs" → valid scene; "cabin in forest" → renders without errors
+**Verification:** "wooden table with 4 chairs" → valid scene; "cabin in forest" → renders without errors. Covered by `tests/test_kitbash_pipeline.py` and `tests/test_kitbash_e2e_blender.py`.
 
 ---
 
@@ -186,12 +186,12 @@
 
 ## Phase K: Infrastructure & Quality Gates (Ongoing)
 
-- [ ] K.1 Sanitize Blender subprocess env: allowlist only `PYTHONPATH`, strip credentials
-- [ ] K.2 Reuse single `httpx.AsyncClient` per provider with retry/backoff for 429/5xx
-- [ ] K.3 Truncate response body in `ProviderAPIError` (manifest bloat)
-- [ ] K.4 Module-level logging across pipeline; route stage diagnostics through it
-- [ ] K.5 Replace remaining silent `except Exception: pass` with logged, typed handling
-- [ ] K.6 Untrack `.coverage` and `.DS_Store` from git
+- [x] K.1 Sanitize Blender subprocess env: allowlist only `PYTHONPATH`, strip credentials — `photo_to_3d/blender/runner.py` and `code_sandbox.py`
+- [~] K.2 Reuse single `httpx.AsyncClient` per provider with retry/backoff for 429/5xx — photo_to_3d gateway reuses a client; `shapeforge/gateway/openai_compat.py` creates one per call, no 429/5xx retry
+- [~] K.3 Truncate response body in `ProviderAPIError` (manifest bloat) — photo_to_3d truncates to 500 chars; `shapeforge/gateway/base.py` does not
+- [~] K.4 Module-level logging across pipeline; route stage diagnostics through it — 13 modules use `logging.getLogger`; stage diagnostics not fully routed
+- [~] K.5 Replace remaining silent `except Exception: pass` with logged, typed handling — 8 remain
+- [~] K.6 Untrack `.coverage` and `.DS_Store` from git — `.DS_Store` is ignored/untracked; `.coverage` and `=1.24` are still tracked
 - [ ] K.7 Visual regression tests (compare renders to reference images)
 - [ ] K.8 Performance benchmarks (polycount, render time, memory)
 
@@ -231,18 +231,20 @@ Phase C (Ref Dimension):  ██████████████████
 Phase D (Compiler):       ████████████████████ 100% ✅
 Phase E (Blender Tests):  ████████████████████ 100% ✅
 Phase F (Primitives):     ████████████████████ 100% ✅
-Phase G (Asset Import):   ░░░░░░░░░░░░░░░░░░░░  0%
-Phase H (Asset Library):  ░░░░░░░░░░░░░░░░░░░░  0%
-Phase I (Composition):    ░░░░░░░░░░░░░░░░░░░░  0%
+Phase G (Asset Import):   ██████░░░░░░░░░░░░░░  30%
+Phase H (Asset Library):  ███░░░░░░░░░░░░░░░░░  15%
+Phase I (Composition):    ████████████████░░░░  80%
 Phase J (Polish):         ░░░░░░░░░░░░░░░░░░░░  0%
-Phase K (Infra):          ████████░░░░░░░░░░░░  40%
+Phase K (Infra):          █████████░░░░░░░░░░░  45%
 ```
 
 ---
 
 ## Priority Order
 
-1. **G** — Asset import & management (next major feature)
-2. **H → I** — Asset library & agentic composition (major value adds)
-3. **J** — Polish
-4. **K** — Ongoing hygiene
+1. **Soak gate** — `PHOTO3D_SOAK_SECONDS=3600` daemon run (verification, not a feature)
+2. **Phase 9 remainder** — add `shapeforge generative`/`kitbash`/`asset` commands, migrate `photo-to-3d`; `shapeforge compose` (I.6) is shipped
+3. **G remainder** — `type = "asset"` TOML, mesh metadata extraction, import cache, asset CLI
+4. **H.6–H.7** — vector/embedding backend, only when an embedding provider exists
+5. **J** — Polish
+6. **K** — Ongoing hygiene

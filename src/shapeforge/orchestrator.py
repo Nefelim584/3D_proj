@@ -631,20 +631,34 @@ class ArbitraryGeometryAgent(ToolAgent):
 class Orchestrator:
     """Main orchestrator that plans, routes, and executes pipelines."""
 
-    def __init__(self, llm_client: LLMClient | None = None):
+    def __init__(
+        self,
+        llm_client: LLMClient | None = None,
+        *,
+        daemon_client: Any = None,
+        asset_database: AssetDatabase | None = None,
+    ):
         self.llm_client = llm_client
-        self.daemon_client = BlenderDaemonClient()
+        self.daemon_client = (
+            daemon_client if daemon_client is not None else BlenderDaemonClient()
+        )
+        self.asset_database = asset_database
         self.agents: dict[str, ToolAgent] = {}
         self._register_default_agents()
         self.session_store = SessionStore()
 
     def _register_default_agents(self) -> None:
         """Register default tool-agents."""
+        database = (
+            self.asset_database
+            if self.asset_database is not None
+            else default_asset_database()
+        )
         self.agents["blender"] = BlenderAgent(self.daemon_client)
         self.agents["reconstruction"] = ReconstructionAgent()
         self.agents["generative"] = GenerativeAgent(self.daemon_client, llm_client=self.llm_client)
         self.agents["kitbash"] = KitbashAgent(
-            default_asset_database(),
+            database,
             daemon_client=self.daemon_client,
             llm_client=self.llm_client,
         )
@@ -885,6 +899,7 @@ class Orchestrator:
                     "query": prompt,
                     "filters": context.get("filters") or {},
                     "limit": int(context.get("asset_limit", 20)),
+                    "diversify": bool(context.get("diversify", True)),
                 },
             ),
             PipelineStep(

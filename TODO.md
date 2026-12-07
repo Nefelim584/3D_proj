@@ -1,7 +1,7 @@
 # TODO — ShapeForge Agentic Architecture
 
 *New architecture: Orchestrator + Tool-Agents + Function Calling*
-*Created: 2026-11-28 · Last verified against code: 2026-11-30*
+*Created: 2026-11-28 · Last verified against code: 2026-12-07*
 
 **Status legend:** `[x]` implemented and usable · `[~]` partial/scaffold · `[ ]` not implemented
 
@@ -9,8 +9,8 @@
 
 ## Current State
 
-- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests, `GenerativeAgent` runs planner → modeler → layout → render, `KitbashAgent` runs retrieval → composition → validation → render, `SDFAgent` generates/templates, validates, compiles, and builds meshes, and `GNAgent` optionally applies procedural materials (fake-daemon unit tests + real Blender tests). LLM tool routing works against the local model. Existing suite: **509 passed, 2 skipped** (`pytest -q --no-cov`, 2026-11-30); the default coverage gate now passes at **70.6%**.
-- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `procedural_materials.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`, `blender/procedural_material.py`) are tracked and compile. The daemon/SDF/reconstruction/router/GN/code/generative/kitbash paths are wired internally; the orchestrator is still **not exported** through `shapeforge.__init__` or the CLI.
+- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests, `GenerativeAgent` runs planner → modeler → layout → render, `KitbashAgent` runs retrieval → composition → validation → render, `SDFAgent` generates/templates, validates, compiles, and builds meshes, and `GNAgent` optionally applies procedural materials (fake-daemon unit tests + real Blender tests). LLM tool routing works against the local model. Existing suite: **518 passed, 2 skipped** (`pytest -q`, 2026-12-07); the default coverage gate passes at **70.93%**.
+- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `procedural_materials.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`, `blender/procedural_material.py`) are tracked and compile. The daemon/SDF/reconstruction/router/GN/code/generative/kitbash paths are wired internally; `Orchestrator` is exported from `shapeforge/__init__.py` and the kitbash branch is reachable through `shapeforge compose` (writes `composition_report.json`). Generative/kitbash/asset subcommands and the `photo-to-3d` migration remain open.
 - The daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative pipeline, kitbash pipeline, session store, and LLM adapters are covered by unit tests and Blender integration tests. Automatic checkpointing from `execute_plan()` and resume remain open; generative and kitbash renderers require the caller to start the daemon.
 - `BlenderDaemonClient` has a bounded request queue, concurrent callers, a health watchdog, and auto-restart; only the >1h soak gate remains. `add_primitive` no longer double-links the operator-created object; `import_asset` preserves the requested transform when parenting imported meshes.
 - `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `procedural_materials.py`, `gn_agent.py`, `orchestrator.py`, and `function_schemas.py` pass `ruff` and `mypy`; repo-wide checks still report pre-existing errors in other WIP modules (`structures/primitives.py`, `geometry.py`, `imaging/silhouette.py`): **47 ruff errors, 56 mypy errors in 7 files**.
@@ -137,7 +137,7 @@
   - Clears the daemon scene, builds each family through `add_family`, optional ground plane, bounds-fitted ¾ camera, three-point lighting, still render, GLB and BLEND export.
   - Verifies that the daemon actually wrote all three files; engines CYCLES/EEVEE/WORKBENCH.
   - Requires a started `BlenderDaemonClient`; daemon/CLI lifecycle remains Phase 7/9.
-- [x] 2.5 **Integration** — `_plan_generative` wires planner → modeler → layout → render with `{{step.field}}` artifacts; `render_scene` was added to `GENERATIVE_FUNCTIONS` (31 schemas total).
+- [x] 2.5 **Integration** — `_plan_generative` wires planner → modeler → layout → render with `{{step.field}}` artifacts; `render_scene` was added to `GENERATIVE_FUNCTIONS`.
 - [x] 2.6 **Tests** — `tests/test_generative_pipeline.py` (14 unit/integration tests) and `tests/test_generative_e2e_blender.py` (real Blender render). The daemon `add_primitive` double-link bug found by the ground-plane path is fixed.
 - [ ] LLM planner is covered with a scripted client; no golden-prompt regression or local-model planning run yet.
 - [ ] No CLI entry point for generative scenes (Phase 9).
@@ -162,9 +162,10 @@
 - [x] 3.5 **Integration**
   - `_plan_kitbash` wires retriever → composer → validator → render with artifact references; the render step reuses the generative agent's `render_scene`.
   - Daemon method `import_asset` (GLB/GLTF/OBJ/FBX/STL) parents imported meshes under a named root, preserves the requested transform, and returns mesh count/bounds.
-  - `GenerativeRenderer` dispatches `family="asset"` objects to `import_asset`; `import_asset` is added to `BLENDER_FUNCTIONS` (32 schemas total).
+  - `GenerativeRenderer` dispatches `family="asset"` objects to `import_asset`; `import_asset` is added to `BLENDER_FUNCTIONS`.
   - Default catalog: `SHAPEFORGE_ASSET_CATALOG` (default `assets/.shapeforge_catalog.json`), library: `SHAPEFORGE_ASSET_LIBRARY` (default `assets/library`).
 - [x] 3.6 **Tests** — `tests/test_kitbash_pipeline.py` (12 unit/fake-daemon tests) and `tests/test_kitbash_e2e_blender.py` (real GLB export → scan → compose → validate → import → render). Layout ordering now places supported objects before scatter, so chairs are placed before trees.
+- [x] 3.7 **CLI** — `shapeforge compose "<prompt>"` runs retriever → composer → validator → render through `Orchestrator`, supports `--catalog/--library/--filters/--constraints/--area/--seed`, and writes `render.png`, `scene.glb`, `scene.blend`, and `composition_report.json`; covered by `tests/test_compose_cli.py` (fake daemon) and the real-Blender path by `test_kitbash_e2e_blender.py`.
 - [ ] Mesh bbox/anchor extraction and `.meta.json` generation from GLB remain backlog Phase G; dimensions must come from sidecars today.
 - [ ] No `shapeforge asset scan|list|search` CLI yet (backlog G.7–G.8).
 - [ ] Asset import in scene TOML (`type = "asset"`) is not implemented (backlog G.1).
@@ -273,7 +274,7 @@
 
 - [ ] 9.1 **Migrate photo_to_3d** → новый function-calling pipeline
 - [ ] 9.2 **Deprecate old linear pipeline** — убрать `pipeline/stages/`, `sandbox/`, старые агенты
-- [ ] 9.3 **Update CLI** — `photo-to-3d` через Orchestrator, новые команды для Generative/Kitbash
+- [~] 9.3 **Update CLI** — `shapeforge compose` ships the kitbash branch through `Orchestrator`; generative/kitbash/asset commands and `photo-to-3d` migration remain open.
 - [ ] 9.4 **Documentation** — architecture decision records, agent prompt library
 
 ---
@@ -281,8 +282,8 @@
 ## Priority Order (updated from actual gaps)
 
 1. **Phase 0.1 residual** — run the manual >1h soak gate (`PHOTO3D_SOAK_SECONDS=3600`).
-2. **Phase 7 + 9** — mesh readback/retry, CLI migration, export the orchestrator.
-3. **Backlog G/H** — auto-extract GLB metadata, asset CLI/cache, optional ChromaDB/embedding backend for retrieval.
+2. **Phase 9 + I.6** — export the orchestrator, add `shapeforge compose`/generative/kitbash/asset CLI, migrate `photo-to-3d`; Phase 7 mesh readback/retry.
+3. **Backlog G remainder + H** — `type = "asset"` TOML, GLB metadata extraction, asset CLI/cache; H.6–H.7 (vector backend) only when an embedding provider exists.
 4. **LLM quality gates** — golden prompts, local-model generative/planner runs, prompt regression tests.
 
 ---
@@ -291,7 +292,7 @@
 
 | Decision | Current state | Next action |
 |----------|---------------|-------------|
-| Blender RPC | JSON-RPC over stdio server + async client + bounded queue + watchdog/auto-restart; 17 methods | run >1h soak; add mesh readback |
+| Blender RPC | JSON-RPC over stdio server + async client + bounded queue + watchdog/auto-restart; 19 methods | run >1h soak; add mesh readback |
 | LLM Provider | OpenAI-compatible + Gemini adapter; router and generative planner execute tools; local model verified for routing, fake-LLM tests for planning | wire provider selection into CLI; golden-prompt tests |
 | Generative layout | deterministic AABB/Poisson/wall/anchor/circulation solver in pure Python | add a real NavMesh/constraint solver if indoor scenes need it |
 | Asset retrieval | JSON catalog + sidecar metadata + field-weighted lexical search + MMR; content-hash versions | add ChromaDB/embedding backend when an embedding provider exists; auto-extract GLB metadata |
@@ -313,7 +314,7 @@
 - [x] GN pipeline строит brick / scattering / deformation — schema, compiler, agent, library templates, and procedural wood/bark/stone/grass materials are wired and Blender-tested (`tests/test_gn_material_e2e_blender.py`); per-instance material variation remains open.
 - [x] Code sandbox исполняет bmesh код безопасно — AST whitelist + isolated Blender subprocess + limits; tested with cube, boolean, curve, timeout, and forbidden code.
 - [x] Reconstruction pipeline работает end-to-end через новый интерфейс — scripted vision + real Blender test (`tests/test_reconstruction_e2e_blender.py`); real VLM/CLI wiring still pending.
-- [x] Все существующие тесты проходят — 491 passed, 2 skipped (`pytest -q --no-cov`, 2026-11-30); daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative, and kitbash pipelines have unit/Blender coverage.
+- [x] Все существующие тесты проходят — 518 passed, 2 skipped (`pytest -q`, 2026-12-07, coverage 70.93%); daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative, kitbash, and compose CLI paths have unit/Blender coverage.
 - [~] Blender daemon работает стабильно >1 час под нагрузкой — short soak passed; 1h run not performed.
 - [~] Хотя бы один integration test на каждый новый модуль — agent pipelines and the daemon are covered; session/checkpoint storage still lacks integration coverage.
-- [ ] Orchestrator доступен через `photo-to-3d` или `shapeforge` CLI
+- [~] Orchestrator доступен через `shapeforge` CLI — `shapeforge compose` runs the kitbash branch end-to-end and writes a composition report; `photo-to-3d` and the remaining branches are not migrated yet.
