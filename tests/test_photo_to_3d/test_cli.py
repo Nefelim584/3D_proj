@@ -560,7 +560,7 @@ def test_cli_build_command_mocked_execution(tmp_path, capsys):
         json.dumps({"session_id": "mock_session_cli", "status": "success", "execution_time_seconds": 2.1})
     )
 
-    with patch("photo_to_3d.pipeline.orchestrator.PhotoTo3DPipeline.run_sync", return_value=mock_output):
+    with patch("photo_to_3d.pipeline.agent_pipeline.AgentReconstructionPipeline.run_sync", return_value=mock_output):
         ret = main([
             "build",
             str(test_img),

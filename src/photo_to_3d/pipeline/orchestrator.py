@@ -14,6 +14,10 @@ from photo_to_3d.pipeline.stages.sandbox_stage import SandboxStage
 class PhotoTo3DPipeline(BasePipeline):
     """Full-cycle Photo-to-3D pipeline orchestrator.
 
+    Kept as a compatibility/library path until Phase 9.2. The ``photo-to-3d build``
+    CLI now runs :class:`photo_to_3d.pipeline.agent_pipeline.AgentReconstructionPipeline`,
+    which executes the same stages through the ShapeForge Orchestrator.
+
     Executes the standard end-to-end workflow:
         Images -> Preprocessing -> Gatekeeper -> Vision Decomposition -> Code Generation
         -> Blender Sandbox & Render (-> Optional Visual Critic)

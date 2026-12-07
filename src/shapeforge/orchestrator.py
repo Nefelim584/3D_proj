@@ -239,6 +239,10 @@ class ReconstructionAgent(ToolAgent):
             raise ReconstructionError(context.error_message or f"{stage_name} failed")
         return context
 
+    def stage_context(self, session_id: str):
+        """Return the cached :class:`StageContext` for a reconstruction session."""
+        return self._contexts.get(session_id)
+
     # ─── Function-calling methods ──────────────────────────────────────
 
     async def _gatekeeper_analyze(
@@ -704,12 +708,13 @@ class Orchestrator:
         prompt: str,
         branch: PipelineBranch | None = None,
         context: dict[str, Any] | None = None,
+        session_id: str | None = None,
     ) -> ExecutionPlan:
         """Create execution plan from user prompt."""
         if branch is None:
             branch = self.classify_intent(prompt)
 
-        session_id = str(uuid.uuid4())[:8]
+        session_id = session_id or str(uuid.uuid4())[:8]
         plan = ExecutionPlan(
             session_id=session_id,
             user_prompt=prompt,
@@ -1021,8 +1026,8 @@ class Orchestrator:
 
         def resolve_value(value: Any) -> Any:
             if isinstance(value, str):
-                # Match {{step_id.field}} pattern
-                matches = re.findall(r'\{\{(\w+)\.(\w+)\}\}', value)
+                # Match {{step_id.field}} pattern; step ids may contain hyphens.
+                matches = re.findall(r"\{\{([^{}.]+)\.(\w+)\}\}", value)
                 for step_id, field in matches:
                     artifact = context.get_artifact(step_id)
                     if artifact and isinstance(artifact, dict) and field in artifact:

@@ -201,6 +201,24 @@ class BasePipeline:
                 context.error_message = f"Pipeline execution cancelled by {reason}."
                 self._log_message(paths, f"Pipeline cancelled ({reason}).")
 
+        return self._finalize(
+            context,
+            input_data,
+            paths,
+            start_time,
+            stage_timings,
+            stages_executed,
+        )
+
+    def _finalize(
+        self,
+        context: StageContext,
+        input_data: PipelineInput,
+        paths: SessionPaths,
+        start_time: float,
+        stage_timings: dict[str, float],
+        stages_executed: list[str],
+    ) -> PipelineOutput:
         if context.status == PipelineStatus.PROCESSING:
             if context.model_path and context.model_path.is_file():
                 context.status = PipelineStatus.SUCCESS

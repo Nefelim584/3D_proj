@@ -15,7 +15,7 @@ from photo_to_3d.config import (
 )
 from photo_to_3d.models.common import PipelineStatus, RenderEngine, ViewType
 from photo_to_3d.models.input import ImageInput, PipelineInput, RenderSettings
-from photo_to_3d.pipeline.orchestrator import PhotoTo3DPipeline
+from photo_to_3d.pipeline.agent_pipeline import AgentReconstructionPipeline
 from photo_to_3d.report.html_report import HtmlReportGenerator, format_metric
 
 
@@ -237,7 +237,7 @@ def handle_build(args: argparse.Namespace) -> int:
         render_settings=RenderSettings(engine=engine_enum),
     )
 
-    pipeline = PhotoTo3DPipeline.create_default(
+    pipeline = AgentReconstructionPipeline(
         config=config,
         enable_critic=args.enable_critic,
     )

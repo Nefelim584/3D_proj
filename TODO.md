@@ -9,8 +9,8 @@
 
 ## Current State
 
-- The linear `photo_to_3d` CLI remains the production path; the function-calling `ReconstructionAgent` runs the same stages end-to-end in tests, `GenerativeAgent` runs planner → modeler → layout → render, `KitbashAgent` runs retrieval → composition → validation → render, `SDFAgent` generates/templates, validates, compiles, and builds meshes, and `GNAgent` optionally applies procedural materials (fake-daemon unit tests + real Blender tests). LLM tool routing works against the local model. Existing suite: **534 passed, 2 skipped** (`pytest -q`, 2026-12-07); the default coverage gate passes at **71.47%**.
-- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `procedural_materials.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`, `blender/procedural_material.py`) are tracked and compile. The daemon/SDF/reconstruction/router/GN/code/generative/kitbash paths are wired internally; `Orchestrator` is exported from `shapeforge/__init__.py`, the kitbash branch runs through `shapeforge compose`, the parametric branch through `shapeforge generative`, the reconstruction DAG through `shapeforge reconstruct`, and the catalog through `shapeforge asset`. The `photo-to-3d` entry point still uses the linear pipeline.
+- The `photo-to-3d build` CLI now runs `AgentReconstructionPipeline` over the `ReconstructionAgent` DAG; `PhotoTo3DPipeline` remains as a compatibility/library path until Phase 9.2. `GenerativeAgent` runs planner → modeler → layout → render, `KitbashAgent` runs retrieval → composition → validation → render, `SDFAgent` generates/templates, validates, compiles, and builds meshes, and `GNAgent` optionally applies procedural materials (fake-daemon unit tests + real Blender tests). LLM tool routing works against the local model. Existing suite: **536 passed, 2 skipped** (`pytest -q`, 2026-12-07); the default coverage gate passes at **71.60%**.
+- The agentic modules (`orchestrator.py`, `llm_clients.py`, `tool_validation.py`, `code_sandbox.py`, `code_api.py`, `code_agent.py`, `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `gn.py`, `gn_library.py`, `gn_agent.py`, `procedural_materials.py`, `session.py`, `types.py`, `function_schemas.py`, `sdf*.py`, `marching_cubes.py`, `blender/daemon.py`, `blender/procedural_material.py`) are tracked and compile. The daemon/SDF/reconstruction/router/GN/code/generative/kitbash paths are wired internally; `Orchestrator` is exported from `shapeforge/__init__.py`, the kitbash branch runs through `shapeforge compose`, the parametric branch through `shapeforge generative`, the reconstruction DAG through `shapeforge reconstruct` and `photo-to-3d build`, and the catalog through `shapeforge asset`. `PhotoTo3DPipeline` remains only for compatibility until Phase 9.2.
 - The daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative pipeline, kitbash pipeline, session store, and LLM adapters are covered by unit tests and Blender integration tests. Automatic checkpointing from `execute_plan()` and resume remain open; generative and kitbash renderers require the caller to start the daemon.
 - `BlenderDaemonClient` has a bounded request queue, concurrent callers, a health watchdog, and auto-restart; only the >1h soak gate remains. `add_primitive` no longer double-links the operator-created object; `import_asset` preserves the requested transform when parenting imported meshes.
 - `generative.py`, `assets.py`, `kitbash.py`, `sdf_safety.py`, `sdf_agent.py`, `procedural_materials.py`, `gn_agent.py`, `orchestrator.py`, and `function_schemas.py` pass `ruff` and `mypy`; repo-wide checks still report pre-existing errors in other WIP modules (`structures/primitives.py`, `geometry.py`, `imaging/silhouette.py`): **47 ruff errors, 56 mypy errors in 7 files**.
@@ -273,9 +273,9 @@
 
 ## Phase 9: Migration & Cleanup — 🟡 partial
 
-- [~] 9.1 **Migrate photo_to_3d** → новый function-calling pipeline — `shapeforge reconstruct` runs the `ReconstructionAgent` DAG; the `photo-to-3d` CLI still uses `PhotoTo3DPipeline`.
-- [ ] 9.2 **Deprecate old linear pipeline** — убрать `pipeline/stages/`, `sandbox/`, старые агенты
-- [~] 9.3 **Update CLI** — `shapeforge compose`, `generative`, `asset`, and `reconstruct` subcommands run through the new modules; the `photo-to-3d` entry point remains on the old pipeline.
+- [x] 9.1 **Migrate photo_to_3d** → новый function-calling pipeline — `photo-to-3d build` runs `AgentReconstructionPipeline` (Orchestrator + `ReconstructionAgent`); the adapter preserves `PipelineOutput` and `session_manifest.json`.
+- [ ] 9.2 **Deprecate old linear pipeline** — убрать `pipeline/stages/`, `sandbox/`, старые агенты; `PhotoTo3DPipeline` remains for compatibility until then.
+- [x] 9.3 **Update CLI** — `shapeforge compose`, `generative`, `asset`, `reconstruct` and `photo-to-3d build` all run through the new modules.
 - [ ] 9.4 **Documentation** — architecture decision records, agent prompt library
 
 ---
@@ -283,7 +283,7 @@
 ## Priority Order (updated from actual gaps)
 
 1. **Phase 0.1 residual** — run the manual >1h soak gate (`PHOTO3D_SOAK_SECONDS=3600`).
-2. **Phase 9 remainder** — point `photo-to-3d` at `ReconstructionAgent` (the `shapeforge reconstruct` path already ships); compose/generative/asset CLI ship; Phase 7 mesh readback/retry remains.
+2. **Phase 9 remainder** — retire `PhotoTo3DPipeline`/old stages (9.2), write ADRs (9.4); CLI migration is complete; Phase 7 mesh readback/retry remains.
 3. **Backlog G remainder + H** — `type = "asset"` TOML, GLB metadata extraction, asset cache; H.6–H.7 (vector backend) only when an embedding provider exists.
 4. **LLM quality gates** — golden prompts, local-model generative/planner runs, prompt regression tests.
 
@@ -315,7 +315,7 @@
 - [x] GN pipeline строит brick / scattering / deformation — schema, compiler, agent, library templates, and procedural wood/bark/stone/grass materials are wired and Blender-tested (`tests/test_gn_material_e2e_blender.py`); per-instance material variation remains open.
 - [x] Code sandbox исполняет bmesh код безопасно — AST whitelist + isolated Blender subprocess + limits; tested with cube, boolean, curve, timeout, and forbidden code.
 - [x] Reconstruction pipeline работает end-to-end через новый интерфейс — scripted vision + real Blender test (`tests/test_reconstruction_e2e_blender.py`); real VLM/CLI wiring still pending.
-- [x] Все существующие тесты проходят — 534 passed, 2 skipped (`pytest -q`, 2026-12-07, coverage 71.47%); daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative pipeline, kitbash pipeline, and the compose/generative/asset/reconstruct CLI paths have unit/Blender coverage.
+- [x] Все существующие тесты проходят — 536 passed, 2 skipped (`pytest -q`, 2026-12-07, coverage 71.60%); daemon client, SDF sandbox/agent/executor, reconstruction DAG, router, validation, GN pipeline, code sandbox, generative pipeline, kitbash pipeline, the compose/generative/asset/reconstruct CLI paths, and the photo-to-3d agent adapter have unit/Blender coverage.
 - [~] Blender daemon работает стабильно >1 час под нагрузкой — short soak passed; 1h run not performed.
 - [~] Хотя бы один integration test на каждый новый модуль — agent pipelines and the daemon are covered; session/checkpoint storage still lacks integration coverage.
-- [~] Orchestrator доступен через `shapeforge` CLI — `compose` (kitbash), `generative` (parametric), `reconstruct` (photo→3D), and `asset` commands are shipped; the `photo-to-3d` entry point remains on the old pipeline.
+- [x] Orchestrator доступен через CLI — `shapeforge compose` (kitbash), `generative` (parametric), `reconstruct` (photo→3D), `asset` (catalog), and `photo-to-3d build` through `AgentReconstructionPipeline`.
