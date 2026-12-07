@@ -150,13 +150,49 @@ class BlenderDaemonClient:
         params: dict[str, Any] | None = None,
         *,
         timeout: float | None = None,
+        retries: int = 0,
+        retry_on_timeout: bool = False,
+        retry_delay: float = 0.05,
     ) -> Any:
         """Queue one RPC method and return its result.
 
         Multiple callers may use ``call`` concurrently. The daemon executes
         requests serially; this client bounds in-flight requests and serializes
         writes through a queue. A timeout abandons only that caller's future.
+
+        ``retries`` retries transport failures (closed pipe, restart, daemon
+        unavailable) but never JSON-RPC application errors. Retrying a timed-out
+        call is unsafe for non-idempotent methods because the daemon may still
+        execute the abandoned request; opt in with ``retry_on_timeout`` only for
+        idempotent RPCs.
         """
+        attempts = max(0, int(retries)) + 1
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                return await self._call_once(method, params, timeout)
+            except BlenderDaemonError as exc:
+                if exc.code is not None or attempt + 1 >= attempts:
+                    raise
+                last_error = exc
+            except BlenderDaemonTimeout:
+                if not retry_on_timeout or attempt + 1 >= attempts:
+                    raise
+                last_error = BlenderDaemonError(
+                    f"Blender daemon call {method!r} timed out; retrying"
+                )
+            if retry_delay > 0:
+                await asyncio.sleep(retry_delay * (2 ** attempt))
+            await self._ensure_available()
+        assert last_error is not None
+        raise last_error
+
+    async def _call_once(
+        self,
+        method: str,
+        params: dict[str, Any] | None,
+        timeout: float | None,
+    ) -> Any:
         await self._ensure_available()
         async with self._inflight:
             self._inflight_count += 1

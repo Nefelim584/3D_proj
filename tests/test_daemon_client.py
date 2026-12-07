@@ -12,6 +12,7 @@ from shapeforge.blender.client import BlenderDaemonClient, BlenderDaemonError, B
 
 FAKE_DAEMON = r'''
 import json
+import os
 import sys
 import time
 
@@ -43,6 +44,13 @@ for line in sys.stdin:
         })
     elif method == "health_check":
         send({"jsonrpc": "2.0", "id": request["id"], "result": {"status": "healthy"}})
+    elif method == "flaky":
+        flag = os.environ.get("FAKE_FLAKY_FLAG")
+        if flag and not os.path.exists(flag):
+            with open(flag, "w") as fh:
+                fh.write("failed once")
+            sys.exit(1)
+        send({"jsonrpc": "2.0", "id": request["id"], "result": {"ok": True}})
     elif method == "crash":
         send({"jsonrpc": "2.0", "id": request["id"], "result": {"crashed": True}})
         sys.exit(0)
@@ -132,11 +140,36 @@ def test_roundtrip_errors_and_late_response_after_timeout(tmp_path):
             assert error.value.data == "detail"
 
             with pytest.raises(BlenderDaemonTimeout, match="timed out"):
-                await client.call("slow", {"delay": 0.3}, timeout=0.05)
+                await client.call("slow", {"delay": 0.3}, timeout=0.05, retries=2)
 
             # The fake daemon still answers the abandoned request. That late
             # response must not be paired with the next request.
             assert await client.call("echo", {"x": 2}, timeout=2) == {"x": 2}
+        finally:
+            await client.stop_daemon()
+
+    asyncio.run(scenario())
+
+
+def test_call_retries_transport_failure_and_restarts(tmp_path, monkeypatch):
+    script = _fake_daemon(tmp_path)
+    flag = tmp_path / "flaky.flag"
+    monkeypatch.setenv("FAKE_FLAKY_FLAG", str(flag))
+
+    async def scenario():
+        client = BlenderDaemonClient(
+            auto_restart=True,
+            max_restarts=2,
+            restart_backoff=0.01,
+            watchdog_interval=10.0,
+        )
+        await client.start_daemon(command=[sys.executable, str(script)], startup_timeout=10)
+        try:
+            result = await client.call(
+                "flaky", {}, timeout=5, retries=2, retry_delay=0.01
+            )
+            assert result == {"ok": True}
+            assert flag.is_file()
         finally:
             await client.stop_daemon()
 
