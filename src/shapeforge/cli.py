@@ -28,6 +28,8 @@ from .units import UnitError, format_length, parse_length
 PACKAGE_DIR = Path(__file__).resolve().parent
 ENTRY = PACKAGE_DIR / "blender" / "entry.py"
 MAC_BLENDER = Path("/Applications/Blender.app/Contents/MacOS/Blender")
+GENERATIVE_SPEC_VERSION = 1
+GENERATIVE_SPEC_FILENAME = "scene_spec.json"
 
 
 def find_blender() -> str:
@@ -545,7 +547,7 @@ def _configure_generative_context(
                     raise ValueError(f"constraints.area.{axis}: {exc}") from None
                 if not same:
                     raise ValueError(f"--area {axis} conflicts with constraints.area.{axis}")
-    layout_rules: dict[str, Any] = {}
+    layout_rules = _load_json_object(args.layout_rules, "layout rules file") if args.layout_rules else {}
     if args.seed is not None:
         layout_rules["seed"] = args.seed
     settings = _render_settings(args)
@@ -604,6 +606,8 @@ def _build_generative_report(
         "modeler": {"object_count": modeler.get("object_count"), "scene_spec": modeler.get("scene_spec")},
         "layout": {
             "object_count": layout.get("object_count"),
+            "validated": bool(layout),
+            "scene_spec": layout.get("scene_spec"),
             "warnings": layout.get("warnings", []),
         },
         "render": rendered,
@@ -611,11 +615,14 @@ def _build_generative_report(
             "render": rendered.get("render_path"),
             "glb": rendered.get("glb_path"),
             "blend": rendered.get("blend_path"),
+            "spec": None,
             "report": str(output_dir / "generative_report.json"),
         },
     }
     if "requested_area" in context:
         report["requested_area"] = context["requested_area"]
+    if "source_spec" in context:
+        report["source_spec"] = context["source_spec"]
     error = setup_error or metadata.get("error")
     if error:
         report["status"] = "failed"
@@ -627,25 +634,51 @@ def _build_generative_report(
     return report
 
 
+def _save_generative_spec(
+    report: dict[str, Any], context: dict[str, Any], output_dir: Path,
+) -> Path:
+    scene = report["layout"]["scene_spec"]
+    params_by_group = {obj["group_id"]: obj["params"] for obj in scene["objects"]}
+    plan = dict(report["plan"])
+    # Keep effective parameters, not the original constraints that could undo an edit.
+    plan.pop("constraints", None)
+    plan["nodes"] = [{**node, "params": params_by_group[node["id"]]} for node in plan["nodes"]]
+    rules = dict(context.get("layout_rules") or {})
+    rules["seed"] = scene["seed"]
+    for key in ("margin", "clearance"):
+        rules[key] = scene["metadata"]["layout"][key]
+    return _write_report(output_dir, GENERATIVE_SPEC_FILENAME, {
+        "schema_version": GENERATIVE_SPEC_VERSION,
+        "plan": plan,
+        "layout_rules": rules,
+        "render_settings": context["render_settings"],
+    })
+
+
 async def _run_generative(
-    args: argparse.Namespace,
+    prompt: str,
     context: dict[str, Any],
     output_dir: Path,
     orchestrator: Orchestrator,
 ) -> int:
     daemon = orchestrator.daemon_client
-    owns_daemon = not args.plan_only and not getattr(daemon, "is_running", False)
+    plan_only = bool(context.get("plan_only"))
+    owns_daemon = not plan_only and not getattr(daemon, "is_running", False)
+    setup_error = None
     try:
-        execution = await _execute_pipeline(
-            args, context, orchestrator, PipelineBranch.GENERATIVE, start_daemon=False
-        )
+        execution = await orchestrator.run(prompt, branch=PipelineBranch.GENERATIVE, context=context)
+    except OSError as exc:
+        execution = None
+        setup_error = str(exc)
     finally:
-        if owns_daemon:
-            await daemon.stop_daemon()
-    report = _build_generative_report(
-        args.prompt, execution, output_dir, context,
-        setup_error="could not execute the generative pipeline" if execution is None else None,
-    )
+        try:
+            if owns_daemon:
+                await daemon.stop_daemon()
+        finally:
+            await orchestrator.aclose()
+    report = _build_generative_report(prompt, execution, output_dir, context, setup_error=setup_error)
+    if report["status"] == "ok" and not plan_only:
+        report["outputs"]["spec"] = str(_save_generative_spec(report, context, output_dir))
     report_path = _write_report(output_dir, "generative_report.json", report)
 
     if report["status"] != "ok":
@@ -658,8 +691,6 @@ async def _run_generative(
 
     plan = report["plan"] or {}
     modeler = report["modeler"]
-    layout = report["layout"]
-    warnings = layout.get("warnings") or []
     planning = report["planning"]
     provider = f" ({planning['provider']}/{planning['requested_model']})" if planning.get("provider") else ""
     print(f"Planning mode: {planning['mode']}{provider}")
@@ -667,9 +698,9 @@ async def _run_generative(
         f"Planned {len(plan.get('nodes') or [])} family node(s); "
         f"generated {modeler.get('object_count') or 0} object(s)"
     )
-    if not args.plan_only:
-        print(f"Layout warnings: {len(warnings)}")
-    for label, key in (("Render", "render"), ("GLB", "glb"), ("Blend", "blend")):
+    if not plan_only:
+        print("Layout: validated")
+    for label, key in (("Render", "render"), ("GLB", "glb"), ("Blend", "blend"), ("Spec", "spec")):
         path = report["outputs"].get(key)
         if path:
             print(f"  {label}: {path}")
@@ -677,10 +708,21 @@ async def _run_generative(
     return 0
 
 
+def _generative_output_dir(path: str | None) -> Path:
+    return Path(path) if path else Path("out/generative") / datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _generative_input_error(
+    prompt: str, context: dict[str, Any], output_dir: Path, error: Exception,
+) -> int:
+    report = _build_generative_report(prompt, None, output_dir, context, setup_error=str(error))
+    report_path = _write_report(output_dir, "generative_report.json", report)
+    print(f"Error: {error}\nReport: {report_path}", file=sys.stderr)
+    return 2
+
+
 def cmd_generative(args: argparse.Namespace) -> int:
-    output_dir = Path(args.output) if args.output else Path("out/generative") / datetime.now().strftime(
-        "%Y%m%d-%H%M%S"
-    )
+    output_dir = _generative_output_dir(args.output)
     context: dict[str, Any] = {"planning": {
         "mode": "deterministic" if args.deterministic else "llm",
         "provider": None if args.deterministic else args.provider or "local",
@@ -694,11 +736,48 @@ def cmd_generative(args: argparse.Namespace) -> int:
         _configure_generative_context(args, output_dir, context)
         orchestrator = _build_generative_orchestrator(args, context)
     except (ValueError, LLMError) as exc:
-        report = _build_generative_report(args.prompt, None, output_dir, context, setup_error=str(exc))
-        report_path = _write_report(output_dir, "generative_report.json", report)
-        print(f"Error: {exc}\nReport: {report_path}", file=sys.stderr)
-        return 2
-    return asyncio.run(_run_generative(args, context, output_dir, orchestrator))
+        return _generative_input_error(args.prompt, context, output_dir, exc)
+    return asyncio.run(_run_generative(args.prompt, context, output_dir, orchestrator))
+
+
+def cmd_rebuild(args: argparse.Namespace) -> int:
+    output_dir = _generative_output_dir(args.output)
+    prompt = f"Rebuild {Path(args.spec).stem}"
+    context: dict[str, Any] = {
+        "planning": {
+            "mode": "explicit", "provider": None, "requested_model": None, "attempts": 0,
+            "validation_errors": [], "reason": "rebuild from a saved specification",
+        },
+        "source_spec": args.spec,
+        "output_dir": str(output_dir),
+        "blender_executable": args.blender,
+    }
+    try:
+        data = _load_json_object(args.spec, "scene specification")
+        version = data.get("schema_version")
+        if type(version) is not int or version != GENERATIVE_SPEC_VERSION:
+            raise ValueError(f"unsupported scene specification version: {version!r}")
+        extra = set(data) - {"schema_version", "plan", "layout_rules", "render_settings"}
+        if extra:
+            raise ValueError(f"unknown scene specification fields: {', '.join(sorted(extra))}")
+        for field in ("plan", "layout_rules", "render_settings"):
+            if not isinstance(data.get(field), dict):
+                raise ValueError(f"scene specification {field} must be an object")
+        plan = dict(data["plan"])
+        if not isinstance(plan.get("nodes"), list):
+            raise ValueError("scene specification plan.nodes must be an array")
+        prompt = str(plan.pop("prompt", None) or prompt)
+        extra = set(plan) - {"name", "environment", "area", "nodes"}
+        if extra:
+            raise ValueError(f"unknown scene plan fields: {', '.join(sorted(extra))}")
+        context.update(
+            constraints=plan,
+            layout_rules=data["layout_rules"],
+            render_settings=data["render_settings"],
+        )
+    except ValueError as exc:
+        return _generative_input_error(prompt, context, output_dir, exc)
+    return asyncio.run(_run_generative(prompt, context, output_dir, Orchestrator()))
 
 
 def _asset_catalog_path(args: argparse.Namespace) -> Path:
@@ -1089,6 +1168,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--output", help="Output directory (default: out/generative/<timestamp>)")
     p.add_argument("--constraints", help="JSON file with planner constraints (nodes, environment, area, name, ...)")
     p.add_argument("--area", help="Scene area as WIDTHxDEPTH, e.g. 5x5m")
+    p.add_argument("--layout-rules", help="JSON file with layout rules such as circulation zones")
     p.add_argument("--seed", type=int, help="Layout seed")
     planning = p.add_mutually_exclusive_group()
     planning.add_argument("--provider", choices=["local", "ollama", "openai", "llamacpp", "gemini"],
@@ -1111,6 +1191,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="Disable the ground plane")
     p.add_argument("--blender", help="Blender executable (default: autodetect)")
     p.set_defaults(func=cmd_generative)
+    p = sub.add_parser("rebuild", help="Rebuild an edited generative scene specification without an LLM")
+    p.add_argument("spec", help="Path to scene_spec.json")
+    p.add_argument("-o", "--output", help="Output directory (default: out/generative/<timestamp>)")
+    p.add_argument("--blender", help="Blender executable (default: autodetect)")
+    p.set_defaults(func=cmd_rebuild)
     p = sub.add_parser("asset", help="Manage the asset catalog")
     asset_sub = p.add_subparsers(dest="asset_command", required=True)
 

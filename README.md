@@ -270,6 +270,81 @@ provider and model, input constraints, validated plan, and any repair or failure
 reasons. An unavailable model does not trigger a fallback. To select the
 keyword baseline explicitly, use `--deterministic --deterministic-reason "comparison"`.
 
+### Edit and rebuild a generated scene
+
+A successful export also writes `scene_spec.json`. In a copy of that file, edit
+`plan.nodes[].params` (for example, the table's `width` in meters) or the node's
+`count`. Then rebuild into a new output directory:
+
+```bash
+shapeforge rebuild out/dining/scene_spec.edited.json --output out/dining-edited
+```
+
+Rebuild reuses the saved layout and render settings and does not call an LLM.
+Both commands reject invalid geometry, out-of-bounds or intersecting placement,
+missing supports, and blocked circulation before rendering. To reserve a
+passage, pass `generative --layout-rules layout.json` with rectangle coordinates
+in meters, for example `{"circulation":[{"min":[-2.4,-1.7],"max":[-1.6,1.7]}]}`.
+The report links the new specification and exports and includes object transforms.
+Each render/export is written to a fresh `attempts/attempt-…/` subdirectory. A
+failed repeat in the same output directory does not overwrite the last successful
+files, and its failure report does not claim those files as current outputs.
+
+### Reproduce the local Text → 3D benchmark
+
+Run [the v1 corpus](benchmarks/generative_text_v1.json) with Blender and a local
+llama.cpp server. Use a new or empty output directory:
+
+```bash
+llama-server --host 127.0.0.1 --port 18080 --model "$GGUF" \
+  --alias qwen2.5-3b-instruct --ctx-size 8192 --parallel 1 --temp 0 --no-webui
+```
+
+In another terminal:
+
+```bash
+uv run --locked --python 3.12 python benchmarks/run_generative_text.py \
+  --suite benchmarks/generative_text_v1.json --output out/text-v1 \
+  --provider llamacpp --base-url http://127.0.0.1:18080/v1 \
+  --model qwen2.5-3b-instruct --blender "$(command -v blender)" --case-timeout 240
+```
+
+`summary.json` records per-case reports, checks and end-to-end times. The
+benchmark checks object counts, effective dimensions and placement; export
+checks cover GLB node content and BLEND/PNG signatures.
+
+Reference run: Qwen2.5-3B-Instruct Q4_K_M GGUF (SHA-256
+`626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d`),
+llama.cpp build 12359 (`b1b770d90`), Blender 5.3.0, Cycles 160×120, two
+samples, denoiser off. One run per prompt and mode:
+
+| Metric | Qwen | Deterministic |
+|---|---:|---:|
+| Correct constraints on positive cases | 4/6 | 1/6 |
+| Validated scenes with checked exports | 4/6 | 5/6 |
+| Correct refusals | 3/3 | 3/3 |
+| Cases passing all checks | 7/9 | 4/9 |
+| Mean latency per case | 5.77 s | 0.74 s |
+
+Qwen failed to plan the standalone dining-surface paraphrase and did not
+produce a valid anchored box on the table.
+
+To reproduce the edit on the model-generated dining room, stop the model
+server after the benchmark. In a copy of
+`out/text-v1/cases/llm/dining-room/scene_spec.json`, set `params.width` to
+`1.5` on the `table` node and `count` to `3` on the `chair` node (both under
+`plan.nodes`). Save as `out/text-v1/scene_spec.edited.json` and run:
+
+```bash
+uv run --locked --python 3.12 shapeforge rebuild \
+  out/text-v1/scene_spec.edited.json --output out/text-v1/rebuilt
+```
+
+The reference rebuild made zero model calls. Reopening BLEND and importing
+GLB in Blender confirmed that the table widened from 1.2 m to 1.5 m, the
+chair count dropped from four to three, world bounds and positions matched
+the reports, and the preview changed.
+
 ## Development
 
 CI runs Ruff, mypy, regular tests, and Blender integration in separate jobs.

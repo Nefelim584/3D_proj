@@ -24,8 +24,10 @@ import logging
 import math
 import random
 import re
+import tempfile
 from collections import defaultdict
 from dataclasses import MISSING, dataclass, field
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -1533,19 +1535,187 @@ class GenerativeModeler:
 
 # ─── Layout ─────────────────────────────────────────────────────────────────
 
+_ENCLOSURE_FAMILIES = frozenset({"room", "house"})
+_STRICT_RULE_KEYS = frozenset({"area", "margin", "clearance", "seed", "circulation", "overrides"})
+_TOUCH_TOL = 1e-4
+_DIMENSION_TOL = 1e-6
 
-def _rect_from_rule(rule: Any) -> Rect:
+
+def _rect_from_rule(rule: Any, *, strict: bool = False) -> Rect:
     if not isinstance(rule, dict):
         raise LayoutError(f"circulation rule must be an object, got {type(rule).__name__}")
-    if "min" in rule and "max" in rule:
-        min_x, min_y = _vec2(rule["min"], "circulation min")
-        max_x, max_y = _vec2(rule["max"], "circulation max")
-        return (min_x, min_y, max_x, max_y)
-    if {"x", "y", "width", "depth"} <= set(rule):
-        x, y = _as_float(rule["x"], "circulation x"), _as_float(rule["y"], "circulation y")
-        width, depth = _as_float(rule["width"], "circulation width"), _as_float(rule["depth"], "circulation depth")
-        return (x, y, x + width, y + depth)
-    raise LayoutError("circulation rule needs min/max or x/y/width/depth")
+    try:
+        if "min" in rule and "max" in rule:
+            min_x, min_y = _vec2(rule["min"], "circulation min")
+            max_x, max_y = _vec2(rule["max"], "circulation max")
+            rect = (min_x, min_y, max_x, max_y)
+        elif {"x", "y", "width", "depth"} <= set(rule):
+            x, y = _as_float(rule["x"], "circulation x"), _as_float(rule["y"], "circulation y")
+            width, depth = _as_float(rule["width"], "circulation width"), _as_float(rule["depth"], "circulation depth")
+            rect = (x, y, x + width, y + depth)
+        else:
+            raise LayoutError("circulation rule needs min/max or x/y/width/depth")
+    except GenerativeError as exc:
+        if strict and not isinstance(exc, LayoutError):
+            raise LayoutError(f"circulation rule: {_concise_error(exc)}") from None
+        raise
+    if strict:
+        if not all(math.isfinite(value) for value in rect):
+            raise LayoutError(f"circulation rectangle must be finite, got {rect!r}")
+        if rect[2] <= rect[0] or rect[3] <= rect[1]:
+            raise LayoutError(f"circulation rectangle has non-positive size: {rect!r}")
+    return rect
+
+
+def _normalize_layout_area(value: Any, what: str) -> dict[str, Any]:
+    if isinstance(value, dict):
+        unsupported = sorted(str(key) for key in value if key not in {"width", "depth", "center"})
+        if unsupported:
+            raise LayoutError(f"{what}: unsupported key(s) {', '.join(unsupported)}")
+    try:
+        return _normalize_area(value)
+    except PlanValidationError as exc:
+        raise LayoutError(f"{what}: {exc}") from None
+
+
+def _areas_match(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    for key in ("width", "depth"):
+        if not math.isclose(
+            _as_float(first[key], f"area {key}"),
+            _as_float(second[key], f"area {key}"),
+            rel_tol=0.0,
+            abs_tol=_DIMENSION_TOL,
+        ):
+            return False
+    first_center = first.get("center") or (0.0, 0.0)
+    second_center = second.get("center") or (0.0, 0.0)
+    return all(
+        math.isclose(
+            _as_float(first_center[index], "area center"),
+            _as_float(second_center[index], "area center"),
+            rel_tol=0.0,
+            abs_tol=_DIMENSION_TOL,
+        )
+        for index in (0, 1)
+    )
+
+
+def _strict_param_values(obj: SceneObject, keys: tuple[str, ...]) -> list[float] | None:
+    params = obj.params if isinstance(obj.params, dict) else {}
+    values: list[float] = []
+    for key in keys:
+        if key not in params:
+            return None
+        try:
+            values.append(_as_float(params[key], f"{obj.family} {key}"))
+        except GenerativeError as exc:
+            raise LayoutError(f"object {obj.id!r}: {exc}") from None
+    return values
+
+
+def _expected_object_size(obj: SceneObject) -> Vec3 | None:
+    """Overall local size implied by registry parameters for families we can verify."""
+    family = obj.family
+    if family in {"box", "table", "shelf"}:
+        values = _strict_param_values(obj, ("width", "depth", "height"))
+        return (values[0], values[1], values[2]) if values else None
+    if family == "chair":
+        values = _strict_param_values(obj, ("width", "depth", "total_height"))
+        return (values[0], values[1], values[2]) if values else None
+    if family == "cylinder":
+        values = _strict_param_values(obj, ("diameter", "diameter", "height"))
+        return (values[0], values[1], values[2]) if values else None
+    if family == "sphere":
+        values = _strict_param_values(obj, ("diameter", "diameter", "diameter"))
+        return (values[0], values[1], values[2]) if values else None
+    if family == "cone":
+        values = _strict_param_values(obj, ("bottom_diameter", "top_diameter", "height"))
+        if not values:
+            return None
+        diameter = max(values[0], values[1])
+        return (diameter, diameter, values[2])
+    if family == "wall":
+        values = _strict_param_values(obj, ("length", "thickness", "height"))
+        return (values[0], values[1], values[2]) if values else None
+    if family == "room":
+        values = _strict_param_values(
+            obj, ("width", "depth", "height", "wall_thickness", "floor_thickness")
+        )
+        if not values:
+            return None
+        width, depth, height, thickness, floor_thickness = values
+        ceiling_thickness = max(floor_thickness, 0.1) if obj.params.get("ceiling") else 0
+        return (width + 2 * thickness, depth + 2 * thickness, height + floor_thickness + ceiling_thickness)
+    return None
+
+
+def _strict_validate_objects(objects: list[SceneObject]) -> None:
+    if not objects:
+        raise LayoutError("scene has no objects to arrange")
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for obj in objects:
+        if not str(obj.id).strip():
+            raise LayoutError("object id must not be empty")
+        if obj.id in seen and obj.id not in duplicates:
+            duplicates.append(obj.id)
+        seen.add(obj.id)
+    if duplicates:
+        names = ", ".join(repr(object_id) for object_id in duplicates)
+        raise LayoutError(f"duplicate object id(s): {names}")
+    rooms = [obj.id for obj in objects if obj.family == "room"]
+    if len(rooms) > 1:
+        names = ", ".join(repr(object_id) for object_id in rooms)
+        raise LayoutError(f"multiple rooms are not supported; room ids: {names}")
+    enclosures = [obj.id for obj in objects if obj.family in _ENCLOSURE_FAMILIES]
+    if len(enclosures) > 1:
+        names = ", ".join(repr(object_id) for object_id in enclosures)
+        raise LayoutError(f"multiple enclosing shells are not supported; ids: {names}")
+    for obj in objects:
+        _strict_validate_object_bounds(obj)
+
+
+def _strict_validate_object_bounds(obj: SceneObject) -> None:
+    for name, values in (
+        ("position", obj.position),
+        ("rotation", obj.rotation),
+        ("local bounds", (*obj.local_min, *obj.local_max)),
+    ):
+        if not all(math.isfinite(value) for value in values):
+            raise LayoutError(f"object {obj.id!r}: {name} must be finite")
+    size = tuple(obj.local_max[index] - obj.local_min[index] for index in range(3))
+    for index, axis in enumerate(("x", "y", "z")):
+        if size[index] <= _DIMENSION_TOL:
+            raise LayoutError(
+                f"object {obj.id!r}: local bounds have an empty {axis} extent; unusable geometry"
+            )
+    expected = _expected_object_size(obj)
+    if expected is None:
+        return
+    for index, axis in enumerate(("x", "y", "z")):
+        if abs(size[index] - expected[index]) > _DIMENSION_TOL:
+            raise LayoutError(
+                f"object {obj.id!r}: local bounds {axis} size {size[index]:.3f}m "
+                f"does not match {obj.family} geometry {expected[index]:.3f}m"
+            )
+
+
+def _strict_validate_overrides(objects: list[SceneObject], overrides: dict[str, Any]) -> None:
+    known = {obj.id for obj in objects}
+    for object_id, override in overrides.items():
+        if object_id not in known:
+            raise LayoutError(f"layout override {object_id!r} does not match any object id")
+        if not isinstance(override, dict):
+            raise LayoutError(f"layout override for {object_id!r} must be an object")
+        nested = override.get("placement")
+        if nested is not None and not isinstance(nested, dict):
+            raise LayoutError(f"layout override for {object_id!r}: placement must be an object")
+
+
+def _grounded_z(obj: SceneObject) -> float:
+    """Z offset that puts the object's rotated bottom on the floor."""
+    local_lo, _ = _transformed_aabb(obj.local_min, obj.local_max, (0.0, 0.0, 0.0), obj.rotation)
+    return -local_lo[2]
 
 
 def _effective_placement(obj: SceneObject, override: dict[str, Any]) -> dict[str, Any]:
@@ -1643,16 +1813,32 @@ class SceneLayout:
         self.margin = margin
         self.clearance = clearance
 
-    def arrange(self, scene: SceneSpec | dict[str, Any], rules: dict[str, Any] | None = None) -> SceneSpec:
+    def arrange(
+        self,
+        scene: SceneSpec | dict[str, Any],
+        rules: dict[str, Any] | None = None,
+        *,
+        strict: bool = False,
+    ) -> SceneSpec:
         scene = _coerce_scene(scene)
         rules = dict(rules or {})
-        margin = _as_float(rules.get("margin", self.margin), "layout margin")
-        clearance = _as_float(rules.get("clearance", self.clearance), "layout clearance")
+        if strict:
+            unsupported = sorted(str(key) for key in rules if key not in _STRICT_RULE_KEYS)
+            if unsupported:
+                raise LayoutError(f"layout rules: unsupported key(s) {', '.join(unsupported)}")
+        try:
+            margin = _as_float(rules.get("margin", self.margin), "layout margin")
+            clearance = _as_float(rules.get("clearance", self.clearance), "layout clearance")
+            seed = int(rules.get("seed", scene.seed or 0))
+        except (GenerativeError, TypeError, ValueError) as exc:
+            if strict:
+                raise LayoutError(f"layout rules: {_concise_error(exc)}") from None
+            raise
         if margin < 0 or clearance < 0:
             raise LayoutError("layout margin and clearance must be non-negative")
-        scene.seed = int(rules.get("seed", scene.seed or 0))
+        scene.seed = seed
 
-        area = _resolve_area(scene, rules)
+        area = _resolve_area(scene, rules, strict=strict)
         scene.area = area
         center_x = float(area.get("center", (0.0, 0.0))[0])
         center_y = float(area.get("center", (0.0, 0.0))[1])
@@ -1666,16 +1852,33 @@ class SceneLayout:
         if inner[2] <= inner[0] or inner[3] <= inner[1]:
             raise LayoutError("layout area is too small for the requested margin")
 
-        keep_out = [_rect_from_rule(rule) for rule in rules.get("circulation") or []]
+        if strict and "circulation" in rules and not isinstance(rules["circulation"], list):
+            raise LayoutError("layout circulation must be an array of rectangles")
+        keep_out = [_rect_from_rule(rule, strict=strict) for rule in rules.get("circulation") or []]
         overrides = rules.get("overrides") or {}
         if not isinstance(overrides, dict):
             raise LayoutError("layout overrides must be an object keyed by object id")
 
-        objects = scene.topological_objects()
+        try:
+            objects = scene.topological_objects()
+        except GenerativeError as exc:
+            if strict:
+                raise LayoutError(f"layout dependency graph: {exc}") from None
+            raise
+        if strict:
+            _strict_validate_objects(objects)
+            _strict_validate_overrides(objects, overrides)
         placements = {
             obj.id: _effective_placement(obj, overrides.get(obj.id) or {}) for obj in objects
         }
         modes = {obj.id: _resolve_mode(obj, placements[obj.id]) for obj in objects}
+        if strict:
+            for obj in objects:
+                mode = modes[obj.id]
+                if mode not in PLACEMENT_MODES:
+                    raise LayoutError(f"object {obj.id!r}: unsupported placement mode {mode!r}")
+                if mode == "anchor" and not obj.depends_on:
+                    raise LayoutError(f"object {obj.id!r}: anchor placement needs depends_on")
 
         wall_groups: dict[str, list[SceneObject]] = defaultdict(list)
         for obj in objects:
@@ -1735,7 +1938,8 @@ class SceneLayout:
                         inner[1] + half_y + (index + 0.5) * usable / len(slots)
                     )
                     x = inner[2] - half_x if side == "east" else inner[0] + half_x
-                obj.position = _clamp_xy(obj, x, y, inner)
+                clamped = _clamp_xy(obj, x, y, inner)
+                obj.position = (clamped[0], clamped[1], _grounded_z(obj) if strict else clamped[2])
             elif mode == "around":
                 anchor_id = obj.depends_on[0]
                 points = around_points.get(anchor_id)
@@ -1745,8 +1949,13 @@ class SceneLayout:
                     around_points[anchor_id] = points
                 x, y, yaw = points[around_index[obj.id]]
                 obj.rotation = (0.0, 0.0, yaw)
-                obj.position = _clamp_xy(obj, x, y, inner)
+                clamped = _clamp_xy(obj, x, y, inner)
+                obj.position = (clamped[0], clamped[1], _grounded_z(obj) if strict else clamped[2])
             elif mode == "anchor":
+                if not obj.depends_on:
+                    raise LayoutError(f"object {obj.id!r}: anchor placement needs depends_on")
+                if "rotation" in placement:
+                    obj.rotation = _vec3(placement["rotation"], f"object {obj.id} rotation")
                 anchor = _find_anchor(obj.depends_on[0], by_id, by_group)
                 anchor_lo, anchor_hi = anchor.world_aabb()
                 x = (anchor_lo[0] + anchor_hi[0]) / 2
@@ -1755,45 +1964,65 @@ class SceneLayout:
                     offset_x, offset_y = _vec2(placement["offset"], "anchor offset")
                     x += offset_x
                     y += offset_y
-                z = anchor_hi[2] - obj.local_min[2]
-                if "rotation" in placement:
-                    obj.rotation = _vec3(placement["rotation"], f"object {obj.id} rotation")
+                local_lo, _ = _transformed_aabb(
+                    obj.local_min, obj.local_max, (0.0, 0.0, 0.0), obj.rotation
+                )
+                z = anchor_hi[2] - local_lo[2]
                 clamped = _clamp_xy(obj, x, y, inner)
                 obj.position = (clamped[0], clamped[1], z)
             elif mode == "scatter":
-                x, y = self._scatter_position(obj, inner, occupied, keep_out, clearance, scene.seed)
-                obj.position = _clamp_xy(obj, x, y, inner)
+                if strict:
+                    obj.position = (obj.position[0], obj.position[1], _grounded_z(obj))
+                x, y = self._scatter_position(
+                    obj, inner, occupied, keep_out, clearance, scene.seed, strict=strict
+                )
+                clamped = _clamp_xy(obj, x, y, inner)
+                obj.position = (clamped[0], clamped[1], _grounded_z(obj) if strict else clamped[2])
             elif mode == "floor":
                 preferred = placement.get("position")
                 preferred_xy = _vec2(preferred, "floor position") if preferred else (
                     (inner[0] + inner[2]) / 2,
                     (inner[1] + inner[3]) / 2,
                 )
+                if strict:
+                    obj.position = (obj.position[0], obj.position[1], _grounded_z(obj))
                 position = self._free_position(
                     obj, preferred_xy, inner, occupied, keep_out, clearance
                 )
                 if position is None:
+                    if strict:
+                        raise LayoutError(
+                            f"object {obj.id!r}: no collision-free floor position inside the layout area"
+                        )
                     position = _clamp_xy(obj, preferred_xy[0], preferred_xy[1], inner)
                     warnings.append(f"{obj.id}: no collision-free floor position; placed at the preferred spot")
+                elif strict:
+                    position = (position[0], position[1], _grounded_z(obj))
                 obj.position = position
             else:
                 raise LayoutError(f"object {obj.id!r}: unsupported placement mode {mode!r}")
 
+            lo, hi = obj.world_aabb()
             if obj.role == "structure":
-                if scene.environment == "site":
-                    lo, hi = obj.world_aabb()
+                if scene.environment == "site" or (strict and obj.family not in _ENCLOSURE_FAMILIES):
                     occupied.append((obj.id, lo, hi))
             else:
-                lo, hi = obj.world_aabb()
-                if not _rect_contains_2d(inner, lo, hi):
-                    warnings.append(f"{obj.id}: footprint extends outside the layout area")
-                if _hits_keep_out(lo, hi, keep_out):
-                    warnings.append(f"{obj.id}: footprint intersects a circulation zone")
-                if _overlaps_any(lo, hi, occupied, clearance):
-                    warnings.append(f"{obj.id}: footprint overlaps another object")
+                if not strict:
+                    if not _rect_contains_2d(inner, lo, hi):
+                        warnings.append(f"{obj.id}: footprint extends outside the layout area")
+                    if _hits_keep_out(lo, hi, keep_out):
+                        warnings.append(f"{obj.id}: footprint intersects a circulation zone")
+                    if _overlaps_any(lo, hi, occupied, clearance):
+                        warnings.append(f"{obj.id}: footprint overlaps another object")
                 occupied.append((obj.id, lo, hi))
             placed_groups[obj.group_id].append(obj)
 
+        if strict:
+            boxes = {obj.id: obj.world_aabb() for obj in objects}
+            _strict_validate_placed(
+                scene, objects, boxes, area, area_rect, inner, keep_out, clearance, modes
+            )
+            warnings = []
         scene.metadata["layout_warnings"] = warnings
         scene.metadata["layout"] = {
             "margin": margin,
@@ -1810,11 +2039,17 @@ class SceneLayout:
         keep_out: list[Rect],
         clearance: float,
         seed: int,
+        *,
+        strict: bool = False,
     ) -> tuple[float, float]:
         half_x, half_y, _ = _half_extents(obj)
         min_x, max_x = inner[0] + half_x, inner[2] - half_x
         min_y, max_y = inner[1] + half_y, inner[3] - half_y
         if min_x > max_x or min_y > max_y:
+            if strict:
+                raise LayoutError(
+                    f"object {obj.id!r}: no collision-free scatter position inside the layout area"
+                )
             return ((inner[0] + inner[2]) / 2, (inner[1] + inner[3]) / 2)
         rng = random.Random(f"{seed}:{obj.id}")
         for _ in range(512):
@@ -1830,6 +2065,10 @@ class SceneLayout:
                     return (x, y)
                 y += step
             x += step
+        if strict:
+            raise LayoutError(
+                f"object {obj.id!r}: no collision-free scatter position inside the layout area"
+            )
         return ((min_x + max_x) / 2, (min_y + max_y) / 2)
 
     def _free_position(
@@ -1883,19 +2122,44 @@ class SceneLayout:
         return not _overlaps_any(lo, hi, occupied, clearance)
 
 
-def _resolve_area(scene: SceneSpec, rules: dict[str, Any]) -> dict[str, Any]:
+def _resolve_area(scene: SceneSpec, rules: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:
+    if strict and rules.get("area") is not None:
+        raw_area = rules["area"]
+        requested = _normalize_layout_area(raw_area, "layout rules.area")
+        if scene.area is not None:
+            plan_area = _normalize_layout_area(scene.area, "scene area")
+            if isinstance(raw_area, dict) and raw_area.get("center") is None:
+                requested["center"] = plan_area.get("center") or (0.0, 0.0)
+            if not _areas_match(plan_area, requested):
+                raise LayoutError(
+                    f"layout rules.area {requested['width']:g} x {requested['depth']:g} "
+                    f"conflicts with the plan area {plan_area['width']:g} x {plan_area['depth']:g}; "
+                    "refusing to override the plan"
+                )
+        return requested
     if rules.get("area"):
         return _normalize_area(rules["area"])
     if scene.area:
-        return _normalize_area(scene.area)
+        return _normalize_layout_area(scene.area, "scene area") if strict else _normalize_area(scene.area)
     if scene.environment == "site":
         return {"width": 20.0, "depth": 20.0, "center": (0.0, 0.0)}  # type: ignore[dict-item]
     for obj in scene.objects:
         if obj.family in {"room", "house"}:
-            width = parse_length(obj.params.get("width", 5.0))
-            depth = parse_length(obj.params.get("depth", 4.0))
-            position = obj.placement.get("position") or obj.position
-            center = (_as_float(position[0], "room center"), _as_float(position[1], "room center"))
+            try:
+                width = parse_length(obj.params.get("width", 5.0))
+                depth = parse_length(obj.params.get("depth", 4.0))
+                position = obj.placement.get("position") or obj.position
+                center = (_as_float(position[0], "room center"), _as_float(position[1], "room center"))
+                if strict:
+                    raw_rotation = obj.placement.get("rotation")
+                    rotation = _vec3(raw_rotation, "room rotation") if raw_rotation is not None else obj.rotation
+                    quarter = round((rotation[2] % 360.0) / 90.0)
+                    if quarter % 2 == 1:
+                        width, depth = depth, width
+            except (TypeError, ValueError, GenerativeError) as exc:
+                if strict:
+                    raise LayoutError(f"object {obj.id!r}: enclosure dimensions are invalid: {exc}") from None
+                raise
             return {"width": width, "depth": depth, "center": center}  # type: ignore[dict-item]
     return {"width": 8.0, "depth": 6.0, "center": (0.0, 0.0)}  # type: ignore[dict-item]
 
@@ -1954,6 +2218,151 @@ def _overlaps_any(
         if gap_x < clearance - 1e-9 and gap_y < clearance - 1e-9:
             return True
     return False
+
+
+def _strict_validate_enclosure(
+    obj: SceneObject,
+    lo: Vec3,
+    hi: Vec3,
+    area: dict[str, Any],
+    *,
+    check_area: bool,
+) -> None:
+    values = _strict_param_values(obj, ("width", "depth", "height"))
+    if values is None:
+        raise LayoutError(f"object {obj.id!r}: enclosure is missing width, depth or height parameters")
+    width, depth, height = values
+    if width <= 0 or depth <= 0 or height <= 0:
+        raise LayoutError(f"object {obj.id!r}: enclosure dimensions must be positive")
+    pitch, roll, yaw = obj.rotation
+    if abs(pitch) > _TOUCH_TOL or abs(roll) > _TOUCH_TOL:
+        raise LayoutError(f"object {obj.id!r}: enclosure must stand upright")
+    normalized_yaw = yaw % 360.0
+    quarter = round(normalized_yaw / 90.0)
+    if abs(normalized_yaw - quarter * 90.0) > _TOUCH_TOL:
+        raise LayoutError(
+            f"object {obj.id!r}: enclosure rotation {yaw:g} degrees is not axis-aligned with the layout area"
+        )
+    if obj.family == "room" and abs(obj.position[2]) > _TOUCH_TOL:
+        raise LayoutError(f"object {obj.id!r}: room floor must be at ground level")
+    if lo[2] > _TOUCH_TOL:
+        raise LayoutError(f"object {obj.id!r}: enclosure floats {lo[2]:.3f}m above the ground")
+    if hi[2] <= lo[2] + _DIMENSION_TOL:
+        raise LayoutError(f"object {obj.id!r}: enclosure has no usable height")
+    if not check_area:
+        return
+    interior_width, interior_depth = (width, depth) if quarter % 2 == 0 else (depth, width)
+    area_width = _as_float(area["width"], "area width")
+    area_depth = _as_float(area["depth"], "area depth")
+    if not math.isclose(interior_width, area_width, rel_tol=0.0, abs_tol=_TOUCH_TOL) or not math.isclose(
+        interior_depth, area_depth, rel_tol=0.0, abs_tol=_TOUCH_TOL
+    ):
+        raise LayoutError(
+            f"object {obj.id!r}: interior {interior_width:g} x {interior_depth:g} m "
+            f"conflicts with layout area {area_width:g} x {area_depth:g} m"
+        )
+    center_x = (lo[0] + hi[0]) / 2
+    center_y = (lo[1] + hi[1]) / 2
+    area_center = area.get("center") or (0.0, 0.0)
+    if abs(center_x - float(area_center[0])) > _TOUCH_TOL or abs(center_y - float(area_center[1])) > _TOUCH_TOL:
+        raise LayoutError(
+            f"object {obj.id!r}: enclosure center ({center_x:.3f}, {center_y:.3f}) "
+            f"conflicts with layout area center ({float(area_center[0]):.3f}, {float(area_center[1]):.3f})"
+        )
+
+
+def _strict_validate_placed(
+    scene: SceneSpec,
+    objects: list[SceneObject],
+    boxes: dict[str, tuple[Vec3, Vec3]],
+    area: dict[str, Any],
+    outer: Rect,
+    inner: Rect,
+    keep_out: list[Rect],
+    clearance: float,
+    modes: dict[str, str],
+) -> None:
+    by_id = {obj.id: obj for obj in objects}
+    by_group: dict[str, list[SceneObject]] = defaultdict(list)
+    for obj in objects:
+        by_group[obj.group_id].append(obj)
+    support_pairs: set[tuple[str, str]] = set()
+    enclosure = next((obj for obj in objects if obj.family in _ENCLOSURE_FAMILIES), None)
+    interior_height = None
+    if enclosure is not None and scene.environment == "room":
+        height = _strict_param_values(enclosure, ("height",))
+        if height is not None:
+            interior_height = height[0]
+
+    for obj in objects:
+        lo, hi = boxes[obj.id]
+        if not all(math.isfinite(value) for value in (*lo, *hi)):
+            raise LayoutError(f"object {obj.id!r}: placed bounds must be finite")
+        if obj.family in _ENCLOSURE_FAMILIES:
+            _strict_validate_enclosure(obj, lo, hi, area, check_area=scene.environment == "room")
+            if scene.environment != "room" and not _rect_contains_2d(inner, lo, hi):
+                raise LayoutError(f"object {obj.id!r}: enclosure footprint extends outside the layout area")
+            continue
+        bounds = outer if obj.family in _STRUCTURE_FAMILIES else inner
+        if not _rect_contains_2d(bounds, lo, hi):
+            raise LayoutError(
+                f"object {obj.id!r}: {modes[obj.id]} placement extends outside the layout area"
+            )
+        if interior_height is not None and hi[2] > interior_height + _TOUCH_TOL:
+            raise LayoutError(f"object {obj.id!r}: extends above the room height {interior_height:g}m")
+        if _hits_keep_out(lo, hi, keep_out):
+            raise LayoutError(f"object {obj.id!r}: footprint intersects a circulation zone")
+        if modes[obj.id] == "anchor":
+            if not obj.depends_on:
+                raise LayoutError(f"object {obj.id!r}: anchor placement needs depends_on")
+            try:
+                anchor = _find_anchor(obj.depends_on[0], by_id, by_group)
+            except LayoutError as exc:
+                raise LayoutError(f"object {obj.id!r}: {exc}") from None
+            if anchor.family == "room" and not anchor.params.get("ceiling"):
+                raise LayoutError(f"object {obj.id!r}: room {anchor.id!r} has no top surface for support")
+            anchor_lo, anchor_hi = boxes[anchor.id]
+            if abs(lo[2] - anchor_hi[2]) > _TOUCH_TOL:
+                raise LayoutError(
+                    f"object {obj.id!r}: bottom {lo[2]:.3f}m does not rest on "
+                    f"anchor {anchor.id!r} top {anchor_hi[2]:.3f}m"
+                )
+            center_x = (lo[0] + hi[0]) / 2
+            center_y = (lo[1] + hi[1]) / 2
+            if not (
+                anchor_lo[0] - _TOUCH_TOL <= center_x <= anchor_hi[0] + _TOUCH_TOL
+                and anchor_lo[1] - _TOUCH_TOL <= center_y <= anchor_hi[1] + _TOUCH_TOL
+            ):
+                raise LayoutError(
+                    f"object {obj.id!r}: footprint is not over anchor {anchor.id!r}"
+                )
+            support_pairs.add((obj.id, anchor.id))
+        elif abs(lo[2]) > _TOUCH_TOL:
+            raise LayoutError(f"object {obj.id!r}: not grounded (bottom {lo[2]:.3f}m)")
+
+    solids = [
+        obj
+        for obj in objects
+        if not (obj.family in _ENCLOSURE_FAMILIES and scene.environment != "site")
+    ]
+    for first, second in combinations(solids, 2):
+        if (first.id, second.id) in support_pairs or (second.id, first.id) in support_pairs:
+            continue
+        first_lo, first_hi = boxes[first.id]
+        second_lo, second_hi = boxes[second.id]
+        z_overlap = min(first_hi[2], second_hi[2]) - max(first_lo[2], second_lo[2])
+        if z_overlap <= _TOUCH_TOL:
+            continue
+        overlap_x = min(first_hi[0], second_hi[0]) - max(first_lo[0], second_lo[0])
+        overlap_y = min(first_hi[1], second_hi[1]) - max(first_lo[1], second_lo[1])
+        if overlap_x > _TOUCH_TOL and overlap_y > _TOUCH_TOL:
+            raise LayoutError(f"objects {first.id!r} and {second.id!r}: bounds intersect")
+        gap_x = max(first_lo[0] - second_hi[0], second_lo[0] - first_hi[0])
+        gap_y = max(first_lo[1] - second_hi[1], second_lo[1] - first_hi[1])
+        if gap_x < clearance - _TOUCH_TOL and gap_y < clearance - _TOUCH_TOL:
+            raise LayoutError(
+                f"objects {first.id!r} and {second.id!r}: clearance {clearance:g}m violated"
+            )
 
 
 # ─── Renderer ───────────────────────────────────────────────────────────────
@@ -2059,6 +2468,9 @@ class GenerativeRenderer:
             Path("out") / "generative" / (session_id or "scene")
         )
         output_path.mkdir(parents=True, exist_ok=True)
+        attempts_path = output_path / "attempts"
+        attempts_path.mkdir(exist_ok=True)
+        attempt_path = Path(tempfile.mkdtemp(prefix="attempt-", dir=attempts_path))
 
         try:
             await daemon.call("clear_scene", {})
@@ -2168,15 +2580,17 @@ class GenerativeRenderer:
         except Exception as exc:
             raise GenerativeRenderError(f"set_lighting failed: {exc}") from exc
 
-        render_path = output_path / "render.png"
-        glb_path = output_path / "scene.glb"
-        blend_path = output_path / "scene.blend"
+        render_path = attempt_path / "render.png"
+        glb_path = attempt_path / "scene.glb"
+        blend_path = attempt_path / "scene.blend"
         try:
             await daemon.call("render", {"output_path": str(render_path), "settings": render_settings})
             await daemon.call("export", {"path": str(glb_path), "format": "GLB"})
             await daemon.call("export", {"path": str(blend_path), "format": "BLEND"})
         except Exception as exc:
-            raise GenerativeRenderError(f"render/export failed: {exc}") from exc
+            raise GenerativeRenderError(
+                f"render/export failed in attempt directory {attempt_path}: {exc}"
+            ) from exc
 
         missing = [
             str(path) for path in (render_path, glb_path, blend_path)

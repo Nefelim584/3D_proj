@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from shapeforge.blender.client import BlenderDaemonClient, BlenderDaemonError
+from shapeforge.blender.client import (
+    BlenderDaemonClient,
+    BlenderDaemonError,
+    BlenderDaemonTimeout,
+    BlenderSceneLost,
+)
 from shapeforge.cli import find_blender
 
 BLENDER: str | None
@@ -161,6 +166,71 @@ def test_daemon_mesh_readback_roundtrip():
 
             with pytest.raises(BlenderDaemonError, match="object not found"):
                 await client.call("get_mesh", {"name": "missing_mesh"}, timeout=30)
+        finally:
+            await client.stop_daemon()
+
+    asyncio.run(scenario())
+
+
+def test_daemon_replaces_timed_out_render_and_recovers_next_request(tmp_path: Path):
+    assert BLENDER is not None
+
+    async def scenario():
+        client = BlenderDaemonClient(
+            watchdog_interval=0.05,
+            health_timeout=0.1,
+            restart_backoff=0.01,
+        )
+        await client.start_daemon(
+            command=[BLENDER, "--background", "--factory-startup", "--python", str(DAEMON_SCRIPT)],
+            startup_timeout=90,
+        )
+        try:
+            first_process = client.process
+            assert first_process is not None
+            first_generation = client.scene_generation
+            normal_render = tmp_path / "normal.png"
+            await client.call("render", {
+                "output_path": str(normal_render),
+                "settings": {
+                    "engine": "BLENDER_WORKBENCH", "resolution_x": 32, "resolution_y": 32,
+                    "samples": 1, "denoise": False,
+                },
+            }, timeout=30)
+            assert normal_render.stat().st_size > 0
+            assert client.process is first_process
+            assert client.scene_generation == first_generation
+
+            with pytest.raises(BlenderDaemonTimeout):
+                await client.call("render", {
+                    "output_path": str(tmp_path / "interrupted.png"),
+                    "settings": {
+                        "engine": "CYCLES", "resolution_x": 512, "resolution_y": 512,
+                        "samples": 4096, "denoise": False,
+                    },
+                }, timeout=0.05)
+
+            async with asyncio.timeout(20):
+                while client.scene_generation == first_generation:
+                    await asyncio.sleep(0.05)
+            assert client.process is not None and client.process is not first_process
+            assert first_process.returncode is not None
+            assert client.scene_lost is True
+            assert client.restarts_in_window == 1
+            assert (await client.health_check(timeout=30))["status"] == "healthy"
+            with pytest.raises(BlenderSceneLost, match="rebuilt from its specification"):
+                await client.call("export", {
+                    "path": str(tmp_path / "lost.glb"), "format": "GLB",
+                }, timeout=30)
+
+            await client.call("clear_scene", {}, timeout=30)
+            assert client.scene_lost is False
+            await client.call("add_primitive", {
+                "type": "CUBE", "name": "recovered_cube",
+            }, timeout=30)
+            recovered = tmp_path / "recovered.glb"
+            await client.call("export", {"path": str(recovered), "format": "GLB"}, timeout=30)
+            assert recovered.stat().st_size > 0
         finally:
             await client.stop_daemon()
 

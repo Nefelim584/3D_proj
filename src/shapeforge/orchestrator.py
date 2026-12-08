@@ -404,7 +404,7 @@ class GenerativeAgent(ToolAgent):
         payload = params.get("scene_spec")
         if not payload:
             raise GenerativeError("scene_spec is required")
-        scene = self.layout.arrange(payload, params.get("rules") or {})
+        scene = self.layout.arrange(payload, params.get("rules") or {}, strict=True)
         return {
             "scene_spec": scene.to_dict(),
             "object_count": len(scene.objects),

@@ -17,9 +17,14 @@ from shapeforge.orchestrator import Orchestrator
 class FakeDaemon:
     """Minimal daemon surface used by the generative renderer."""
 
-    def __init__(self, fail_render: bool = False) -> None:
+    def __init__(
+        self, fail_render: bool = False, fail_export: str | None = None,
+        export_content: bytes = b"x" * 200,
+    ) -> None:
         self.is_running = False
         self.fail_render = fail_render
+        self.fail_export = fail_export
+        self.export_content = export_content
         self.calls: list[str] = []
 
     async def start_daemon(self, blender_executable: str = "blender", **kwargs: Any) -> None:
@@ -39,7 +44,9 @@ class FakeDaemon:
             Path(params["output_path"]).write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 200)
             return {"success": True}
         if method == "export":
-            Path(params["path"]).write_bytes(b"x" * 200)
+            Path(params["path"]).write_bytes(self.export_content)
+            if params.get("format") == self.fail_export:
+                raise RuntimeError(f"{self.fail_export} export failed after partial output")
             return {"path": params["path"], "format": params.get("format")}
         return {"success": True}
 
@@ -86,6 +93,12 @@ def test_generative_cli_plans_and_renders(
     assert report["plan"]["nodes"]
     assert report["modeler"]["object_count"] == 5
     assert report["layout"]["object_count"] == 5
+    assert report["layout"]["validated"] is True
+    spec = json.loads(Path(report["outputs"]["spec"]).read_text(encoding="utf-8"))
+    assert report["outputs"]["spec"] == str(output / "scene_spec.json")
+    table = next(node for node in spec["plan"]["nodes"] if node["family"] == "table")
+    assert table["params"]["depth"] == pytest.approx(0.9)
+    assert spec["layout_rules"]["seed"] == 3
     for key in ("render", "glb", "blend"):
         path = Path(report["outputs"][key])
         assert path.is_file()
@@ -93,6 +106,63 @@ def test_generative_cli_plans_and_renders(
     assert daemon.is_running is False
     assert "render" in daemon.calls
     assert "Planned" in capsys.readouterr().out
+
+
+def test_failed_repeat_does_not_replace_previous_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "reused"
+    arguments = [
+        "generative", "one table", "--deterministic", "--area", "4x4m",
+        "--samples", "1", "--resolution", "64x64", "--blender", "/fake/blender",
+        "-o", str(output),
+    ]
+    install_orchestrator(monkeypatch, FakeDaemon(export_content=b"original"))
+    assert cli.main(arguments) == 0
+    first = json.loads((output / "generative_report.json").read_text(encoding="utf-8"))
+    previous = {key: Path(first["outputs"][key]) for key in ("render", "glb", "blend")}
+    previous_spec = Path(first["outputs"]["spec"]).read_bytes()
+
+    install_orchestrator(monkeypatch, FakeDaemon(
+        fail_export="BLEND", export_content=b"partial",
+    ))
+    assert cli.main(arguments) == 1
+
+    failed = json.loads((output / "generative_report.json").read_text(encoding="utf-8"))
+    assert failed["status"] == "failed"
+    assert failed["failed_step"] == "Render & Export"
+    assert all(failed["outputs"][key] is None for key in ("render", "glb", "blend", "spec"))
+    for key, path in previous.items():
+        assert path.is_file()
+        if key != "render":
+            assert path.read_bytes() == b"original"
+    assert Path(first["outputs"]["spec"]).read_bytes() == previous_spec
+    attempts = list((output / "attempts").glob("attempt-*"))
+    assert len(attempts) == 2
+    failed_attempt = next(path for path in attempts if path != previous["glb"].parent)
+    assert str(failed_attempt) in failed["error"]
+    assert (failed_attempt / "scene.blend").read_bytes() == b"partial"
+
+
+def test_rebuild_replays_the_saved_layout_without_an_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    install_orchestrator(monkeypatch, FakeDaemon())
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("A saved specification must not open an LLM client")
+
+    monkeypatch.setattr(cli, "create_llm_client", forbidden)
+    assert cli.main(["generative", "a table and four chairs in a 5x4 room", "--deterministic",
+                     "--seed", "13", "-o", "original"]) == 0
+    assert cli.main(["rebuild", "original/scene_spec.json", "-o", "replayed"]) == 0
+    first = json.loads(Path("original/generative_report.json").read_text(encoding="utf-8"))
+    replayed = json.loads(Path("replayed/generative_report.json").read_text(encoding="utf-8"))
+    assert replayed["layout"]["scene_spec"] == first["layout"]["scene_spec"]
+    assert replayed["render"]["settings"] == first["render"]["settings"]
+    assert replayed["planning"]["attempts"] == 0
 
 
 def test_generative_cli_writes_failed_report(
@@ -120,6 +190,7 @@ def test_generative_cli_writes_failed_report(
     assert report["status"] == "failed"
     assert "render exploded" in report["error"]
     assert report["failed_step"] == "Render & Export"
+    assert report["outputs"]["spec"] is None
     assert "Generative pipeline failed" in capsys.readouterr().err
 
 
@@ -231,3 +302,38 @@ def test_conflicting_area_sources_are_not_silently_overridden(tmp_path: Path) ->
     assert report["requested_area"] == {"width": 5.0, "depth": 4.0}
     assert report["planning"]["attempts"] == 0
     assert "conflicts with constraints.area.width" in report["error"]
+
+
+def test_generative_does_not_export_with_blocked_circulation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    daemon = FakeDaemon()
+    install_orchestrator(monkeypatch, daemon)
+    rules = tmp_path / "layout.json"
+    rules.write_text(json.dumps({"circulation": [{"min": [-2.5, -2.5], "max": [2.5, 2.5]}]}), encoding="utf-8")
+    output = tmp_path / "blocked"
+
+    assert cli.main([
+        "generative", "one table", "--deterministic", "--area", "5x5m",
+        "--layout-rules", str(rules), "-o", str(output),
+    ]) == 1
+    assert daemon.calls == []
+    report = json.loads((output / "generative_report.json").read_text(encoding="utf-8"))
+    assert report["failed_step"] == "Layout Arrangement"
+    assert report["layout"]["validated"] is False
+    assert all(report["outputs"][key] is None for key in ("spec", "render", "glb", "blend"))
+    assert not (output / "scene_spec.json").exists()
+    assert not (output / "scene.glb").exists()
+
+
+def test_rebuild_refuses_an_unsupported_spec_version(tmp_path: Path) -> None:
+    spec = tmp_path / "scene_spec.json"
+    spec.write_text('{"schema_version": 2}', encoding="utf-8")
+    output = tmp_path / "rebuilt"
+
+    assert cli.main(["rebuild", str(spec), "-o", str(output)]) == 2
+    report = json.loads((output / "generative_report.json").read_text(encoding="utf-8"))
+    assert report["status"] == "failed"
+    assert "unsupported scene specification version: 2" in report["error"]
+    assert report["outputs"]["spec"] is None

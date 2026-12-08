@@ -15,6 +15,7 @@ from shapeforge.generative import (
     GenerativeModeler,
     GenerativePlanner,
     GenerativeRenderer,
+    LayoutError,
     PlanDAG,
     PlanValidationError,
     SceneLayout,
@@ -83,10 +84,16 @@ class FakeDaemon:
         return [method for method, _params in self.calls]
 
 
-def build_scene(prompt: str, rules: dict[str, Any] | None = None) -> SceneSpec:
+def build_scene(
+    prompt: str, rules: dict[str, Any] | None = None, *, strict: bool = False
+) -> SceneSpec:
     plan = GenerativePlanner().deterministic_plan(prompt)
     scene = GenerativeModeler().instantiate(plan)
-    return SceneLayout().arrange(scene, rules)
+    return SceneLayout().arrange(scene, rules, strict=strict)
+
+
+def instantiate_scene(payload: dict[str, Any]) -> SceneSpec:
+    return GenerativeModeler().instantiate(PlanDAG.from_dict(payload))
 
 
 def xy_overlap(first: Any, second: Any) -> bool:
@@ -301,6 +308,521 @@ def test_layout_respects_circulation_keep_out() -> None:
     inside_keep_out = lo[0] < 0.75 and hi[0] > -0.75 and lo[1] < 0.75 and hi[1] > -0.75
     assert not inside_keep_out
     assert scene.metadata["layout_warnings"] == []
+
+
+def test_strict_layout_accepts_table_and_chairs_in_room() -> None:
+    scene = build_scene("a wooden table with four chairs in a 5x4 room", strict=True)
+
+    assert scene.metadata["layout_warnings"] == []
+    assert len(scene.objects) == 6
+    assert len({obj.id for obj in scene.objects}) == 6
+    assert len([obj for obj in scene.objects if obj.family == "chair"]) == 4
+    for obj in scene.objects:
+        if obj.family != "room":
+            assert obj.world_aabb()[0][2] == pytest.approx(0.0)
+
+
+def test_strict_layout_keeps_rule_metadata() -> None:
+    scene = build_scene(
+        "a table in a 5x4 room",
+        {"margin": 0.25, "clearance": 0.2, "seed": 7},
+        strict=True,
+    )
+
+    assert scene.seed == 7
+    assert scene.metadata["layout"]["margin"] == pytest.approx(0.25)
+    assert scene.metadata["layout"]["clearance"] == pytest.approx(0.2)
+    assert scene.metadata["layout"]["object_count"] == len(scene.objects)
+
+
+def test_strict_layout_rejects_unknown_rule_key() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [{"id": "table", "family": "table", "role": "furniture"}],
+    })
+
+    with pytest.raises(LayoutError, match="unsupported key"):
+        SceneLayout().arrange(scene, {"coridor": [{"min": [0, 0], "max": [1, 1]}]}, strict=True)
+
+
+def test_strict_layout_rejects_duplicate_rooms() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "nodes": [
+            {"id": "room_a", "family": "room", "role": "structure"},
+            {"id": "room_b", "family": "room", "role": "structure"},
+        ],
+    })
+
+    with pytest.raises(LayoutError, match="multiple rooms"):
+        SceneLayout().arrange(scene, strict=True)
+
+    arranged = SceneLayout().arrange(scene)
+    assert len([obj for obj in arranged.objects if obj.family == "room"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        pytest.param("nonfinite", "must be finite", id="nonfinite"),
+        pytest.param("empty", "empty x extent", id="empty"),
+        pytest.param("mismatch", "does not match table geometry", id="geometry-mismatch"),
+    ],
+)
+def test_strict_layout_rejects_invalid_object_bounds(mutation: str, message: str) -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [{"id": "table", "family": "table", "role": "furniture"}],
+    })
+    table = scene.get("table")
+    assert table is not None
+    if mutation == "nonfinite":
+        table.local_max = (float("inf"), table.local_max[1], table.local_max[2])
+    elif mutation == "empty":
+        table.local_max = (table.local_min[0], table.local_max[1], table.local_max[2])
+    else:
+        table.local_max = (table.local_max[0] + 0.5, table.local_max[1], table.local_max[2])
+
+    with pytest.raises(LayoutError, match=message):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_rejects_duplicate_object_ids() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [
+            {"id": "table", "family": "table", "role": "furniture"},
+            {"id": "box", "family": "box", "role": "prop"},
+        ],
+    })
+    scene.objects[1].id = scene.objects[0].id
+
+    with pytest.raises(LayoutError, match="duplicate object id"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_inherits_hard_area_center_for_size_override() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4, "center": [3, 2]},
+        "nodes": [
+            {
+                "id": "room",
+                "family": "room",
+                "role": "structure",
+                "params": {"width": 5.0, "depth": 4.0},
+                "placement": {"mode": "explicit", "position": [3, 2, 0]},
+            },
+            {
+                "id": "table",
+                "family": "table",
+                "role": "furniture",
+                "placement": {"mode": "explicit", "position": [3, 2, 0]},
+            },
+        ],
+    })
+
+    arranged = SceneLayout().arrange(scene, {"area": {"width": 5, "depth": 4}}, strict=True)
+
+    assert arranged.area is not None
+    assert arranged.area["center"] == pytest.approx((3.0, 2.0))
+    assert arranged.metadata["layout_warnings"] == []
+
+
+def test_strict_layout_allows_standalone_structure_within_area() -> None:
+    scene = build_scene("a wall", strict=True)
+
+    wall = scene.get("wall")
+    assert wall is not None
+    lo, hi = wall.world_aabb()
+    assert scene.area is not None
+    assert lo[0] >= -scene.area["width"] / 2
+    assert hi[0] <= scene.area["width"] / 2
+    assert scene.metadata["layout_warnings"] == []
+
+
+def test_strict_layout_rejects_out_of_bounds_explicit_placement() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [{
+            "id": "table",
+            "family": "table",
+            "role": "furniture",
+            "placement": {"mode": "explicit", "position": [10, 0, 0]},
+        }],
+    })
+
+    with pytest.raises(LayoutError, match="outside the layout area"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("box_x", "message"),
+    [
+        pytest.param(0.0, "bounds intersect", id="intersection"),
+        pytest.param(1.35, "clearance", id="clearance"),
+    ],
+)
+def test_strict_layout_rejects_intersections_and_clearance(box_x: float, message: str) -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [
+            {
+                "id": "table",
+                "family": "table",
+                "role": "furniture",
+                "placement": {"mode": "explicit", "position": [0, 0, 0]},
+            },
+            {
+                "id": "box",
+                "family": "box",
+                "role": "prop",
+                "placement": {"mode": "explicit", "position": [box_x, 0, 0]},
+            },
+        ],
+    })
+
+    with pytest.raises(LayoutError, match=message):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_rejects_floating_object() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [{
+            "id": "box",
+            "family": "box",
+            "role": "prop",
+            "placement": {"mode": "explicit", "position": [0, 0, 1]},
+        }],
+    })
+
+    with pytest.raises(LayoutError, match="not grounded"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_rejects_object_above_room_height() -> None:
+    scene = instantiate_scene({"nodes": [
+        {"id": "room", "family": "room", "role": "structure", "params": {"ceiling": True}},
+        {"id": "box", "family": "box", "params": {"height": 3}},
+    ]})
+    with pytest.raises(LayoutError, match="above the room height 2.7m"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_accepts_grounded_anchor_contact() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [
+            {"id": "table", "family": "table", "role": "furniture"},
+            {
+                "id": "box",
+                "family": "box",
+                "role": "prop",
+                "depends_on": ["table"],
+                "placement": {"mode": "anchor"},
+            },
+        ],
+    })
+    arranged = SceneLayout().arrange(scene, strict=True)
+
+    table = arranged.get("table")
+    box = arranged.get("box")
+    assert table is not None and box is not None
+    assert box.world_aabb()[0][2] == pytest.approx(table.world_aabb()[1][2])
+    assert arranged.metadata["layout_warnings"] == []
+
+
+def test_strict_layout_rejects_unsupported_anchor() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [
+            {"id": "table", "family": "table", "role": "furniture"},
+            {
+                "id": "box",
+                "family": "box",
+                "role": "prop",
+                "depends_on": ["table"],
+                "placement": {"mode": "anchor", "offset": [2.0, 0.0]},
+            },
+        ],
+    })
+
+    with pytest.raises(LayoutError, match="not over anchor"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+@pytest.mark.parametrize("ceiling", [False, True])
+def test_strict_layout_requires_a_surface_above_room(ceiling: bool) -> None:
+    scene = instantiate_scene({"environment": "site", "nodes": [
+        {"id": "room", "family": "room", "role": "structure", "params": {"ceiling": ceiling}},
+        {"id": "box", "family": "box", "depends_on": ["room"], "placement": {"mode": "anchor"}},
+    ]})
+    if not ceiling:
+        with pytest.raises(LayoutError, match="has no top surface"):
+            SceneLayout().arrange(scene, strict=True)
+    else:
+        arranged = SceneLayout().arrange(scene, strict=True)
+        room, box = arranged.get("room"), arranged.get("box")
+        assert room is not None and box is not None
+        assert box.world_aabb()[0][2] == pytest.approx(room.world_aabb()[1][2])
+
+
+def test_strict_layout_rejects_enclosure_area_mismatch() -> None:
+    scene = GenerativeModeler().instantiate(GenerativePlanner().deterministic_plan("a room"))
+    assert scene.area is None
+
+    with pytest.raises(LayoutError, match="interior 5 x 4 m conflicts with layout area 6 x 5 m"):
+        SceneLayout().arrange(scene, {"area": {"width": 6, "depth": 5}}, strict=True)
+
+
+def test_strict_layout_refuses_to_override_plan_area() -> None:
+    scene = GenerativeModeler().instantiate(
+        GenerativePlanner().deterministic_plan("a table in a 5x4 room")
+    )
+    assert scene.area is not None
+    assert scene.area["width"] == pytest.approx(5.0)
+
+    with pytest.raises(LayoutError, match="refusing to override"):
+        SceneLayout().arrange(scene, {"area": {"width": 6, "depth": 5}}, strict=True)
+
+    with pytest.raises(LayoutError, match="unsupported key"):
+        SceneLayout().arrange(
+            scene, {"area": {"width": 5, "depth": 4, "shape": "circle"}}, strict=True
+        )
+
+    overridden = SceneLayout().arrange(scene, {"area": {"width": 6, "depth": 5}})
+    assert overridden.area is not None and overridden.area["width"] == pytest.approx(6.0)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        pytest.param("rotate", "not axis-aligned", id="rotation"),
+        pytest.param("shift", "conflicts with layout area center", id="center"),
+        pytest.param("elevate", "room floor must be at ground level", id="floor"),
+    ],
+)
+def test_strict_layout_rejects_misaligned_enclosure(mutation: str, message: str) -> None:
+    scene = build_scene("a room")
+    room = scene.get("room")
+    assert room is not None
+    if mutation == "rotate":
+        room.rotation = (0.0, 0.0, 45.0)
+    elif mutation == "elevate":
+        room.placement["position"] = [0.0, 0.0, 0.1]
+    else:
+        room.placement["position"] = [0.5, 0.0, 0.0]
+
+    with pytest.raises(LayoutError, match=message):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_checks_enclosure_interior_through_geometry() -> None:
+    scene = build_scene("a room")
+    room = scene.get("room")
+    assert room is not None
+    room.params["width"] = 4.0
+    room.params["depth"] = 3.0
+    room.local_min = (-2.2, -1.7, -0.15)
+    room.local_max = (2.2, 1.7, 2.7)
+
+    with pytest.raises(LayoutError, match="interior 4 x 3 m conflicts with layout area 5 x 4 m"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_accepts_axis_aligned_rotated_enclosure() -> None:
+    scene = build_scene("a room")
+    room = scene.get("room")
+    assert room is not None and scene.area is not None
+    room.params["width"] = 4.0
+    room.params["depth"] = 5.0
+    room.local_min = (-2.2, -2.7, -0.15)
+    room.local_max = (2.2, 2.7, 2.7)
+    room.rotation = (0.0, 0.0, 90.0)
+
+    arranged = SceneLayout().arrange(scene, strict=True)
+
+    assert arranged.metadata["layout_warnings"] == []
+    assert arranged.area is not None
+    assert arranged.area["width"] == pytest.approx(5.0)
+    assert arranged.area["depth"] == pytest.approx(4.0)
+
+
+def test_strict_layout_derives_area_from_rotated_enclosure() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "nodes": [{
+            "id": "room",
+            "family": "room",
+            "role": "structure",
+            "params": {"width": 4.0, "depth": 5.0},
+            "placement": {"mode": "explicit", "position": [0, 0, 0], "rotation": [0, 0, 90]},
+        }],
+    })
+    assert scene.area is None
+
+    arranged = SceneLayout().arrange(scene, strict=True)
+
+    assert arranged.metadata["layout_warnings"] == []
+    assert arranged.area is not None
+    assert arranged.area["width"] == pytest.approx(5.0)
+    assert arranged.area["depth"] == pytest.approx(4.0)
+
+
+@pytest.mark.parametrize(
+    ("circulation", "message"),
+    [
+        pytest.param([{"min": [0, 0], "max": [0, 0]}], "non-positive size", id="zero-size"),
+        pytest.param([{"min": [0, 0]}], "needs min/max", id="malformed"),
+        pytest.param([{"min": [-3, -3], "max": [3, 3]}], "no collision-free floor position", id="blocked"),
+    ],
+)
+def test_strict_layout_rejects_unusable_circulation(
+    circulation: list[dict[str, Any]], message: str
+) -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [{"id": "table", "family": "table", "role": "furniture"}],
+    })
+
+    with pytest.raises(LayoutError, match=message):
+        SceneLayout().arrange(scene, {"circulation": circulation}, strict=True)
+
+
+def test_strict_layout_rejects_unknown_override() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [{"id": "table", "family": "table", "role": "furniture"}],
+    })
+
+    with pytest.raises(LayoutError, match="does not match any object id"):
+        SceneLayout().arrange(scene, {"overrides": {"ghost": {"mode": "floor"}}}, strict=True)
+
+
+def test_strict_layout_rejects_impossible_scatter() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 2, "depth": 2},
+        "nodes": [{
+            "id": "rock",
+            "family": "box",
+            "role": "scatter",
+            "count": 4,
+            "placement": {"mode": "scatter"},
+        }],
+    })
+
+    with pytest.raises(LayoutError, match="no collision-free scatter position"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_rejects_around_collision() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [
+            {"id": "table", "family": "table", "role": "furniture"},
+            {
+                "id": "chair",
+                "family": "chair",
+                "role": "furniture",
+                "count": 2,
+                "depends_on": ["table"],
+                "placement": {"mode": "around", "gap": 0.25},
+            },
+            {
+                "id": "obstacle",
+                "family": "box",
+                "role": "prop",
+                "params": {"width": 0.3, "depth": 0.3, "height": 0.3},
+                "placement": {"mode": "explicit", "position": [0, 0.925, 0]},
+            },
+        ],
+    })
+
+    with pytest.raises(LayoutError, match="bounds intersect"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_rejects_wall_overlap() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [
+            {
+                "id": "table",
+                "family": "table",
+                "role": "furniture",
+                "params": {"width": 1.2, "depth": 0.5},
+                "placement": {"mode": "explicit", "position": [0, 1.4, 0]},
+            },
+            {
+                "id": "shelf",
+                "family": "shelf",
+                "role": "furniture",
+                "placement": {"mode": "wall", "wall": "north"},
+            },
+        ],
+    })
+
+    with pytest.raises(LayoutError, match="bounds intersect"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_does_not_exempt_structures_by_role() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 8, "depth": 6},
+        "nodes": [
+            {
+                "id": "wall",
+                "family": "wall",
+                "role": "structure",
+                "params": {"length": 3.0, "height": 2.7, "thickness": 0.2},
+                "placement": {"mode": "explicit", "position": [0, 0, 0]},
+            },
+            {
+                "id": "table",
+                "family": "table",
+                "role": "furniture",
+                "params": {"width": 1.2, "depth": 0.5},
+                "placement": {"mode": "explicit", "position": [0, 0, 0]},
+            },
+        ],
+    })
+
+    with pytest.raises(LayoutError, match="bounds intersect"):
+        SceneLayout().arrange(scene, strict=True)
+
+
+def test_strict_layout_grounds_shifted_local_bounds() -> None:
+    scene = instantiate_scene({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [{"id": "box", "family": "box", "role": "prop"}],
+    })
+    box = scene.get("box")
+    assert box is not None
+    box.local_min = (box.local_min[0], box.local_min[1], -0.1)
+    box.local_max = (box.local_max[0], box.local_max[1], 0.9)
+
+    arranged = SceneLayout().arrange(scene, strict=True)
+
+    placed = arranged.get("box")
+    assert placed is not None
+    assert placed.position[2] == pytest.approx(0.1)
+    assert placed.world_aabb()[0][2] == pytest.approx(0.0)
 
 
 def test_renderer_builds_scene_and_writes_assets(tmp_path: Path) -> None:

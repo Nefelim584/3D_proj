@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "suite_id": "generative-text-v1",
+  "cases": [
+    {
+      "id": "single-table",
+      "kind": "single",
+      "prompt": "Create exactly one dining table, 1.2m wide, 70cm deep, and 75cm tall. Do not include a room or any other object.",
+      "constraints": {},
+      "expect": {"status": "ok", "counts": {"table": 1}, "params": {"table": {"width": 1.2, "depth": 0.7, "height": 0.75}}}
+    },
+    {
+      "id": "single-chair",
+      "kind": "single",
+      "prompt": "Build one chair, 55 cm wide, 60 cm deep and 1.1 metres tall, with no other objects.",
+      "constraints": {},
+      "expect": {"status": "ok", "counts": {"chair": 1}, "params": {"chair": {"width": 0.55, "depth": 0.6, "total_height": 1.1}}}
+    },
+    {
+      "id": "dining-room",
+      "kind": "multiple",
+      "prompt": "In a 5m by 4m room, place a dining table 1.2m wide, 0.7m deep, 0.75m tall, with exactly four dining chairs around the table facing it. The chairs depend on the table for placement. Include one room, one table, and four chairs; nothing else.",
+      "constraints": {"area": {"width": 5, "depth": 4}, "counts": {"room": 1, "table": 1, "chair": 4}, "params": {"table": {"width": "1.2m", "depth": "70cm", "height": "75cm"}}},
+      "expect": {"status": "ok", "counts": {"room": 1, "table": 1, "chair": 4}, "params": {"table": {"width": 1.2, "depth": 0.7, "height": 0.75}}, "area": {"width": 5, "depth": 4}, "placement": {"chair": {"mode": "around", "depends_on": "table"}}}
+    },
+    {
+      "id": "dining-surface",
+      "kind": "paraphrase",
+      "prompt": "Create exactly one freestanding dining surface with a rectangular top on four legs, 120 cm wide, 70 cm deep and 75 cm high. Do not add seating or any enclosure.",
+      "constraints": {},
+      "expect": {"status": "ok", "counts": {"table": 1}, "params": {"table": {"width": 1.2, "depth": 0.7, "height": 0.75}}}
+    },
+    {
+      "id": "dining-studio",
+      "kind": "paraphrase",
+      "prompt": "Within a 5m by 4m studio, put a single rectangular dining surface on legs, 120 cm by 70 cm and 75 cm high. Arrange exactly four seats around it, facing the centre. Add nothing else.",
+      "constraints": {},
+      "expect": {"status": "ok", "counts": {"room": 1, "table": 1, "chair": 4}, "params": {"table": {"width": 1.2, "depth": 0.7, "height": 0.75}}, "area": {"width": 5, "depth": 4}, "placement": {"chair": {"mode": "around", "depends_on": "table"}}}
+    },
+    {
+      "id": "box-on-table",
+      "kind": "multiple",
+      "prompt": "Make one table 1.2 m wide, 70 cm deep, and 75 cm tall. Rest one box measuring 20 cm along each axis on the centre of its top, not on the ground. Include only these two objects.",
+      "constraints": {},
+      "expect": {"status": "ok", "counts": {"table": 1, "box": 1}, "params": {"table": {"width": 1.2, "depth": 0.7, "height": 0.75}, "box": {"width": 0.2, "depth": 0.2, "height": 0.2}}, "placement": {"box": {"mode": "anchor", "depends_on": "table"}}}
+    },
+    {
+      "id": "conflicting-room-width",
+      "kind": "refusal",
+      "prompt": "Create one room using the specified area and interior dimensions. Both widths are mandatory.",
+      "constraints": {"area": {"width": 5, "depth": 4}, "counts": {"room": 1}, "params": {"room": {"width": "6m", "depth": "4m"}}},
+      "expect": {"status": "failed", "error_contains": ["constraints.params.room.width", "conflicts"]}
+    },
+    {
+      "id": "table-does-not-fit",
+      "kind": "refusal",
+      "prompt": "Put one 3m wide by 1m deep table in one 2m by 2m room without resizing either object.",
+      "constraints": {"area": {"width": 2, "depth": 2}, "counts": {"room": 1, "table": 1}, "params": {"table": {"width": "3m", "depth": "1m"}}},
+      "expect": {"status": "failed", "error_contains": ["area"]}
+    },
+    {
+      "id": "unknown-required-family",
+      "kind": "refusal",
+      "prompt": "Create exactly one dirigible with no other objects and do not substitute another family.",
+      "constraints": {"counts": {"dirigible": 1}},
+      "expect": {"status": "failed", "error_contains": ["unknown family", "dirigible"]}
+    }
+  ]
+}
