@@ -18,6 +18,7 @@ Everything else is pure Python, deterministic and testable without Blender.
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import math
@@ -53,6 +54,10 @@ class PlanValidationError(GenerativeError):
     """A plan is malformed, references unknown families, or has invalid params."""
 
 
+class _ModelRefusal(PlanValidationError):
+    """The model explicitly refused to plan the request."""
+
+
 class LayoutError(GenerativeError):
     """The scene cannot be arranged with the requested rules."""
 
@@ -68,9 +73,12 @@ def _as_float(value: Any, what: str) -> float:
     if isinstance(value, bool):
         raise GenerativeError(f"{what} must be a number, got {value!r}")
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError) as exc:
         raise GenerativeError(f"{what} must be a number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise GenerativeError(f"{what} must be finite, got {value!r}")
+    return number
 
 
 def _vec3(value: Any, what: str, default: Vec3 = (0.0, 0.0, 0.0)) -> Vec3:
@@ -87,6 +95,72 @@ def _vec2(value: Any, what: str) -> tuple[float, float]:
     if len(values) != 2:
         raise GenerativeError(f"{what} must have 2 components, got {value!r}")
     return (_as_float(values[0], what), _as_float(values[1], what))
+
+
+_RESERVED_PARAM_KEYS = frozenset({"type", "family", "position", "rotation"})
+_UNKNOWN_FAMILY_LIMIT = 8
+
+
+def _coerce_count(value: Any, what: str) -> int:
+    """Validate a whole-number count in the range accepted by the modeler."""
+    if isinstance(value, bool):
+        raise PlanValidationError(f"{what} must be an integer")
+    if isinstance(value, int):
+        count = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise PlanValidationError(f"{what} must be a whole number")
+        count = int(value)
+    elif isinstance(value, str) and re.fullmatch(r"[+]?\d+", value.strip()):
+        count = int(value.strip())
+    else:
+        raise PlanValidationError(f"{what} must be an integer")
+    if count < 1 or count > 50:
+        raise PlanValidationError(f"{what} must be between 1 and 50")
+    return count
+
+
+def _check_finite_tree(value: Any, what: str) -> None:
+    if isinstance(value, bool) or isinstance(value, int):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise PlanValidationError(f"{what} must be finite, got {value!r}")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _check_finite_tree(item, f"{what}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _check_finite_tree(item, f"{what}[{index}]")
+
+
+def _validate_param_mapping(params: Any, what: str) -> dict[str, Any]:
+    if not isinstance(params, dict):
+        raise PlanValidationError(f"{what} must be an object")
+    reserved = sorted(_RESERVED_PARAM_KEYS & set(params))
+    if reserved:
+        raise PlanValidationError(f"{what}: params must not override {', '.join(reserved)}")
+    _check_finite_tree(params, what)
+    return dict(params)
+
+
+def _unknown_family_message(family: str) -> str:
+    """A concise unknown-family error that cannot balloon with the registry."""
+    close = difflib.get_close_matches(family, REGISTRY, n=3, cutoff=0.5)
+    names = sorted(REGISTRY)
+    shown = ", ".join(names[:_UNKNOWN_FAMILY_LIMIT])
+    if len(names) > _UNKNOWN_FAMILY_LIMIT:
+        shown += ", ..."
+    hint = f" (did you mean {', '.join(close)}?)" if close else ""
+    return f"unknown family {family!r}{hint}; available: {shown}"
+
+
+def _concise_error(exc: BaseException) -> str:
+    text = " ".join(str(exc).split())
+    if not text:
+        text = type(exc).__name__
+    return text if len(text) <= 300 else text[:297] + "..."
 
 
 # ─── Plan model ─────────────────────────────────────────────────────────────
@@ -134,30 +208,33 @@ class PlanNode:
             raise PlanValidationError(f"plan node {node_id!r} is missing 'family'")
 
         raw_count = data.get("count", 1)
-        if isinstance(raw_count, bool):
-            raise PlanValidationError(f"plan node {node_id!r}: count must be an integer")
-        try:
-            count = int(raw_count)
-        except (TypeError, ValueError) as exc:
-            raise PlanValidationError(f"plan node {node_id!r}: count must be an integer") from exc
-        if count < 1 or count > 50:
-            raise PlanValidationError(f"plan node {node_id!r}: count must be between 1 and 50")
+        count = _coerce_count(raw_count, f"plan node {node_id!r}: count")
 
-        params = data.get("params") or {}
-        if not isinstance(params, dict):
-            raise PlanValidationError(f"plan node {node_id!r}: params must be an object")
-        placement = data.get("placement") or {}
+        raw_params = data.get("params")
+        params = _validate_param_mapping({} if raw_params is None else raw_params, f"plan node {node_id!r}")
+        raw_placement = data.get("placement")
+        placement = {} if raw_placement is None else raw_placement
         if not isinstance(placement, dict):
             raise PlanValidationError(f"plan node {node_id!r}: placement must be an object")
-        raw_deps = data.get("depends_on") or []
+        raw_deps = data.get("depends_on")
+        if "depends_on" in placement:
+            placement = dict(placement)
+            nested_deps = placement.pop("depends_on")
+            if raw_deps is None:
+                raw_deps = nested_deps
+        if raw_deps is None:
+            raw_deps = []
+        if isinstance(raw_deps, str):
+            raw_deps = [raw_deps]
         if not isinstance(raw_deps, list):
             raise PlanValidationError(f"plan node {node_id!r}: depends_on must be an array")
 
+        raw_role = data.get("role")
         return cls(
             id=node_id,
             family=family,
-            params=dict(params),
-            role=str(data.get("role") or "prop"),
+            params=params,
+            role=str(raw_role) if raw_role else _role_for(family),
             count=count,
             depends_on=list(dict.fromkeys(str(dep) for dep in raw_deps)),
             placement=dict(placement),
@@ -193,14 +270,21 @@ class PlanDAG:
         raw_nodes = data.get("nodes")
         if not isinstance(raw_nodes, list):
             raise PlanValidationError("plan is missing a 'nodes' array")
+        raw_constraints = data.get("constraints")
+        if raw_constraints is None:
+            constraints: dict[str, Any] = {}
+        elif isinstance(raw_constraints, dict):
+            constraints = dict(raw_constraints)
+        else:
+            raise PlanValidationError("plan constraints must be an object")
         area = _normalize_area(data.get("area")) if data.get("area") is not None else None
         plan = cls(
             prompt=str(data.get("prompt") or ""),
             nodes=[PlanNode.from_dict(item) for item in raw_nodes],
             name=str(data.get("name") or "generative_scene"),
-            environment=str(data.get("environment") or "room"),
+            environment=str(data.get("environment") or "room").strip().lower(),
             area=area,
-            constraints=dict(data.get("constraints") or {}),
+            constraints=constraints,
         )
         plan.validate()
         return plan
@@ -220,26 +304,21 @@ class PlanDAG:
                 raise PlanValidationError(
                     f"plan node {node.id!r}: role must be one of {', '.join(sorted(ROLES))}"
                 )
+            _coerce_count(node.count, f"plan node {node.id!r}: count")
+            _validate_param_mapping(node.params, f"plan node {node.id!r}")
+            if not isinstance(node.placement, dict):
+                raise PlanValidationError(f"plan node {node.id!r}: placement must be an object")
             if node.family not in REGISTRY:
-                raise PlanValidationError(
-                    f"plan node {node.id!r}: unknown family {node.family!r}; "
-                    f"available: {', '.join(sorted(REGISTRY))}"
-                )
+                raise PlanValidationError(f"plan node {node.id!r}: {_unknown_family_message(node.family)}")
             try:
                 create({"type": node.family, **node.params})
             except StructureError as exc:
                 raise PlanValidationError(f"plan node {node.id!r}: {exc}") from None
 
-            mode = node.placement.get("mode")
-            if mode is not None and str(mode) not in PLACEMENT_MODES:
-                raise PlanValidationError(
-                    f"plan node {node.id!r}: placement mode must be one of "
-                    f"{', '.join(sorted(PLACEMENT_MODES))}"
-                )
-            if str(mode) == "explicit" and "position" not in node.placement:
-                raise PlanValidationError(f"plan node {node.id!r}: explicit placement needs 'position'")
-            if str(mode) in {"anchor", "around"} and not node.depends_on:
-                raise PlanValidationError(f"plan node {node.id!r}: {mode} placement needs depends_on")
+            try:
+                _validate_placement(node)
+            except GenerativeError as exc:
+                raise PlanValidationError(str(exc)) from None
 
         for node in self.nodes:
             for dep in node.depends_on:
@@ -270,6 +349,38 @@ class PlanDAG:
         return ordered
 
 
+def _validate_placement(node: PlanNode) -> None:
+    """Validate the placement fields that :class:`SceneLayout` consumes."""
+    placement = node.placement
+    raw_mode = placement.get("mode")
+    mode = str(raw_mode) if raw_mode is not None else ""
+    if mode and mode not in PLACEMENT_MODES:
+        raise PlanValidationError(
+            f"plan node {node.id!r}: placement mode must be one of "
+            f"{', '.join(sorted(PLACEMENT_MODES))}"
+        )
+    if "position" in placement:
+        _vec3(placement["position"], f"plan node {node.id!r}: placement position")
+    if "rotation" in placement:
+        _vec3(placement["rotation"], f"plan node {node.id!r}: placement rotation")
+    if "offset" in placement:
+        _vec2(placement["offset"], f"plan node {node.id!r}: placement offset")
+    if "gap" in placement:
+        gap = _as_float(placement["gap"], f"plan node {node.id!r}: placement gap")
+        if gap < 0:
+            raise PlanValidationError(f"plan node {node.id!r}: placement gap must be non-negative")
+    if mode == "wall" and "wall" in placement:
+        side = str(placement["wall"])
+        if side not in WALL_SIDES:
+            raise PlanValidationError(
+                f"plan node {node.id!r}: wall must be one of {', '.join(WALL_SIDES)}"
+            )
+    if mode == "explicit" and "position" not in placement:
+        raise PlanValidationError(f"plan node {node.id!r}: explicit placement needs 'position'")
+    if mode in {"anchor", "around"} and not node.depends_on:
+        raise PlanValidationError(f"plan node {node.id!r}: {mode} placement needs depends_on")
+
+
 def _normalize_area(value: Any) -> dict[str, float]:
     if not isinstance(value, dict):
         raise PlanValidationError("area must be an object with width and depth")
@@ -279,10 +390,15 @@ def _normalize_area(value: Any) -> dict[str, float]:
     try:
         width = parse_length(raw_width)
         depth = parse_length(raw_depth)
-    except Exception as exc:
+    except (TypeError, ValueError) as exc:
         raise PlanValidationError(f"area width/depth must be lengths: {exc}") from None
+    if not math.isfinite(width) or not math.isfinite(depth):
+        raise PlanValidationError("area width and depth must be finite")
     center = value.get("center") or (0.0, 0.0)
-    cx, cy = _vec2(center, "area center")
+    try:
+        cx, cy = _vec2(center, "area center")
+    except GenerativeError as exc:
+        raise PlanValidationError(str(exc)) from None
     if width <= 0 or depth <= 0:
         raise PlanValidationError("area width and depth must be positive")
     return {"width": width, "depth": depth, "center": (cx, cy)}  # type: ignore[dict-item]
@@ -296,6 +412,11 @@ _COUNT_WORDS = {
     "twelve": 12, "dozen": 12,
 }
 _COUNT_RE = re.compile(r"\b(\d{1,3}|" + "|".join(_COUNT_WORDS) + r")\b", re.IGNORECASE)
+_MEASUREMENT_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:x|×|by)\s*\d+(?:\.\d+)?\s*(?:mm|cm|dm|m|km|in|ft|yd)?"
+    r"|\d+(?:\.\d+)?\s*(?:mm|cm|dm|m|km|in|ft|yd|['\"])",
+    re.IGNORECASE,
+)
 
 # Type names plus everyday synonyms. Longer aliases win, so "roof tile"
 # shadows "roof" and "dining set" shadows "dining".
@@ -351,6 +472,7 @@ def _role_for(family: str) -> str:
 
 def _count_before(text: str, start: int) -> int:
     prefix = text[max(0, start - 40):start]
+    prefix = _MEASUREMENT_RE.sub(" ", prefix)
     matches = list(_COUNT_RE.finditer(prefix))
     if not matches:
         return 1
@@ -425,38 +547,478 @@ def registry_catalog() -> list[dict[str, Any]]:
     return catalog
 
 
-PLANNER_SYSTEM_PROMPT = """You plan ShapeForge parametric scenes.
-Return ONLY a JSON object, no markdown and no explanations.
+PLANNER_SYSTEM_PROMPT = """Plan ShapeForge scenes using only the catalog families and parameters.
+Return one JSON object with name, environment ("room" or "site"), optional area, and nodes.
+Every node has id, family, params, role, count, depends_on and placement.
 
-Schema:
-{
-  "name": "scene_name",
-  "environment": "room" | "site",
-  "area": {"width": 5, "depth": 4},
-  "nodes": [
-    {
-      "id": "table",
-      "family": "table",
-      "params": {"width": "1.6m", "depth": "90cm"},
-      "role": "furniture",
-      "count": 1,
-      "depends_on": [],
-      "placement": {"mode": "floor"}
-    }
-  ]
-}
+- Include every requested family and every stated dimension in its params, even
+  when the dimension would match a default. Lengths are meters or strings like "90cm".
+- Use count for repeated copies of one family. Use role structure, furniture, prop or scatter.
+- A requested room is a separate "room" node with role "structure", not just an
+  environment value. Its width and depth match area. Do not invent a room for an object on its own.
+- Chairs around a table use one chair node with mode around and depends_on containing the table node id.
+- Other placement modes: floor, explicit (requires position), wall (requires wall name:
+  south/east/north/west), scatter, or anchor (requires depends_on). Never put
+  type, family, position or rotation inside params. Ids are unique and dependencies acyclic.
+- Preserve hard area, environment, name, counts and params. Do not copy example dimensions.
+- Emit a parametric plan; ShapeForge checks physical fit and placement. Do not
+  estimate packing, clearances or collisions in the answer, or refuse on that basis.
+- Return {"refusal":"specific reason"} only for an unsupported family or an
+  explicit contradiction in the request. Correct an incomplete draft instead of refusing it.
 
-Rules:
-1. Use only family types from the catalog.
-2. Lengths are meters as numbers or strings such as "90cm"; materials are preset names.
-3. role is one of structure, furniture, prop, scatter.
-4. placement.mode is explicit, floor, wall, scatter, anchor or around.
-   wall also takes "wall": south|east|north|west; around and anchor require depends_on.
-5. Chairs around a table: one node with count N, depends_on [table], mode "around".
-6. Indoor scenes: include a room when the prompt asks for an interior; its width/depth define the area.
-7. Outdoor scenes: environment "site", use tree/rock/grass/fence families with mode "scatter".
-8. Keep node ids unique and dependencies acyclic.
+Example request: A single chair 48cm wide and 51cm deep, seat 46cm above the ground.
+{"name":"chair","environment":"room","nodes":[
+  {"id":"chair","family":"chair","params":{"width":0.48,"depth":0.51,"seat_height":0.46},
+   "role":"furniture","count":1,"depends_on":[],"placement":{"mode":"floor"}}]}
+
+Example request: A 4m by 3m room with a table 1m wide, 80cm deep, 74cm tall, and two chairs around it.
+{"name":"dining-room","environment":"room","area":{"width":4,"depth":3},"nodes":[
+  {"id":"room","family":"room","params":{"width":4,"depth":3},
+   "role":"structure","count":1,"depends_on":[],"placement":{"mode":"explicit","position":[0,0,0]}},
+  {"id":"table","family":"table","params":{"width":1,"depth":0.8,"height":0.74},
+   "role":"furniture","count":1,"depends_on":[],"placement":{"mode":"floor"}},
+  {"id":"chairs","family":"chair","params":{},"role":"furniture","count":2,
+   "depends_on":["table"],"placement":{"mode":"around"}}]}
 """
+
+
+def _compact_catalog() -> str:
+    """Prompt-sized registry description: names, categories and parameter names."""
+    lines = []
+    for name, cls in sorted(REGISTRY.items()):
+        params = [
+            param_name
+            for param_name, _spec, _default in cls.params()
+            if param_name not in {"name", "position", "rotation"}
+        ]
+        description = cls.description().split(". ")[0][:60]
+        line = f"{name} [{getattr(cls, 'category', 'Misc')}]: {', '.join(params)}"
+        if description:
+            line += f" | {description}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _constraint_summary(constraints: dict[str, Any]) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    for key in ("name", "environment", "area", "counts", "params"):
+        value = constraints.get(key)
+        if value is None or value == {} or value == []:
+            continue
+        summary[key] = value
+    return summary
+
+
+def _planner_user_message(prompt: str, constraints: dict[str, Any]) -> str:
+    lines = [f"Prompt: {prompt}"]
+    summary = _constraint_summary(constraints)
+    if summary:
+        lines.append("Hard constraints: put counts in node.count and family parameters in node.params.")
+        lines.append(json.dumps(summary, ensure_ascii=False, sort_keys=True, default=str))
+    return "\n".join(lines)
+
+
+def _repair_prompt(last_error: str, constraints: dict[str, Any]) -> str:
+    lines = [f"Correct the previous JSON plan. Validation error: {last_error}"]
+    summary = _constraint_summary(constraints)
+    if summary:
+        lines.append("Hard constraints: " + json.dumps(summary, ensure_ascii=False, default=str))
+    lines.append("Return the full corrected JSON plan, including all required families and dimensions.")
+    lines.append("Do not refuse because of a missing or invalid field in the previous answer. Fix the field.")
+    return "\n".join(lines)
+
+
+def _prepare_trace(trace: dict[str, Any] | None, mode: str) -> None:
+    if trace is None:
+        return
+    trace["mode"] = mode
+    trace["attempts"] = 0
+    trace["validation_errors"] = []
+    if mode in {"deterministic", "explicit"} and "reason" not in trace:
+        trace["reason"] = (
+            "no LLM client was configured; used the deterministic planner"
+            if mode == "deterministic"
+            else "constraints.nodes supplied a complete plan; no LLM call was made"
+        )
+
+
+def _record_trace_error(
+    trace: dict[str, Any] | None, exc: BaseException, *, limit: int = 8
+) -> None:
+    if trace is None:
+        return
+    message = _concise_error(exc)
+    errors = trace.get("validation_errors")
+    if not isinstance(errors, list):
+        errors = []
+        trace["validation_errors"] = errors
+    if not errors or errors[-1] != message:
+        errors.append(message)
+    if len(errors) > limit:
+        del errors[:-limit]
+
+
+def _set_response_model(trace: dict[str, Any] | None, response: dict[str, Any]) -> None:
+    if trace is None:
+        return
+    model = response.get("model")
+    if isinstance(model, str) and model.strip():
+        trace["response_model"] = model.strip()
+
+
+def _refusal_reason(payload: dict[str, Any]) -> str | None:
+    if "refusal" not in payload:
+        return None
+    reason = payload["refusal"]
+    if not isinstance(reason, str) or not reason.strip():
+        raise PlanValidationError('refusal must be a non-empty string: {"refusal": "reason"}')
+    return " ".join(reason.split())[:300]
+
+
+def _normalize_constraints(constraints: Any) -> dict[str, Any]:
+    if constraints is None:
+        return {}
+    if not isinstance(constraints, dict):
+        raise PlanValidationError(
+            f"constraints must be an object, got {type(constraints).__name__}"
+        )
+    normalized = dict(constraints)
+    area = normalized.get("area")
+    if area is not None:
+        normalized["area"] = _normalize_area(area)
+    environment = normalized.get("environment")
+    if environment is not None:
+        environment = str(environment).strip().lower()
+        if environment not in {"room", "site"}:
+            raise PlanValidationError(f"constraints.environment must be 'room' or 'site', got {environment!r}")
+        normalized["environment"] = environment
+    if normalized.get("name") is not None:
+        normalized["name"] = str(normalized["name"])
+
+    raw_params = normalized.get("params")
+    params: dict[str, dict[str, Any]] = {}
+    if raw_params is not None:
+        if not isinstance(raw_params, dict):
+            raise PlanValidationError("constraints.params must be an object keyed by family")
+        for family, values in raw_params.items():
+            family_name = str(family).strip()
+            if family_name not in REGISTRY:
+                raise PlanValidationError(f"constraints.params: {_unknown_family_message(family_name)}")
+            mapping = _validate_param_mapping(values, f"constraints.params[{family_name!r}]")
+            try:
+                create({"type": family_name, **mapping})
+            except StructureError as exc:
+                raise PlanValidationError(f"constraints.params[{family_name!r}]: {exc}") from None
+            params[family_name] = mapping
+    if "params" in normalized:
+        normalized["params"] = params
+
+    raw_counts = normalized.get("counts")
+    counts: dict[str, int] = {}
+    if raw_counts is not None:
+        if not isinstance(raw_counts, dict):
+            raise PlanValidationError("constraints.counts must be an object keyed by family")
+        for family, value in raw_counts.items():
+            family_name = str(family).strip()
+            if family_name not in REGISTRY:
+                raise PlanValidationError(f"constraints.counts: {_unknown_family_message(family_name)}")
+            counts[family_name] = _coerce_count(value, f"constraints.counts[{family_name!r}]")
+    if "counts" in normalized:
+        normalized["counts"] = counts
+
+    if "nodes" in normalized and not isinstance(normalized["nodes"], list):
+        raise PlanValidationError("constraints.nodes must be an array of complete plan nodes")
+
+    area = normalized.get("area")
+    room_params = params.get("room")
+    if isinstance(area, dict) and room_params:
+        for key in ("width", "depth"):
+            if key in room_params:
+                value = parse_length(room_params[key])
+                if not math.isclose(value, area[key], rel_tol=0.0, abs_tol=1e-6):
+                    raise PlanValidationError(
+                        f"constraints.params.room.{key} conflicts with constraints.area.{key}"
+                    )
+    return normalized
+
+
+def _merge_area(
+    raw_area: Any, authoritative: dict[str, Any], *, strict: bool, what: str
+) -> dict[str, Any]:
+    if raw_area is None:
+        return dict(authoritative)
+    if not isinstance(raw_area, dict):
+        if strict:
+            raise PlanValidationError(f"{what} must be an object with width and depth")
+        return dict(authoritative)
+    merged: dict[str, Any] = {}
+    for key in ("width", "depth"):
+        expected = _as_float(authoritative[key], f"{what} {key}")
+        raw = raw_area.get(key)
+        if raw is None:
+            merged[key] = expected
+            continue
+        try:
+            value = parse_length(raw)
+        except (TypeError, ValueError) as exc:
+            if strict:
+                raise PlanValidationError(f"{what} {key} is invalid: {exc}") from None
+            merged[key] = expected
+            continue
+        if not math.isfinite(value) or value <= 0:
+            if strict:
+                raise PlanValidationError(f"{what} {key} must be a positive finite length")
+            merged[key] = expected
+            continue
+        if strict and not math.isclose(value, expected, rel_tol=0.0, abs_tol=1e-6):
+            raise PlanValidationError(
+                f"plan {what} {key} {value:g}m conflicts with constraint {expected:g}m"
+            )
+        merged[key] = expected
+    expected_center = authoritative.get("center", (0.0, 0.0))
+    raw_center = raw_area.get("center")
+    cx, cy = expected_center
+    if raw_center is not None:
+        try:
+            parsed_center = _vec2(raw_center, f"{what} center")
+        except GenerativeError as exc:
+            if strict:
+                raise PlanValidationError(str(exc)) from None
+            parsed_center = (cx, cy)
+        differs = (
+            abs(parsed_center[0] - cx) > 1e-9 or abs(parsed_center[1] - cy) > 1e-9
+        )
+        non_default = abs(parsed_center[0]) > 1e-9 or abs(parsed_center[1]) > 1e-9
+        if strict and differs and non_default:
+            raise PlanValidationError(f"plan {what} center conflicts with the constrained center")
+    merged["center"] = (cx, cy)
+    return merged
+
+
+def _index_nodes(nodes: list[Any]) -> dict[str, list[dict[str, Any]]]:
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for index, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            raise PlanValidationError(f"plan node {index} must be an object")
+        family = str(node.get("family") or node.get("type") or "").strip()
+        if not family:
+            raise PlanValidationError(f"plan node {index} is missing 'family'")
+        groups[family].append(node)
+    return groups
+
+
+def _copy_plan_nodes(nodes: list[Any]) -> list[Any]:
+    """Copy mutable node fields so authoring constraints are never mutated."""
+    copied: list[Any] = []
+    for item in nodes:
+        if not isinstance(item, dict):
+            copied.append(item)
+            continue
+        node = dict(item)
+        if isinstance(node.get("params"), dict):
+            node["params"] = dict(node["params"])
+        if isinstance(node.get("placement"), dict):
+            node["placement"] = dict(node["placement"])
+        copied.append(node)
+    return copied
+
+
+def _default_node_for_family(
+    family: str,
+    count: int,
+    nodes: list[Any],
+    groups: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    used = {str(node.get("id")) for node in nodes if isinstance(node, dict) and node.get("id")}
+    node_id = family
+    suffix = 2
+    while node_id in used:
+        node_id = f"{family}_{suffix}"
+        suffix += 1
+    role = _role_for(family)
+    depends_on: list[str] = []
+    if family in _STRUCTURE_FAMILIES:
+        placement: dict[str, Any] = {"mode": "explicit", "position": [0, 0, 0]}
+    elif family in _WALL_FAMILIES:
+        placement = {"mode": "wall", "wall": "north"}
+    elif role == "scatter":
+        placement = {"mode": "scatter", "clearance": 0.6}
+    elif family == "chair" and groups.get("table"):
+        anchor = str(groups["table"][0].get("id") or "table")
+        depends_on = [anchor]
+        placement = {"mode": "around", "gap": 0.25}
+    else:
+        placement = {"mode": "floor"}
+    return {
+        "id": node_id,
+        "family": family,
+        "params": {},
+        "role": role,
+        "count": count,
+        "depends_on": depends_on,
+        "placement": placement,
+    }
+
+
+def _apply_room_size_constraints(
+    nodes: list[Any],
+    area: dict[str, Any] | None,
+    constraints: dict[str, Any],
+    *,
+    mode: str,
+) -> None:
+    if area is None:
+        return
+    strict = mode in {"llm", "explicit"}
+    constrained_room = (constraints.get("params") or {}).get("room") or {}
+    for index, raw_node in enumerate(nodes):
+        if not isinstance(raw_node, dict):
+            continue
+        family = str(raw_node.get("family") or raw_node.get("type") or "").strip()
+        if family != "room":
+            continue
+        node_id = str(raw_node.get("id") or f"#{index}")
+        raw_params = raw_node.get("params")
+        if raw_params is None:
+            raw_params = {}
+            raw_node["params"] = raw_params
+        if not isinstance(raw_params, dict):
+            continue
+        for key in ("width", "depth"):
+            expected = _as_float(area[key], f"area {key}")
+            raw_value = raw_params.get(key)
+            if raw_value is None:
+                raw_params[key] = expected
+                continue
+            try:
+                value = parse_length(raw_value)
+            except (TypeError, ValueError) as exc:
+                if strict:
+                    raise PlanValidationError(
+                        f"plan node {node_id!r}: room {key} is invalid: {exc}"
+                    ) from None
+                raw_params[key] = expected
+                continue
+            if not math.isfinite(value) or value <= 0:
+                if strict:
+                    raise PlanValidationError(
+                        f"plan node {node_id!r}: room {key} must be a positive finite length"
+                    )
+                raw_params[key] = expected
+                continue
+            if math.isclose(value, expected, rel_tol=0.0, abs_tol=1e-6):
+                continue
+            if strict or key in constrained_room:
+                raise PlanValidationError(
+                    f"plan node {node_id!r}: room {key} {value:g}m "
+                    f"conflicts with area {key} {expected:g}m"
+                )
+            raw_params[key] = expected
+        center = area.get("center", (0.0, 0.0))
+        placement = raw_node.get("placement")
+        if placement is None:
+            placement = {}
+            raw_node["placement"] = placement
+        if isinstance(placement, dict) and "position" not in placement:
+            placement["mode"] = "explicit"
+            placement["position"] = [float(center[0]), float(center[1]), 0.0]
+
+
+def _finalize_plan(
+    payload: dict[str, Any],
+    constraints: dict[str, Any],
+    prompt: str,
+    *,
+    mode: str,
+) -> PlanDAG:
+    if not isinstance(payload, dict):
+        raise PlanValidationError(f"plan must be an object, got {type(payload).__name__}")
+    data = dict(payload)
+    data["prompt"] = prompt
+    strict = mode in {"llm", "explicit"}
+    constraint_params = constraints.get("params") or {}
+    constraint_counts = constraints.get("counts") or {}
+
+    authoritative_area = constraints.get("area")
+    if authoritative_area is None:
+        room_params = constraint_params.get("room") or {}
+        if "width" in room_params and "depth" in room_params:
+            authoritative_area = {
+                "width": parse_length(room_params["width"]),
+                "depth": parse_length(room_params["depth"]),
+                "center": (0.0, 0.0),
+            }
+
+    if constraints.get("name") is not None:
+        data["name"] = constraints["name"]
+    environment = constraints.get("environment")
+    if environment is not None:
+        existing_environment = data.get("environment")
+        if existing_environment is not None:
+            existing_text = str(existing_environment).strip().lower()
+            if strict and existing_text != environment:
+                raise PlanValidationError(
+                    f"plan environment {existing_environment!r} conflicts with constraint {environment!r}"
+                )
+        data["environment"] = environment
+
+    if authoritative_area is not None:
+        data["area"] = _merge_area(data.get("area"), authoritative_area, strict=strict, what="area")
+    elif data.get("area") is not None:
+        data["area"] = _normalize_area(data["area"])
+    else:
+        data["area"] = None
+
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list):
+        raise PlanValidationError("plan is missing a 'nodes' array")
+    nodes = _copy_plan_nodes(nodes)
+    data["nodes"] = nodes
+    groups = _index_nodes(nodes)
+
+    required = set(constraint_params) | set(constraint_counts)
+    missing = sorted(required - set(groups))
+    if missing:
+        if mode == "deterministic":
+            for family in missing:
+                node = _default_node_for_family(
+                    family, constraint_counts.get(family, 1), nodes, groups
+                )
+                nodes.append(node)
+                groups[family].append(node)
+        else:
+            label = "family" if len(missing) == 1 else "families"
+            names = ", ".join(repr(family) for family in missing)
+            raise PlanValidationError(f"plan is missing required {label} {names}")
+
+    for family, values in constraint_params.items():
+        matches = groups.get(family) or []
+        if len(matches) != 1:
+            raise PlanValidationError(
+                f"constraints.params for family {family!r} matches {len(matches)} plan nodes"
+            )
+        node = matches[0]
+        existing = node.get("params")
+        if existing is None:
+            existing = {}
+        if not isinstance(existing, dict):
+            raise PlanValidationError(f"plan node {node.get('id')!r}: params must be an object")
+        merged = {**existing, **values}
+        _validate_param_mapping(merged, f"plan node {node.get('id')!r}")
+        node["params"] = merged
+
+    for family, count in constraint_counts.items():
+        matches = groups.get(family) or []
+        if len(matches) != 1:
+            raise PlanValidationError(
+                f"constraints.counts for family {family!r} matches {len(matches)} plan nodes"
+            )
+        matches[0]["count"] = count
+
+    _apply_room_size_constraints(nodes, data["area"], constraints, mode=mode)
+
+    data["constraints"] = constraints
+    return PlanDAG.from_dict(data)
 
 
 class GenerativePlanner:
@@ -466,56 +1028,120 @@ class GenerativePlanner:
         self.llm_client = llm_client
         self.max_attempts = max_attempts
 
-    async def plan(self, prompt: str, constraints: dict[str, Any] | None = None) -> PlanDAG:
-        constraints = dict(constraints or {})
-        if constraints.get("nodes"):
-            data = {
-                "prompt": prompt,
-                "environment": constraints.get("environment", "room"),
-                "area": constraints.get("area"),
-                "name": constraints.get("name", "generative_scene"),
-                "constraints": constraints,
-                "nodes": constraints["nodes"],
-            }
-            return PlanDAG.from_dict(data)
-        if self.llm_client is None:
-            return self.deterministic_plan(prompt, constraints)
-        return await self._plan_with_llm(prompt, constraints)
+    async def plan(
+        self,
+        prompt: str,
+        constraints: dict[str, Any] | None = None,
+        *,
+        trace: dict[str, Any] | None = None,
+    ) -> PlanDAG:
+        raw = {} if constraints is None else constraints
+        if isinstance(raw, dict) and "nodes" in raw:
+            mode = "explicit"
+        else:
+            mode = "deterministic" if self.llm_client is None else "llm"
+        _prepare_trace(trace, mode)
+        try:
+            normalized = _normalize_constraints(raw)
+            if "nodes" in normalized:
+                if self.llm_client is not None:
+                    raise PlanValidationError(
+                        "constraints.nodes is an explicit plan; an LLM planner cannot be used for it"
+                    )
+                return self._explicit_plan(prompt, normalized)
+            if self.llm_client is None:
+                return self._deterministic_plan(prompt, normalized)
+            return await self._plan_with_llm(prompt, normalized, trace)
+        except Exception as exc:
+            _record_trace_error(trace, exc)
+            raise
 
-    async def _plan_with_llm(self, prompt: str, constraints: dict[str, Any]) -> PlanDAG:
-        catalog = json.dumps(registry_catalog(), ensure_ascii=False)
-        user = f"Prompt: {prompt}\nConstraints: {json.dumps(constraints, default=str)}"
+    async def _plan_with_llm(
+        self,
+        prompt: str,
+        constraints: dict[str, Any],
+        trace: dict[str, Any] | None,
+    ) -> PlanDAG:
+        catalog = _compact_catalog()
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": PLANNER_SYSTEM_PROMPT + "\nCatalog:\n" + catalog},
-            {"role": "user", "content": user},
+            {"role": "user", "content": _planner_user_message(prompt, constraints)},
         ]
         last_error = "no attempt was made"
         for attempt in range(1, self.max_attempts + 1):
+            if trace is not None:
+                trace["attempts"] = attempt
             assert self.llm_client is not None
             response = await self.llm_client.chat_with_functions(messages, [], None)
-            message = _response_message(response)
-            raw = str(message.get("content", ""))
+            if isinstance(response, dict):
+                _set_response_model(trace, response)
+            raw = ""
             try:
+                if not isinstance(response, dict):
+                    raise PlanValidationError("LLM response is not an object")
+                message = _response_message(response)
+                raw_content = message.get("content", "")
+                raw = (
+                    raw_content
+                    if isinstance(raw_content, str)
+                    else json.dumps(raw_content, ensure_ascii=False, default=str)
+                )
                 payload = _extract_json(raw)
-                payload.setdefault("prompt", prompt)
-                plan = PlanDAG.from_dict(payload)
-                plan.constraints = constraints
-                return plan
+                refusal = _refusal_reason(payload)
+                if refusal is not None:
+                    raise _ModelRefusal(f"model refused the request: {refusal}")
+                plan = _finalize_plan(payload, constraints, prompt, mode="llm")
+            except _ModelRefusal:
+                raise
             except GenerativeError as exc:
-                last_error = f"{type(exc).__name__}: {exc}"
+                last_error = _concise_error(exc)
                 logger.warning("Plan attempt %s failed: %s", attempt, last_error)
-                messages.append({"role": "assistant", "content": raw})
-                messages.append({
-                    "role": "user",
-                    "content": f"The plan failed validation: {last_error}\nReturn corrected JSON only.",
-                })
-        raise PlanValidationError(f"planner failed after {self.max_attempts} attempts: {last_error}")
+                _record_trace_error(trace, exc)
+                if raw:
+                    messages.append({"role": "assistant", "content": raw})
+                messages.append({"role": "user", "content": _repair_prompt(last_error, constraints)})
+                continue
+            plan.constraints = constraints
+            return plan
+        raise PlanValidationError(
+            f"planner failed after {self.max_attempts} attempts: {last_error}"
+        )
 
     def deterministic_plan(
-        self, prompt: str, constraints: dict[str, Any] | None = None
+        self,
+        prompt: str,
+        constraints: dict[str, Any] | None = None,
+        *,
+        trace: dict[str, Any] | None = None,
     ) -> PlanDAG:
         """Keyword/synonym planning used when no LLM client is configured."""
-        constraints = dict(constraints or {})
+        raw = {} if constraints is None else constraints
+        mode = "explicit" if isinstance(raw, dict) and "nodes" in raw else "deterministic"
+        _prepare_trace(trace, mode)
+        try:
+            normalized = _normalize_constraints(raw)
+            if "nodes" in normalized:
+                return self._explicit_plan(prompt, normalized)
+            return self._deterministic_plan(prompt, normalized)
+        except Exception as exc:
+            _record_trace_error(trace, exc)
+            raise
+
+    def _explicit_plan(self, prompt: str, constraints: dict[str, Any]) -> PlanDAG:
+        nodes = constraints.get("nodes")
+        if nodes is None:
+            raise PlanValidationError("constraints.nodes must be supplied for an explicit plan")
+        payload = {
+            "prompt": prompt,
+            "name": constraints.get("name") or "generative_scene",
+            "environment": constraints.get("environment") or "room",
+            "area": constraints.get("area"),
+            "constraints": constraints,
+            "nodes": nodes,
+        }
+        return _finalize_plan(payload, constraints, prompt, mode="explicit")
+
+    def _deterministic_plan(self, prompt: str, constraints: dict[str, Any]) -> PlanDAG:
         text = prompt.lower()
         matches: list[tuple[str, int, int]] = []
         aliases = sorted(
@@ -535,6 +1161,7 @@ class GenerativePlanner:
                 break
         matches.sort(key=lambda item: item[1])
 
+        counts = constraints.get("counts") or {}
         nodes: list[PlanNode] = []
         seen: set[str] = set()
         for family, start, _end in matches:
@@ -543,11 +1170,12 @@ class GenerativePlanner:
             seen.add(family)
             role = _role_for(family)
             count = 1 if role == "structure" else min(_count_before(text, start), 24)
-            params = dict(constraints.get("params", {}).get(family, {}))
+            if family in counts:
+                count = counts[family]
             nodes.append(PlanNode(
                 id=family,
                 family=family,
-                params=params,
+                params={},
                 role=role,
                 count=count,
                 placement={"mode": "explicit", "position": [0, 0, 0]}
@@ -555,9 +1183,12 @@ class GenerativePlanner:
             ))
 
         if not nodes:
+            names = sorted(REGISTRY)
+            shown = ", ".join(names[:_UNKNOWN_FAMILY_LIMIT])
+            if len(names) > _UNKNOWN_FAMILY_LIMIT:
+                shown += ", ..."
             raise PlanValidationError(
-                "could not identify any ShapeForge family in the prompt; "
-                f"available: {', '.join(sorted(REGISTRY))}"
+                f"could not identify any ShapeForge family in the prompt; available: {shown}"
             )
 
         by_family = {node.family: node for node in nodes}
@@ -577,19 +1208,16 @@ class GenerativePlanner:
         if not environment:
             outdoor = any(word in text for word in ("forest", "garden", "outdoor", "landscape", "yard", "park"))
             environment = "site" if outdoor else "room"
-        area = _normalize_area(constraints["area"]) if constraints.get("area") else None
-        if area is None:
-            area = _parse_area_from_prompt(prompt)
-        plan = PlanDAG(
-            prompt=prompt,
-            nodes=nodes,
-            name=str(constraints.get("name") or "generative_scene"),
-            environment=environment,
-            area=area,
-            constraints=constraints,
-        )
-        plan.validate()
-        return plan
+        area = constraints.get("area") or _parse_area_from_prompt(prompt)
+        payload = {
+            "prompt": prompt,
+            "name": constraints.get("name") or "generative_scene",
+            "environment": environment,
+            "area": area,
+            "constraints": constraints,
+            "nodes": [node.to_dict() for node in nodes],
+        }
+        return _finalize_plan(payload, constraints, prompt, mode="deterministic")
 
 
 def _response_message(response: dict[str, Any]) -> dict[str, Any]:
@@ -803,6 +1431,43 @@ def _coerce_scene(value: SceneSpec | dict[str, Any]) -> SceneSpec:
 # ─── Modeler ────────────────────────────────────────────────────────────────
 
 
+def _authoritative_area(plan: PlanDAG) -> dict[str, Any] | None:
+    """The area the caller constrained, if any, in meters."""
+    constraints = plan.constraints if isinstance(plan.constraints, dict) else {}
+    raw_area = constraints.get("area")
+    if raw_area is not None:
+        return _normalize_area(raw_area)
+    params = constraints.get("params") or {}
+    room_params = params.get("room") if isinstance(params, dict) else None
+    if isinstance(room_params, dict) and "width" in room_params and "depth" in room_params:
+        try:
+            width = parse_length(room_params["width"])
+            depth = parse_length(room_params["depth"])
+        except (TypeError, ValueError) as exc:
+            raise PlanValidationError(f"constraints.params.room: {exc}") from None
+        if not math.isfinite(width) or not math.isfinite(depth) or width <= 0 or depth <= 0:
+            raise PlanValidationError("constraints.params.room width and depth must be positive and finite")
+        return {"width": width, "depth": depth, "center": (0.0, 0.0)}
+    return None
+
+
+def _check_single_footprint(
+    node_id: str, local_min: Vec3, local_max: Vec3, area: dict[str, Any]
+) -> None:
+    width = _as_float(area["width"], "area width")
+    depth = _as_float(area["depth"], "area depth")
+    size_x = local_max[0] - local_min[0]
+    size_y = local_max[1] - local_min[1]
+    if not math.isfinite(size_x) or not math.isfinite(size_y) or size_x <= 0 or size_y <= 0:
+        raise PlanValidationError(f"plan node {node_id!r}: invalid footprint bounds")
+    short_side, long_side = sorted((size_x, size_y))
+    if short_side > min(width, depth) + 1e-6 or long_side > math.hypot(width, depth) + 1e-6:
+        raise PlanValidationError(
+            f"plan node {node_id!r}: footprint {size_x:.2f} x {size_y:.2f} m "
+            f"cannot fit constrained area {width:g} x {depth:g} m"
+        )
+
+
 class GenerativeModeler:
     """Instantiate plan nodes through the registry without touching Blender."""
 
@@ -813,6 +1478,7 @@ class GenerativeModeler:
     ) -> SceneSpec:
         plan = _coerce_plan(plan)
         allowed = set(families) if families else None
+        authoritative_area = _authoritative_area(plan)
         objects: list[SceneObject] = []
         for node in plan.topological_nodes():
             if allowed is not None and node.family not in allowed:
@@ -824,6 +1490,13 @@ class GenerativeModeler:
             except (ValueError, ZeroDivisionError):
                 logger.warning("Family %s produced no geometry; using zero bounds", node.family)
                 local_min, local_max = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+
+            if (
+                authoritative_area is not None
+                and node.family not in _STRUCTURE_FAMILIES
+                and node.role != "scatter"
+            ):
+                _check_single_footprint(node.id, local_min, local_max, authoritative_area)
 
             try:
                 payload = json.loads(json.dumps(structure.to_dict()))

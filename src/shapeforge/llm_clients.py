@@ -66,7 +66,15 @@ class OpenAICompatibleClient(LLMClient):
             if function_call is not None:
                 payload["tool_choice"] = function_call
 
-        response = await self._client.post("/chat/completions", json=payload)
+        try:
+            response = await self._client.post("/chat/completions", json=payload)
+        except httpx.TimeoutException as exc:
+            raise LLMError(f"Timed out calling model {self.model!r}") from exc
+        except httpx.RequestError as exc:
+            host = self._client.base_url.host
+            port = self._client.base_url.port
+            location = f"{host}:{port}" if port else host
+            raise LLMError(f"Request to model {self.model!r} at {location} failed: {type(exc).__name__}") from exc
         if response.status_code >= 400:
             raise LLMError(f"HTTP {response.status_code}: {response.text[:1000]}")
         try:

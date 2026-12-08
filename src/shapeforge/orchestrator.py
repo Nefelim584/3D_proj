@@ -377,7 +377,9 @@ class GenerativeAgent(ToolAgent):
         if not prompt:
             raise GenerativeError("prompt is required")
         constraints = params.get("constraints") or {}
-        plan = await self.planner.plan(prompt, constraints)
+        trace = dict(context.variables.get("planning") or {})
+        context.metadata["planning"] = trace
+        plan = await self.planner.plan(prompt, constraints, trace=trace)
         return {
             "plan": plan.to_dict(),
             "node_count": len(plan.nodes),
@@ -417,6 +419,13 @@ class GenerativeAgent(ToolAgent):
         payload = params.get("scene_spec")
         if not payload:
             raise GenerativeError("scene_spec is required")
+        if "blender_executable" in context.variables and not getattr(self.daemon, "is_running", False):
+            from photo_to_3d.config import BlenderConfig
+
+            executable = context.variables["blender_executable"] or BlenderConfig().resolve_executable()
+            if executable is None:
+                raise GenerativeError("Blender not found. Install it or set SHAPEFORGE_BLENDER=/path/to/blender")
+            await self.daemon.start_daemon(blender_executable=str(executable))
         output_dir = params.get("output_dir") or (
             Path("out") / "generative" / context.session_id
         )
@@ -846,6 +855,10 @@ class Orchestrator:
                 params={"plan": f"{{{{{planner_id}.plan}}}}"},
                 depends_on=[planner_id],
             ),
+        ]
+        if context.get("plan_only"):
+            return steps
+        steps.extend([
             PipelineStep(
                 id=layout_id,
                 name="Layout Arrangement",
@@ -865,7 +878,7 @@ class Orchestrator:
                 params=render_params,
                 depends_on=[layout_id],
             ),
-        ]
+        ])
         return steps
 
     def _plan_kitbash(
@@ -1015,7 +1028,10 @@ class Orchestrator:
             step.result = await agent.execute(step.function, resolved_params, context)
             step.status = StepStatus.COMPLETED
         except Exception as e:
-            logger.exception(f"Step {step.name} failed")
+            if step.agent == "generative" and isinstance(e, (GenerativeError, LLMError)):
+                logger.info("Step %s refused: %s", step.name, e)
+            else:
+                logger.exception("Step %s failed", step.name)
             step.status = StepStatus.FAILED
             step.error = str(e)
         finally:

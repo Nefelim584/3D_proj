@@ -6,6 +6,7 @@ import asyncio
 import json
 from typing import Any
 
+import httpx
 import pytest
 
 from shapeforge.llm_clients import (
@@ -27,6 +28,23 @@ def test_create_openai_compatible_clients():
 
     with pytest.raises(LLMError, match="API key"):
         create_llm_client("openai", model="gpt-4o")
+
+
+def test_openai_compatible_connection_error_identifies_model_without_credentials(monkeypatch):
+    async def request():
+        client = create_llm_client("local", base_url="http://user:token@127.0.0.1:1234/v1", model="local-model")
+        try:
+            async def fail(*args, **kwargs):
+                raise httpx.ConnectError("refused")
+
+            monkeypatch.setattr(httpx.AsyncClient, "post", fail)
+            return await client.chat_with_functions([], [])
+        finally:
+            await client.aclose()
+
+    with pytest.raises(LLMError, match="local-model.*127.0.0.1:1234.*ConnectError") as error:
+        asyncio.run(request())
+    assert "token" not in str(error.value)
 
 
 def test_gemini_payload_conversion():

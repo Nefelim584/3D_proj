@@ -243,6 +243,33 @@ scene.add(Table(width="1.2m", depth="0.7m", height="0.75m"))
 Its Blender add-on remains in scope for interactive, measurement-driven scene
 authoring.
 
+### Text → 3D with a local model
+
+With Ollama running, pull the default planner model and ask for a plan:
+
+```bash
+ollama pull qwen2.5:3b
+shapeforge generative "A dining table 1.2m wide, 70cm deep and 75cm tall" \
+  --plan-only -o out/table-plan
+```
+
+For a local OpenAI-compatible runtime, pass its endpoint and model ID:
+`--provider llamacpp --base-url http://127.0.0.1:8080/v1 --model <model-id>`.
+`--provider local` also accepts `--base-url`. No cloud key is needed.
+
+`--plan-only` validates the plan and instantiates the families without Blender.
+Omit it to lay out the scene and export `.blend`, `.glb` and a preview. Use
+`--area 5x4m` and a JSON `--constraints` file for requirements that must hold.
+For example, `{"counts":{"table":1,"chair":4},"params":{"table":{"width":"1.2m","depth":"70cm"}}}`
+requires one table and four chairs with the specified table dimensions. Describe
+how to place the chairs in the prompt. `constraints.nodes` supplies a complete
+explicit plan instead of using a model.
+
+The output directory contains `generative_report.json` with the planning mode,
+provider and model, input constraints, validated plan, and any repair or failure
+reasons. An unavailable model does not trigger a fallback. To select the
+keyword baseline explicitly, use `--deterministic --deterministic-reason "comparison"`.
+
 ## Development
 
 CI runs Ruff, mypy, regular tests, and Blender integration in separate jobs.

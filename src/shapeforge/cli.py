@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -301,8 +302,8 @@ def _parse_area(value: str) -> dict[str, float]:
         width, depth = (parse_length(part) for part in parts)
     except UnitError as exc:
         raise ValueError(str(exc)) from None
-    if width <= 0 or depth <= 0:
-        raise ValueError("area dimensions must be positive")
+    if not (0 < width < math.inf and 0 < depth < math.inf):
+        raise ValueError("area dimensions must be positive and finite")
     return {"width": width, "depth": depth}
 
 
@@ -520,58 +521,87 @@ def cmd_compose(args: argparse.Namespace) -> int:
     return asyncio.run(_run_compose(args, context, output_dir, orchestrator))
 
 
-def _generative_context(args: argparse.Namespace) -> tuple[dict[str, Any], Path]:
+def _configure_generative_context(
+    args: argparse.Namespace, output_dir: Path, context: dict[str, Any]
+) -> None:
     constraints = _load_json_object(args.constraints, "constraints file") if args.constraints else {}
-    if args.area:
-        constraints["area"] = _parse_area(args.area)
+    context["constraints"] = constraints
     area = constraints.get("area")
     if area is not None and not isinstance(area, dict):
         raise ValueError("constraints.area must be an object with width/depth")
-
+    if args.area:
+        requested = _parse_area(args.area)
+        context["requested_area"] = requested
+        if area is None:
+            constraints["area"] = requested
+        else:
+            for axis, value in requested.items():
+                supplied = area.get(axis)
+                if supplied is None or isinstance(supplied, bool):
+                    raise ValueError(f"constraints.area.{axis} must be a positive length")
+                try:
+                    same = math.isclose(parse_length(supplied), value, abs_tol=1e-9)
+                except UnitError as exc:
+                    raise ValueError(f"constraints.area.{axis}: {exc}") from None
+                if not same:
+                    raise ValueError(f"--area {axis} conflicts with constraints.area.{axis}")
     layout_rules: dict[str, Any] = {}
     if args.seed is not None:
         layout_rules["seed"] = args.seed
     settings = _render_settings(args)
-    output_dir = Path(args.output) if args.output else (
-        Path("out") / "generative" / datetime.now().strftime("%Y%m%d-%H%M%S")
-    )
-    context: dict[str, Any] = {
-        "constraints": constraints,
+    context.update({
         "layout_rules": layout_rules,
         "render_settings": settings,
         "output_dir": str(output_dir),
-    }
-    return context, output_dir
+        "plan_only": args.plan_only,
+    })
+    if not args.plan_only:
+        context["blender_executable"] = args.blender
 
 
-def _build_generative_orchestrator(args: argparse.Namespace) -> Orchestrator:
-    llm_client = None
-    if args.provider:
-        llm_client = create_llm_client(
-            args.provider,
-            base_url=args.base_url,
-            api_key=args.api_key,
-            model=args.model,
-        )
+def _build_generative_orchestrator(
+    args: argparse.Namespace, context: dict[str, Any]
+) -> Orchestrator:
+    planning = context["planning"]
+    explicit = "nodes" in context["constraints"]
+    if args.deterministic_reason and not args.deterministic:
+        raise ValueError("--deterministic-reason requires --deterministic")
+    if explicit and args.deterministic:
+        raise ValueError("constraints.nodes is a complete explicit plan; omit --deterministic")
+    if explicit and not args.provider:
+        planning.update(mode="explicit", provider=None, requested_model=None, reason="constraints.nodes supplied")
+    if explicit and args.provider:
+        raise ValueError("constraints.nodes is a complete explicit plan; omit --provider")
+    if planning["mode"] != "llm":
+        return Orchestrator()
+    llm_client = create_llm_client(
+        planning["provider"], base_url=args.base_url, api_key=args.api_key, model=planning["requested_model"]
+    )
     return Orchestrator(llm_client=llm_client)
 
 
 def _build_generative_report(
     prompt: str,
-    execution: ExecutionContext,
+    execution: ExecutionContext | None,
     output_dir: Path,
+    context: dict[str, Any],
+    *,
+    setup_error: str | None = None,
 ) -> dict[str, Any]:
-    planner = _step_artifact(execution, "_planner")
-    modeler = _step_artifact(execution, "_modeler")
-    layout = _step_artifact(execution, "_layout")
-    rendered = _step_artifact(execution, "_render")
+    planner = _step_artifact(execution, "_planner") if execution else {}
+    modeler = _step_artifact(execution, "_modeler") if execution else {}
+    layout = _step_artifact(execution, "_layout") if execution else {}
+    rendered = _step_artifact(execution, "_render") if execution else {}
+    metadata = execution.metadata if execution else {}
     report: dict[str, Any] = {
         "status": "ok",
         "prompt": prompt,
-        "session_id": execution.session_id,
-        "branch": execution.branch.value,
+        "session_id": execution.session_id if execution else None,
+        "branch": PipelineBranch.GENERATIVE.value,
+        "constraints": context.get("constraints", {}),
+        "planning": dict(metadata.get("planning", context["planning"])),
         "plan": planner.get("plan", {}),
-        "modeler": {"object_count": modeler.get("object_count")},
+        "modeler": {"object_count": modeler.get("object_count"), "scene_spec": modeler.get("scene_spec")},
         "layout": {
             "object_count": layout.get("object_count"),
             "warnings": layout.get("warnings", []),
@@ -584,11 +614,16 @@ def _build_generative_report(
             "report": str(output_dir / "generative_report.json"),
         },
     }
-    error = execution.metadata.get("error")
+    if "requested_area" in context:
+        report["requested_area"] = context["requested_area"]
+    error = setup_error or metadata.get("error")
     if error:
         report["status"] = "failed"
         report["error"] = error
-        report["failed_step"] = execution.metadata.get("failed_step")
+        report["failed_step"] = metadata.get("failed_step", "Execution Planning")
+        if report["failed_step"] == "Execution Planning":
+            report["planning"]["failure_reason"] = error
+            report["planning"].setdefault("reason", error)
     return report
 
 
@@ -598,11 +633,19 @@ async def _run_generative(
     output_dir: Path,
     orchestrator: Orchestrator,
 ) -> int:
-    execution = await _execute_pipeline(args, context, orchestrator, PipelineBranch.GENERATIVE)
-    if execution is None:
-        return 1
-
-    report = _build_generative_report(args.prompt, execution, output_dir)
+    daemon = orchestrator.daemon_client
+    owns_daemon = not args.plan_only and not getattr(daemon, "is_running", False)
+    try:
+        execution = await _execute_pipeline(
+            args, context, orchestrator, PipelineBranch.GENERATIVE, start_daemon=False
+        )
+    finally:
+        if owns_daemon:
+            await daemon.stop_daemon()
+    report = _build_generative_report(
+        args.prompt, execution, output_dir, context,
+        setup_error="could not execute the generative pipeline" if execution is None else None,
+    )
     report_path = _write_report(output_dir, "generative_report.json", report)
 
     if report["status"] != "ok":
@@ -617,11 +660,15 @@ async def _run_generative(
     modeler = report["modeler"]
     layout = report["layout"]
     warnings = layout.get("warnings") or []
+    planning = report["planning"]
+    provider = f" ({planning['provider']}/{planning['requested_model']})" if planning.get("provider") else ""
+    print(f"Planning mode: {planning['mode']}{provider}")
     print(
         f"Planned {len(plan.get('nodes') or [])} family node(s); "
         f"generated {modeler.get('object_count') or 0} object(s)"
     )
-    print(f"Layout warnings: {len(warnings)}")
+    if not args.plan_only:
+        print(f"Layout warnings: {len(warnings)}")
     for label, key in (("Render", "render"), ("GLB", "glb"), ("Blend", "blend")):
         path = report["outputs"].get(key)
         if path:
@@ -631,11 +678,25 @@ async def _run_generative(
 
 
 def cmd_generative(args: argparse.Namespace) -> int:
+    output_dir = Path(args.output) if args.output else Path("out/generative") / datetime.now().strftime(
+        "%Y%m%d-%H%M%S"
+    )
+    context: dict[str, Any] = {"planning": {
+        "mode": "deterministic" if args.deterministic else "llm",
+        "provider": None if args.deterministic else args.provider or "local",
+        "requested_model": None if args.deterministic else args.model,
+        "attempts": 0,
+        "validation_errors": [],
+    }}
+    if args.deterministic:
+        context["planning"]["reason"] = args.deterministic_reason or "--deterministic requested"
     try:
-        context, output_dir = _generative_context(args)
-        orchestrator = _build_generative_orchestrator(args)
+        _configure_generative_context(args, output_dir, context)
+        orchestrator = _build_generative_orchestrator(args, context)
     except (ValueError, LLMError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        report = _build_generative_report(args.prompt, None, output_dir, context, setup_error=str(exc))
+        report_path = _write_report(output_dir, "generative_report.json", report)
+        print(f"Error: {exc}\nReport: {report_path}", file=sys.stderr)
         return 2
     return asyncio.run(_run_generative(args, context, output_dir, orchestrator))
 
@@ -1029,9 +1090,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--constraints", help="JSON file with planner constraints (nodes, environment, area, name, ...)")
     p.add_argument("--area", help="Scene area as WIDTHxDEPTH, e.g. 5x5m")
     p.add_argument("--seed", type=int, help="Layout seed")
-    p.add_argument("--provider", choices=["local", "ollama", "openai", "llamacpp", "gemini"],
-                   help="LLM provider for the planner (default: deterministic planner)")
-    p.add_argument("--model", default="qwen3.5-4b", help="Model name for --provider")
+    planning = p.add_mutually_exclusive_group()
+    planning.add_argument("--provider", choices=["local", "ollama", "openai", "llamacpp", "gemini"],
+                          help="LLM provider (default: local Ollama-compatible endpoint)")
+    planning.add_argument("--deterministic", action="store_true", help="Use the keyword baseline without an LLM")
+    p.add_argument("--deterministic-reason", help="Record why --deterministic was selected")
+    p.add_argument("--model", default="qwen2.5:3b", help="LLM model name (default: qwen2.5:3b)")
+    p.add_argument("--plan-only", action="store_true", help="Validate and instantiate the plan without Blender")
     p.add_argument("--base-url", help="Custom API base URL for --provider")
     p.add_argument("--api-key", help="API key for cloud providers")
     p.add_argument("--engine", choices=["CYCLES", "EEVEE", "WORKBENCH"], default="CYCLES",

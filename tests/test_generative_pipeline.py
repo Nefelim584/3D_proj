@@ -28,9 +28,10 @@ from shapeforge.types import PipelineBranch, StepStatus
 
 
 class FakeLLM(LLMClient):
-    def __init__(self, responses: list[str]) -> None:
+    def __init__(self, responses: list[str], model: str | None = None) -> None:
         self.responses = list(responses)
         self.calls = 0
+        self.model = model
 
     async def chat_with_functions(
         self,
@@ -41,7 +42,22 @@ class FakeLLM(LLMClient):
         self.calls += 1
         if not self.responses:
             raise RuntimeError("no scripted LLM response left")
-        return {"choices": [{"message": {"role": "assistant", "content": self.responses.pop(0)}}]}
+        response: dict[str, Any] = {
+            "choices": [{"message": {"role": "assistant", "content": self.responses.pop(0)}}]
+        }
+        if self.model:
+            response["model"] = self.model
+        return response
+
+
+class ExplodingLLM(LLMClient):
+    async def chat_with_functions(
+        self,
+        messages: list[dict[str, Any]],
+        functions: list[dict[str, Any]],
+        function_call: str | dict[str, Any] | None = "auto",
+    ) -> dict[str, Any]:
+        raise RuntimeError("connection refused")
 
 
 class FakeDaemon:
@@ -359,3 +375,333 @@ def test_renderer_requires_a_daemon() -> None:
     scene = build_scene("a box")
     with pytest.raises(GenerativeError, match="daemon client is required"):
         asyncio.run(GenerativeRenderer().render(scene, output_dir="out"))
+
+
+def test_planner_trace_reports_deterministic_mode() -> None:
+    trace: dict[str, Any] = {}
+    plan = asyncio.run(GenerativePlanner().plan("a wooden table", trace=trace))
+
+    assert plan.nodes
+    assert trace["mode"] == "deterministic"
+    assert trace["attempts"] == 0
+    assert trace["validation_errors"] == []
+    assert "reason" in trace
+    assert "LLM" in trace["reason"]
+
+
+def test_planner_trace_survives_bounded_llm_failures() -> None:
+    bad = json.dumps({
+        "environment": "room",
+        "nodes": [{"id": "sofa", "family": "sofa", "role": "furniture"}],
+    })
+    llm = FakeLLM([bad, bad, bad], model="local-test")
+    trace: dict[str, Any] = {}
+
+    with pytest.raises(PlanValidationError, match="planner failed"):
+        asyncio.run(GenerativePlanner(llm_client=llm, max_attempts=3).plan("a sofa", trace=trace))
+
+    assert llm.calls == 3
+    assert trace["mode"] == "llm"
+    assert trace["attempts"] == 3
+    assert trace["response_model"] == "local-test"
+    assert "reason" not in trace
+    assert trace["validation_errors"]
+    assert all(isinstance(item, str) and len(item) <= 300 for item in trace["validation_errors"])
+
+
+def test_planner_repairs_conflicting_area() -> None:
+    conflict = json.dumps({
+        "environment": "room",
+        "area": {"width": 4, "depth": 4},
+        "nodes": [{"id": "table", "family": "table", "role": "furniture", "placement": {"mode": "floor"}}],
+    })
+    valid = json.dumps({
+        "environment": "room",
+        "area": {"width": 5, "depth": 4},
+        "nodes": [{"id": "table", "family": "table", "role": "furniture", "placement": {"mode": "floor"}}],
+    })
+    llm = FakeLLM([conflict, valid])
+    trace: dict[str, Any] = {}
+
+    plan = asyncio.run(
+        GenerativePlanner(llm_client=llm).plan(
+            "a table", {"area": {"width": 5, "depth": 4}}, trace=trace
+        )
+    )
+
+    assert llm.calls == 2
+    assert plan.area is not None
+    assert plan.area["width"] == pytest.approx(5.0)
+    assert plan.area["depth"] == pytest.approx(4.0)
+    assert trace["attempts"] == 2
+    assert any("conflicts" in item for item in trace["validation_errors"])
+
+
+def test_planner_fills_area_and_repairs_missing_required_family() -> None:
+    missing_chair = json.dumps({
+        "environment": "room",
+        "nodes": [{"id": "table", "family": "table", "role": "furniture", "placement": {"mode": "floor"}}],
+    })
+    corrected = json.dumps({
+        "environment": "room",
+        "nodes": [
+            {"id": "table", "family": "table", "role": "furniture", "placement": {"mode": "floor"}},
+            {
+                "id": "chair",
+                "family": "chair",
+                "role": "furniture",
+                "count": 2,
+                "depends_on": ["table"],
+                "placement": {"mode": "around", "gap": 0.25},
+            },
+        ],
+    })
+    constraints = {
+        "area": {"width": 5, "depth": 4},
+        "params": {"table": {"width": "1.2m", "depth": "0.7m"}},
+        "counts": {"chair": 4},
+    }
+    llm = FakeLLM([missing_chair, corrected])
+    trace: dict[str, Any] = {}
+
+    plan = asyncio.run(GenerativePlanner(llm_client=llm).plan("a table with chairs", constraints, trace=trace))
+
+    assert llm.calls == 2
+    assert plan.area is not None
+    assert plan.area["width"] == pytest.approx(5.0)
+    by_family = {node.family: node for node in plan.nodes}
+    assert by_family["table"].params["width"] == "1.2m"
+    assert by_family["chair"].count == 4
+    assert by_family["chair"].depends_on == ["table"]
+    assert any("missing required family" in item for item in trace["validation_errors"])
+
+    scene = GenerativeModeler().instantiate(plan)
+    chairs = [obj for obj in scene.objects if obj.family == "chair"]
+    assert len(chairs) == 4
+    table = scene.get("table")
+    assert table is not None
+    assert table.params["width"] == pytest.approx(1.2)
+    assert table.params["depth"] == pytest.approx(0.7)
+
+
+def test_planner_refusal_is_reported_without_fallback() -> None:
+    llm = FakeLLM([json.dumps({"refusal": "no matching family in the catalog"})])
+    trace: dict[str, Any] = {}
+
+    with pytest.raises(PlanValidationError, match="model refused"):
+        asyncio.run(GenerativePlanner(llm_client=llm).plan("an impossible object", trace=trace))
+
+    assert llm.calls == 1
+    assert trace["mode"] == "llm"
+    assert trace["attempts"] == 1
+    assert any("refused" in item for item in trace["validation_errors"])
+
+
+def test_planner_transport_failure_does_not_fall_back() -> None:
+    trace: dict[str, Any] = {}
+
+    with pytest.raises(RuntimeError, match="connection refused"):
+        asyncio.run(GenerativePlanner(llm_client=ExplodingLLM()).plan("a table", trace=trace))
+
+    assert trace["mode"] == "llm"
+    assert trace["attempts"] == 1
+    assert any("connection refused" in item for item in trace["validation_errors"])
+
+
+def test_plan_rejects_invalid_counts_params_and_nonfinite_values() -> None:
+    with pytest.raises(PlanValidationError, match="whole number"):
+        PlanDAG.from_dict({"nodes": [{"id": "table", "family": "table", "count": 1.5}]})
+    with pytest.raises(PlanValidationError, match="integer"):
+        PlanDAG.from_dict({"nodes": [{"id": "table", "family": "table", "count": True}]})
+    for params in (
+        {"type": "chair"},
+        {"family": "chair"},
+        {"position": [0, 0, 0]},
+        {"rotation": [0, 0, 0]},
+    ):
+        with pytest.raises(PlanValidationError, match="must not override"):
+            PlanDAG.from_dict({"nodes": [{"id": "table", "family": "table", "params": params}]})
+
+    with pytest.raises(PlanValidationError, match="finite"):
+        PlanDAG.from_dict({
+            "area": {"width": float("inf"), "depth": 4},
+            "nodes": [{"id": "table", "family": "table"}],
+        })
+    with pytest.raises(PlanValidationError, match="finite"):
+        PlanDAG.from_dict({
+            "nodes": [{"id": "table", "family": "table", "params": {"height": float("nan")}}],
+        })
+    with pytest.raises(PlanValidationError, match="finite"):
+        PlanDAG.from_dict({
+            "nodes": [{
+                "id": "table",
+                "family": "table",
+                "placement": {"mode": "explicit", "position": [0, float("nan"), 0]},
+            }],
+        })
+
+
+def test_unknown_family_error_stays_compact() -> None:
+    with pytest.raises(PlanValidationError) as excinfo:
+        PlanDAG.from_dict({"nodes": [{"id": "weird", "family": "quantum_sofa"}]})
+
+    message = str(excinfo.value)
+    assert "unknown family" in message
+    assert len(message) < 400
+
+
+def test_explicit_constraints_are_authoritative_and_reject_an_llm() -> None:
+    nodes = [
+        {"id": "table", "family": "table", "role": "furniture", "placement": {"mode": "floor"}},
+        {
+            "id": "chair",
+            "family": "chair",
+            "role": "furniture",
+            "count": 2,
+            "depends_on": ["table"],
+            "placement": {"mode": "around", "gap": 0.25},
+        },
+    ]
+    constraints = {
+        "nodes": nodes,
+        "area": {"width": 5, "depth": 4},
+        "params": {"table": {"width": "1.2m"}},
+        "counts": {"chair": 4},
+        "environment": "room",
+        "name": "explicit_scene",
+    }
+    trace: dict[str, Any] = {}
+
+    plan = asyncio.run(GenerativePlanner().plan("ignored by explicit constraints", constraints, trace=trace))
+
+    assert trace["mode"] == "explicit"
+    assert trace["attempts"] == 0
+    assert "reason" in trace
+    assert plan.name == "explicit_scene"
+    assert plan.area is not None and plan.area["width"] == pytest.approx(5.0)
+    by_family = {node.family: node for node in plan.nodes}
+    assert by_family["table"].params["width"] == "1.2m"
+    assert by_family["chair"].count == 4
+    assert len(GenerativeModeler().instantiate(plan).objects) == 5
+
+    llm = FakeLLM([])
+    with pytest.raises(PlanValidationError, match="explicit plan"):
+        asyncio.run(GenerativePlanner(llm_client=llm).plan("ignored", {"nodes": nodes}))
+    assert llm.calls == 0
+
+
+def test_planner_room_size_conflicts_with_area() -> None:
+    plan = GenerativePlanner().deterministic_plan("a room", {"area": {"width": 6, "depth": 5}})
+    room = next(node for node in plan.nodes if node.family == "room")
+    assert room.params["width"] == pytest.approx(6.0)
+    assert room.params["depth"] == pytest.approx(5.0)
+    assert GenerativeModeler().instantiate(plan).area is not None
+
+    conflict = json.dumps({
+        "environment": "room",
+        "area": {"width": 6, "depth": 5},
+        "nodes": [{
+            "id": "room",
+            "family": "room",
+            "role": "structure",
+            "params": {"width": 5, "depth": 4},
+            "placement": {"mode": "explicit", "position": [0, 0, 0]},
+        }],
+    })
+    trace: dict[str, Any] = {}
+    with pytest.raises(PlanValidationError, match="planner failed"):
+        asyncio.run(
+            GenerativePlanner(llm_client=FakeLLM([conflict, conflict]), max_attempts=2).plan(
+                "a room", {"area": {"width": 6, "depth": 5}}, trace=trace
+            )
+        )
+    assert any("room width" in item for item in trace["validation_errors"])
+
+    with pytest.raises(PlanValidationError, match="conflicts"):
+        asyncio.run(
+            GenerativePlanner().plan(
+                "a room",
+                {"area": {"width": 6, "depth": 5}, "params": {"room": {"width": 5, "depth": 4}}},
+            )
+        )
+
+
+def test_modeler_rejects_plainly_impossible_footprints() -> None:
+    plan = GenerativePlanner().deterministic_plan(
+        "a table in a room",
+        {"area": {"width": 2, "depth": 2}, "params": {"table": {"width": "5m", "depth": "1m"}}},
+    )
+    with pytest.raises(PlanValidationError, match="cannot fit"):
+        GenerativeModeler().instantiate(plan)
+
+
+def test_planner_allows_diagonally_placeable_footprint() -> None:
+    plan = GenerativePlanner().deterministic_plan(
+        "a table in a room",
+        {"area": {"width": 5, "depth": 4}, "params": {"table": {"width": "6m", "depth": "1m"}}},
+    )
+    assert plan.area is not None
+    assert plan.area["width"] == pytest.approx(5.0)
+    scene = GenerativeModeler().instantiate(plan)
+    assert scene.get("table") is not None
+
+
+def test_planner_treats_null_nodes_as_explicit_and_rejects_it() -> None:
+    trace: dict[str, Any] = {}
+    with pytest.raises(PlanValidationError, match="constraints.nodes must be an array"):
+        asyncio.run(GenerativePlanner().plan("a table", {"nodes": None}, trace=trace))
+    assert trace["mode"] == "explicit"
+    assert trace["attempts"] == 0
+    assert trace["validation_errors"]
+
+
+def test_planner_constraints_area_overrides_prompt_area() -> None:
+    plan = GenerativePlanner().deterministic_plan(
+        "a table in a 4x3m room", {"area": {"width": 5, "depth": 4}}
+    )
+    assert plan.area is not None
+    assert plan.area["width"] == pytest.approx(5.0)
+    assert plan.area["depth"] == pytest.approx(4.0)
+    room = next(node for node in plan.nodes if node.family == "room")
+    assert room.params["width"] == pytest.approx(5.0)
+    assert room.params["depth"] == pytest.approx(4.0)
+
+
+def test_planner_handles_real_prompts_with_hard_constraints() -> None:
+    single = "One dining table 1.2 m wide, 0.7 m deep and 0.75 m tall; no other objects"
+    single_plan = GenerativePlanner().deterministic_plan(
+        single,
+        {"params": {"table": {"width": "1.2m", "depth": "0.7m", "height": "0.75m"}}},
+    )
+    assert [node.family for node in single_plan.nodes] == ["table"]
+    assert single_plan.nodes[0].params["width"] == "1.2m"
+    single_scene = GenerativeModeler().instantiate(single_plan)
+    assert len(single_scene.objects) == 1
+    table = single_scene.get("table")
+    assert table is not None
+    assert table.params["width"] == pytest.approx(1.2)
+    assert table.params["depth"] == pytest.approx(0.7)
+    assert table.local_max[2] == pytest.approx(0.75)
+
+    scene_prompt = "In a 5x4m room put a 1.2m by 0.7m dining table with 4 chairs around it"
+    scene_plan = GenerativePlanner().deterministic_plan(
+        scene_prompt,
+        {
+            "area": {"width": 5, "depth": 4},
+            "params": {"table": {"width": "1.2m", "depth": "0.7m"}},
+            "counts": {"chair": 4},
+        },
+    )
+    assert scene_plan.area is not None
+    assert scene_plan.area["width"] == pytest.approx(5.0)
+    assert scene_plan.area["depth"] == pytest.approx(4.0)
+    by_family = {node.family: node for node in scene_plan.nodes}
+    assert by_family["chair"].count == 4
+    assert by_family["chair"].depends_on == ["table"]
+    assert by_family["chair"].placement["mode"] == "around"
+    scene = GenerativeModeler().instantiate(scene_plan)
+    assert len([obj for obj in scene.objects if obj.family == "chair"]) == 4
+    table = scene.get("table")
+    assert table is not None
+    assert table.params["width"] == pytest.approx(1.2)
+    assert table.params["depth"] == pytest.approx(0.7)
