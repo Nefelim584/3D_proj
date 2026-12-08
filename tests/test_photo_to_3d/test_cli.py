@@ -266,7 +266,21 @@ def test_unreachable_gateway_is_a_blocker_not_a_warning(monkeypatch):
     assert gateway.status == CheckStatus.FAILED
 
 
-def test_doctor_report_is_not_ready_when_the_gateway_is_unreachable(monkeypatch):
+@pytest.fixture
+def healthy_blender(monkeypatch):
+    monkeypatch.setattr(
+        EnvironmentDoctor,
+        "check_blender",
+        lambda config: doctor_module.DiagnosticItem(
+            name="Blender 3D Engine",
+            category="Engines",
+            status=CheckStatus.PASSED,
+            message="Blender available",
+        ),
+    )
+
+
+def test_doctor_report_is_not_ready_when_the_gateway_is_unreachable(monkeypatch, healthy_blender):
     monkeypatch.setattr(doctor_module.httpx, "Client", lambda **kwargs: _UnreachableClient())
 
     report = EnvironmentDoctor.run_diagnostics(_ollama_config([]))
@@ -286,7 +300,7 @@ def test_doctor_flags_a_cloud_provider_without_an_explicit_vision_model():
     assert "has no default vision model" in model_check.message
 
 
-def test_doctor_summary_distinguishes_warnings_from_failures(monkeypatch):
+def test_doctor_summary_distinguishes_warnings_from_failures(monkeypatch, healthy_blender):
     monkeypatch.setattr(
         doctor_module.httpx,
         "Client",

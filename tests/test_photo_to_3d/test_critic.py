@@ -18,7 +18,7 @@ from photo_to_3d.agents.critic_protocol import (
 from photo_to_3d.blender.protocol import BlenderJobInput, BlenderJobResult
 from photo_to_3d.blender.runner import BlenderRunner
 from photo_to_3d.coding.compiler import DecompositionCompiler
-from photo_to_3d.config import AppConfig, StorageConfig
+from photo_to_3d.config import AppConfig, BlenderConfig, StorageConfig
 from photo_to_3d.gateway.factory import MockModelProvider
 from photo_to_3d.imaging.critic_pairing import ViewPairer
 from photo_to_3d.models.common import PipelineStatus, PrimitiveShape, ViewType
@@ -377,8 +377,9 @@ class TestCriticStageLifecycle:
         mock_runner.run.assert_not_called()
         assert (stage_context.paths.artifacts_dir / "critic_evaluation.json").is_file()
 
-    def test_critic_stage_triggers_refinement_cycle(self, stage_context):
+    def test_critic_stage_triggers_refinement_cycle(self, stage_context, monkeypatch):
         """When critic flags needs_refinement, script is refined and sandbox is re-executed."""
+        monkeypatch.setattr(BlenderConfig, "resolve_executable", lambda _: None)
         mock_critic = MagicMock(spec=VisualCriticAgent)
         mock_critic.critique = AsyncMock(
             return_value=VisualCriticEvaluation(

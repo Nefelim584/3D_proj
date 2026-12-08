@@ -97,8 +97,9 @@ def test_pipeline_orchestrator_initialization():
     ]
 
 
-def test_full_pipeline_e2e_happy_path(tmp_path, sample_images, sample_decomposition):
+def test_full_pipeline_e2e_happy_path(tmp_path, sample_images, sample_decomposition, monkeypatch):
     """Verify complete end-to-end execution: photos -> manifest, GLB, renders, and logs."""
+    monkeypatch.setattr(BlenderConfig, "resolve_executable", lambda _: None)
     session_dir = tmp_path / "session_happy"
     config = AppConfig(storage=StorageConfig(base_dir=tmp_path))
 

@@ -123,11 +123,12 @@ class BlenderRunner:
             "USER",
             "SYSTEMROOT",
             "PYTHONPATH",
+            "LIBGL_ALWAYS_SOFTWARE",
         )
         env = {key: os.environ[key] for key in allowed_keys if os.environ.get(key)}
         if environment:
             for key, value in environment.items():
-                if key in {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "SYSTEMROOT", "PYTHONPATH"}:
+                if key in allowed_keys:
                     env[key] = value
 
         # Host and Blender can use different Python ABIs; keep Blender's wheels off the host import path.

@@ -74,11 +74,12 @@ class CodeAgent:
     ) -> CodeSandboxResult:
         """Generate/validate/execute code and repair syntax or runtime errors."""
         output_path = Path(output_dir)
-        sandbox = self.sandbox or CodeSandbox()
         if python_code:
+            sandbox = self.sandbox or CodeSandbox()
             return sandbox.run(python_code, output_path / "attempt_1", name=name)
         if self.llm_client is None:
             raise CodeGenerationError("python_code is required when no LLM client is configured")
+        sandbox = self.sandbox or CodeSandbox()
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},

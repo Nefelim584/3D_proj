@@ -9,7 +9,8 @@ TRACEBACK_PATTERN = re.compile(
 )
 
 SYNTAX_ERROR_PATTERN = re.compile(r"\s*SyntaxError:[^\n]*")
-SEGFAULT_SIGNALS = {139, -11, 134, -6}  # SIGSEGV, SIGABRT
+SEGFAULT_CODES = {139, -11}
+ABORT_CODES = {134, -6}
 
 IGNORABLE_LOG_LINES = [
     "ALSA lib",
@@ -61,11 +62,12 @@ class BlenderLogParser:
                 return BlenderErrorCategory.SYNTAX_ERROR, tb
             return BlenderErrorCategory.RUNTIME_EXCEPTION, tb
 
-        if exit_code in SEGFAULT_SIGNALS or "Segmentation fault" in combined:
-            return (
-                BlenderErrorCategory.CRASH,
-                f"Blender process crashed with segmentation fault (exit code {exit_code})",
-            )
+        aborted = exit_code in ABORT_CODES
+        if aborted or exit_code in SEGFAULT_CODES or "Segmentation fault" in combined:
+            reason = "aborted (SIGABRT)" if aborted else "crashed with segmentation fault"
+            message = f"Blender process {reason} (exit code {exit_code})"
+            detail = cls.clean_logs(f"{stdout[-1024:]}\n{stderr[-1024:]}")
+            return BlenderErrorCategory.CRASH, f"{message}:\n{detail}" if detail else message
 
         if exit_code != 0:
             lines = [

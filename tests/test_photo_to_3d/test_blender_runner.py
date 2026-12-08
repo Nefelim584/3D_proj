@@ -58,6 +58,16 @@ def test_log_parser_segfault():
     assert "segmentation fault" in msg
 
 
+def test_log_parser_reports_abort_reason():
+    cat, msg = BlenderLogParser.classify_error(
+        "could not initialize EGL", "Fatal renderer error", exit_code=-6,
+    )
+    assert cat == BlenderErrorCategory.CRASH
+    assert "SIGABRT" in msg
+    assert "could not initialize EGL" in msg
+    assert "Fatal renderer error" in msg
+
+
 def test_log_parser_clean_logs():
     raw = "ALSA lib pcm.c\nActual log line 1\nColor management: sRGB\nActual log line 2\nBlender quit"
     cleaned = BlenderLogParser.clean_logs(raw)

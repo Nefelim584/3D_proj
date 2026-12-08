@@ -48,6 +48,10 @@ jobs:
         with:
           version: "0.13.10"
           python-version: "3.12"
+      - name: Install Mesa software OpenGL for Workbench
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri
       - name: Install Blender 5.2.5 LTS
         working-directory: ${{ runner.temp }}
         env:
@@ -69,4 +73,6 @@ jobs:
           uv sync --locked --python 3.13 --no-dev --no-install-project
           site_packages="$("$UV_PROJECT_ENVIRONMENT/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
           echo "PHOTO3D_BLENDER_PYTHONPATH=$site_packages" >> "$GITHUB_ENV"
-      - run: uv run --locked pytest -q -m blender --no-cov -rs
+      - env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: uv run --locked pytest -q -m blender --no-cov -rs

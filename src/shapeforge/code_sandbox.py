@@ -228,13 +228,16 @@ try:
         "boolean_ops": boolean_ops,
     }
 
-    if job.get("memory_limit_mb"):
-        try:
-            limit = int(job["memory_limit_mb"]) * 1024 * 1024
-            resource = __import__("resource")
-            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-        except Exception:
-            pass
+    if sys.platform == "linux" and (budget_mb := job["memory_limit_mb"]) > 0:
+        import resource
+
+        # Blender's libraries and worker stacks already occupy virtual address space.
+        mapped_pages = int(Path("/proc/self/statm").read_text(encoding="ascii").split(maxsplit=1)[0])
+        limit = mapped_pages * os.sysconf("SC_PAGE_SIZE") + budget_mb * 1024**2
+        for inherited in resource.getrlimit(resource.RLIMIT_AS):
+            if inherited != resource.RLIM_INFINITY:
+                limit = min(limit, inherited)
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
     exec(compile(code, "<generated>", "exec"), namespace)
 
@@ -293,7 +296,11 @@ except Exception as exc:
 
 
 class CodeSandbox:
-    """Run validated bmesh code in a separate headless Blender process."""
+    """Run validated bmesh code in a separate headless Blender process.
+
+    On Linux, ``memory_limit_mb`` limits address-space growth after Blender
+    initializes. Set it to zero to leave only the inherited memory limits.
+    """
 
     def __init__(
         self,
