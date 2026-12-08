@@ -130,10 +130,10 @@ class BlenderRunner:
                 if key in {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "SYSTEMROOT", "PYTHONPATH"}:
                     env[key] = value
 
-        # Include repository src in PYTHONPATH so scripts inside Blender can import photo_to_3d
-        repo_src = Path(__file__).resolve().parent.parent.parent
-        existing_pythonpath = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{repo_src}:{existing_pythonpath}".strip(":")
+        # Host and Blender can use different Python ABIs; keep Blender's wheels off the host import path.
+        repo_src = str(Path(__file__).resolve().parents[2])
+        blender_pythonpath = os.environ.get("PHOTO3D_BLENDER_PYTHONPATH")
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (repo_src, blender_pythonpath, env.get("PYTHONPATH"))))
 
         try:
             process = subprocess.Popen(

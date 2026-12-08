@@ -4,31 +4,69 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  ruff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.10"
+          python-version: "3.12"
+      - run: uv run --locked ruff check src tests
+
+  mypy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.10"
+          python-version: "3.12"
+      - run: uv run --locked mypy src/photo_to_3d src/shapeforge
+
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v7
         with:
+          version: "0.13.10"
           python-version: "3.12"
-      - run: python -m pip install -e . pytest pytest-cov ruff mypy
-      - run: ruff check src tests
-      - run: mypy src/photo_to_3d src/shapeforge
-      - run: pytest --cov=photo_to_3d --cov=shapeforge --cov-report=term-missing --cov-fail-under=70 -q
+      - env:
+          COVERAGE_FILE: ${{ runner.temp }}/.coverage
+        run: uv run --locked pytest -q -m 'not blender'
 
   blender:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v7
         with:
+          version: "0.13.10"
           python-version: "3.12"
-      - name: Install pinned Blender 4.2.3
+      - name: Install Blender 5.2.5 LTS
+        working-directory: ${{ runner.temp }}
+        env:
+          BLENDER_ARCHIVE: blender-5.2.5-linux-x64.tar.xz
+          BLENDER_SHA256: 6a93f1316ea794dec3027129fbc05f48b368184be25a8f993dd0301a6020a204
         run: |
-          curl -L --fail -o blender.tar.xz https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz
-          mkdir -p /opt/blender
-          tar -xJf blender.tar.xz -C /opt/blender --strip-components=1
-          echo "/opt/blender" >> "$GITHUB_PATH"
-      - run: python -m pip install -e . pytest pytest-cov pillow
-      - run: pytest -m blender --no-cov -q
+          curl --fail --location --retry 3 --remote-name \
+            "https://download.blender.org/release/Blender5.2/$BLENDER_ARCHIVE"
+          printf '%s  %s\n' "$BLENDER_SHA256" "$BLENDER_ARCHIVE" | sha256sum --check
+          mkdir blender
+          tar -xJf "$BLENDER_ARCHIVE" -C blender --strip-components=1
+          "$PWD/blender/blender" --version
+          echo "$PWD/blender" >> "$GITHUB_PATH"
+          echo "SHAPEFORGE_BLENDER=$PWD/blender/blender" >> "$GITHUB_ENV"
+      - name: Install locked runtime dependencies for Blender's Python 3.13
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/blender-venv
+        run: |
+          uv sync --locked --python 3.13 --no-dev --no-install-project
+          site_packages="$("$UV_PROJECT_ENVIRONMENT/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          echo "PHOTO3D_BLENDER_PYTHONPATH=$site_packages" >> "$GITHUB_ENV"
+      - run: uv run --locked pytest -q -m blender --no-cov -rs

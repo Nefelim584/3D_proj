@@ -1,8 +1,8 @@
 """Basic solids. Every primitive stands on z=0 and is centered on its origin in X/Y."""
 
 from __future__ import annotations
-import math
 
+import math
 from typing import Any
 
 from .. import geometry
@@ -85,6 +85,18 @@ class Point3D(Params):
     x: float = length(min=None)
     y: float = length(min=None)
     z: float = length(default="0m", min=None)
+
+
+def _point[P: Params](point_type: type[P], **values: Any) -> P:
+    """Build a nested point from raw values (numbers or unit-tagged strings).
+
+    Point fields are stored as floats in meters, but construction accepts the
+    same human-friendly values as every other measurement (``"0.1m"``, ``0.5``).
+    ``Params`` coerces and validates them; this helper is the single boundary
+    where those loosely typed values enter.
+    """
+    return point_type(**values)
+
 
 @structure("slab")
 class Slab(Structure):
@@ -183,19 +195,19 @@ class Sweep(Structure):
     profile: list = items(
         Point2D,
         default_factory=lambda: [
-            Point2D(x="0.1m", y="0m"),
-            Point2D(x="0.2m", y="0.5m"),
-            Point2D(x="0.1m", y="1.0m"),
+            _point(Point2D, x="0.1m", y="0m"),
+            _point(Point2D, x="0.2m", y="0.5m"),
+            _point(Point2D, x="0.1m", y="1.0m"),
         ],
         doc="Profile points as [{x: radius, y: height}, ...] from start to end of path"
     )
     path: list = items(
         Point3D,
         default_factory=lambda: [
-            Point3D(x="0m", y="0m", z="0m"),
-            Point3D(x="1m", y="0m", z="0m"),
-            Point3D(x="1m", y="1m", z="0m"),
-            Point3D(x="0m", y="1m", z="0m"),
+            _point(Point3D, x="0m", y="0m", z="0m"),
+            _point(Point3D, x="1m", y="0m", z="0m"),
+            _point(Point3D, x="1m", y="1m", z="0m"),
+            _point(Point3D, x="0m", y="1m", z="0m"),
         ],
         doc="3D path points as [{x, y, z}, ...]"
     )
@@ -203,7 +215,6 @@ class Sweep(Structure):
     material: Any = mat("white")
 
     def compose(self):
-        import math
         # Convert path to 3D points (z defaults to 0)
         path_3d = []
         for p in self.path:
@@ -304,7 +315,10 @@ class TreeProcedural(Structure):
                 stub_z = self.trunk_height * height_frac
                 
                 # Trunk radius at this height (linear interpolation)
-                trunk_radius_at_height = (self.trunk_bottom_diameter / 2) * (1 - height_frac) + (self.trunk_top_diameter / 2) * height_frac
+                trunk_radius_at_height = (
+                    (self.trunk_bottom_diameter / 2) * (1 - height_frac)
+                    + (self.trunk_top_diameter / 2) * height_frac
+                )
                 
                 # Random angle around trunk
                 angle = rng.random() * 2 * math.pi
@@ -340,10 +354,10 @@ class BezierCurve(Structure):
     control_points: list = items(
         Point3D,
         default_factory=lambda: [
-            Point3D(x="0m", y="0m", z="0m"),
-            Point3D(x="1m", y="0m", z="0m"),
-            Point3D(x="2m", y="1m", z="0m"),
-            Point3D(x="3m", y="0m", z="0m"),
+            _point(Point3D, x="0m", y="0m", z="0m"),
+            _point(Point3D, x="1m", y="0m", z="0m"),
+            _point(Point3D, x="2m", y="1m", z="0m"),
+            _point(Point3D, x="3m", y="0m", z="0m"),
         ],
         doc="Control points for the Bezier curve"
     )
@@ -356,7 +370,7 @@ class BezierCurve(Structure):
         curve_points = geometry.bezier_curve(control_pts, self.segments)
         # Profile for a solid tube: rectangle from center to radius, length 1 (normalized)
         # When swept, this creates a solid tube of constant radius
-        profile = [(0, 0), (self.radius, 0), (self.radius, 1), (0, 1)]
+        profile: list[geometry.Vec2] = [(0, 0), (self.radius, 0), (self.radius, 1), (0, 1)]
         mesh = geometry.sweep(profile, curve_points)
         return [Part("bezier_curve", mesh, self.material, smooth=True)]
 
@@ -380,8 +394,8 @@ class FoliageCluster(Structure):
     seed: int = integer(0, min=0, doc="Random seed for reproducible placement")
 
     def compose(self):
-        import random
         import math
+        import random
         rng = random.Random(self.seed)
         
         parts = []
@@ -428,7 +442,6 @@ class GrassPatch(Structure):
 
     def compose(self):
         import random
-        import math
         rng = random.Random(self.seed)
         
         area_w = self.area_width
@@ -468,9 +481,7 @@ class RockProcedural(Structure):
     seed: int = integer(0, min=0, doc="Random seed for reproducible shape")
 
     def compose(self):
-        import random
         import math
-        rng = random.Random(self.seed)
         
         # Create base icosphere
         mesh = geometry.uv_sphere(self.base_radius, 16, 12)
@@ -525,12 +536,10 @@ class TerrainSlab(Structure):
     material: Any = mat("grass")
 
     def compose(self):
-        import random
         import math
-        rng = random.Random(self.seed)
         
         vertices = []
-        faces = []
+        faces: list[tuple[int, ...]] = []
         
         # Generate heightmap grid
         grid = []
@@ -773,7 +782,6 @@ class StairProcedural(Structure):
                                    stringer_height/2))))
         
         # Railing (simple top rail + posts)
-        railing_length = math.sqrt(total_height**2 + total_depth**2)
         rail_mesh = geometry.box(self.width, parse_length("5cm"), parse_length("5cm"))
         
         # Angle for railing

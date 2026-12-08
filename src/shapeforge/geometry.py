@@ -152,7 +152,7 @@ def torus(major_radius: float, minor_radius: float, segments: int = 32, rings: i
         raise ValueError("minor_radius must be positive")
     
     vertices = []
-    faces = []
+    faces: list[tuple[int, ...]] = []
     
     for i in range(segments):
         theta = 2 * math.pi * i / segments
@@ -210,7 +210,7 @@ def pipe(inner_radius: float, outer_radius: float, height: float, segments: int 
         raise ValueError("height must be positive")
     
     vertices = []
-    faces = []
+    faces: list[tuple[int, ...]] = []
     
     # Generate vertices for top and bottom rings (inner and outer)
     for i in range(segments):
@@ -262,7 +262,7 @@ def lathe(profile: list[Vec2], segments: int = 32) -> Mesh:
         raise ValueError("profile radii must be non-negative")
     
     vertices = []
-    faces = []
+    faces: list[tuple[int, ...]] = []
     
     # Generate vertices by revolving profile
     for i in range(segments):
@@ -326,7 +326,7 @@ def loft(profiles: list[list[Vec2]], heights: list[float]) -> Mesh:
         for x, y in profile:
             vertices.append((x, y, h))
     
-    faces = []
+    faces: list[tuple[int, ...]] = []
     for i in range(n_profiles - 1):
         for j in range(n_verts):
             j_next = (j + 1) % n_verts
@@ -382,7 +382,7 @@ def bezier_curve(points: list[Vec3], segments: int = 32) -> list[Vec3]:
     return result
 
 
-def sweep(profile: List[Vec2], path: List[Vec3]) -> Tuple[List[Vec3], List[Tuple[int, ...]]]:
+def sweep(profile: list[Vec2], path: list[Vec3]) -> Mesh:
     """Complete sweep implementation with faces.
     
     Profile is in (r, z) coordinates where z is position along path from 0 to total_length.
@@ -403,16 +403,6 @@ def sweep(profile: List[Vec2], path: List[Vec3]) -> Tuple[List[Vec3], List[Tuple
         dz = path[i][2] - path[i-1][2]
         seg_len = math.sqrt(dx*dx + dy*dy + dz*dz)
         path_lengths.append(path_lengths[-1] + seg_len)
-    total_length = path_lengths[-1]
-    
-    # Normalize profile z to [0, total_length]
-    min_z = min(z for _, z in profile)
-    max_z = max(z for _, z in profile)
-    z_range = max_z - min_z
-    if z_range > 0:
-        scale_factor = total_length / z_range
-    else:
-        scale_factor = 1.0
     
     # Compute Frenet frames at each path point
     tangents = []
@@ -438,6 +428,7 @@ def sweep(profile: List[Vec2], path: List[Vec3]) -> Tuple[List[Vec3], List[Tuple
     
     normals = []
     t0 = tangents[0]
+    n0: Vec3
     if abs(t0[0]) > abs(t0[2]):
         n0 = (-t0[1], t0[0], 0)
     else:
@@ -470,8 +461,6 @@ def sweep(profile: List[Vec2], path: List[Vec3]) -> Tuple[List[Vec3], List[Tuple
     # Generate vertices by placing a ring at each profile point along the path
     vertices = []
     for r, z_profile in profile:
-        # Map z_profile to path parameter t
-        t = z_profile / total_length if total_length > 0 else 0
         # Find segment
         seg_idx = 0
         for i in range(1, len(path_lengths)):
@@ -480,8 +469,6 @@ def sweep(profile: List[Vec2], path: List[Vec3]) -> Tuple[List[Vec3], List[Tuple
         else:
             seg_idx = len(path) - 2
         
-        seg_start = path_lengths[seg_idx]
-        seg_end = path_lengths[seg_idx + 1]
         seg_len = path_lengths[seg_idx + 1] - path_lengths[seg_idx]
         
         if seg_len > 0:
@@ -490,7 +477,6 @@ def sweep(profile: List[Vec2], path: List[Vec3]) -> Tuple[List[Vec3], List[Tuple
             local_t = 0
         
         p0 = path[seg_idx]
-        p1 = path[seg_idx + 1]
         px = p0[0] + local_t * (path[seg_idx + 1][0] - p0[0])
         py = p0[1] + local_t * (path[seg_idx + 1][1] - p0[1])
         pz = p0[2] + local_t * (path[seg_idx + 1][2] - p0[2])
@@ -508,7 +494,7 @@ def sweep(profile: List[Vec2], path: List[Vec3]) -> Tuple[List[Vec3], List[Tuple
             vertices.append((vx, vy, vz))
     
     # Generate faces
-    faces = []
+    faces: list[tuple[int, ...]] = []
     for i in range(n_profile - 1):
         for j in range(32):
             j_next = (j + 1) % 32
@@ -518,7 +504,6 @@ def sweep(profile: List[Vec2], path: List[Vec3]) -> Tuple[List[Vec3], List[Tuple
             v4 = (i + 1) * 32 + j
             # Reverse winding for outward-facing normals (counter-clockwise when viewed from outside)
             faces.append((v1, v4, v3, v2))
-    n_ring = 32
     
     # Cap ends if profile starts/ends at radius 0
     if profile[0][0] == 0:

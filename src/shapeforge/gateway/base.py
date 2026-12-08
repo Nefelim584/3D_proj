@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import httpx
+import asyncio
 from abc import ABC, abstractmethod
 from typing import Any
+
+import httpx
 
 from .protocol import ModelRequest, ModelResponse
 
@@ -39,13 +41,14 @@ async def post_with_retries(
     max_retries: int = 3,
 ) -> httpx.Response:
     """POST with exponential backoff retries."""
-    last_exc: Exception | None = None
-    for attempt in range(max_retries):
+    if max_retries < 1:
+        raise ValueError(f"max_retries must be at least 1, got {max_retries}")
+    attempt = 0
+    while True:
         try:
             return await client.post(url, headers=headers, json=payload, timeout=timeout)
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPError) as exc:
-            last_exc = exc
-            if attempt < max_retries - 1:
-                import asyncio
-                await asyncio.sleep(2 ** attempt)
-    raise last_exc
+        except httpx.HTTPError:
+            if attempt >= max_retries - 1:
+                raise
+            await asyncio.sleep(2 ** attempt)
+            attempt += 1

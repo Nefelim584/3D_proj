@@ -3,8 +3,8 @@
 # Lazy imports - bpy only available inside Blender
 def _lazy_import():
     from .bark import add_bark_displacement
-    from .leaves import add_leaf_instancing
     from .grass import add_grass_particles
+    from .leaves import add_leaf_instancing
     from .moss import add_moss_on_vertical
     from .pipeline import detail_pipeline
     return {

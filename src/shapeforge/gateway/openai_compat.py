@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from .base import BaseModelProvider, ProviderAPIError, ModelRequest, ModelResponse, post_with_retries
+from .base import BaseModelProvider, ModelRequest, ModelResponse, ProviderAPIError, post_with_retries
 from .protocol import ChatMessage
 
 

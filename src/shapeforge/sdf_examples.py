@@ -4,36 +4,11 @@ Demonstrates various SDF primitives, operations, and advanced forms
 including screw threads, gyroids, lattices, and organic forms.
 """
 
-from __future__ import annotations
-
-import math
-from shapeforge.sdf import (
-    sphere, box, cylinder, ellipsoid,
-    gyroid, lattice, diamond_lattice,
-    screw_thread, spiral,
-    union, difference, intersection, smooth_union,
-    translate, rotate_x,
-    repeat, mirror, shell, offset, onion,
-    noise_distort, morph,
-)
-
 
 # ─── Example 1: Screw Thread ────────────────────────────────────────────────
 
 def example_screw_thread() -> str:
     """Generate a screw thread SDF."""
-    # M10x1.5 screw thread
-    sdf = screw_thread(
-        pitch=1.5,
-        radius=5.0,
-        height=20.0,
-        threads=13
-    )
-    
-    # Add a cylindrical core
-    core = cylinder(radius=4.0, height=20.0)
-    sdf = intersection(sdf, core)
-    
     return """from shapeforge.sdf import screw_thread, cylinder, intersection
 
 # M10x1.5 screw thread
@@ -48,12 +23,6 @@ sdf = intersection(sdf, core)
 
 def example_gyroid() -> str:
     """Generate a gyroid minimal surface."""
-    sdf = gyroid(thickness=0.2)
-    
-    # Bound it to a box
-    bounds = box((10.0, 10.0, 10.0))
-    sdf = intersection(sdf, bounds)
-    
     return """from shapeforge.sdf import gyroid, box, intersection
 
 # Gyroid minimal surface
@@ -68,12 +37,6 @@ sdf = intersection(sdf, bounds)
 
 def example_lattice() -> str:
     """Generate a cubic lattice structure."""
-    sdf = lattice(spacing=2.0, radius=0.3)
-    
-    # Bound it
-    bounds = box((12.0, 12.0, 12.0))
-    sdf = intersection(sdf, bounds)
-    
     return """from shapeforge.sdf import lattice, box, intersection
 
 # Cubic lattice
@@ -88,11 +51,6 @@ sdf = intersection(sdf, bounds)
 
 def example_diamond_lattice() -> str:
     """Generate a diamond (tetrahedral) lattice."""
-    sdf = diamond_lattice(spacing=2.0, radius=0.3)
-    
-    bounds = box((12.0, 12.0, 12.0))
-    sdf = intersection(sdf, bounds)
-    
     return """from shapeforge.sdf import diamond_lattice, box, intersection
 
 # Diamond lattice (tetrahedral)
@@ -106,23 +64,6 @@ sdf = intersection(sdf, bounds)
 
 def example_organic_blob() -> str:
     """Create an organic blob using smooth union of spheres."""
-    # Main body
-    body = sphere(3.0)
-    
-    # Appendages
-    head = translate(sphere(1.5), 0, 0, 3.5)
-    arm1 = translate(sphere(0.8), 3.0, 1.0, 0)
-    arm2 = translate(sphere(0.8), -3.0, 1.0, 0)
-    leg1 = translate(sphere(1.0), 1.0, -1.5, -3.5)
-    leg2 = translate(sphere(1.0), -1.0, -1.5, -3.5)
-    
-    # Smooth union with blending
-    sdf = smooth_union(body, head, 0.5)
-    sdf = smooth_union(sdf, arm1, 0.4)
-    sdf = smooth_union(sdf, arm2, 0.4)
-    sdf = smooth_union(sdf, leg1, 0.5)
-    sdf = smooth_union(sdf, leg2, 0.5)
-    
     return """from shapeforge.sdf import sphere, translate, smooth_union
 
 # Organic blob character
@@ -145,12 +86,6 @@ sdf = smooth_union(sdf, leg2, 0.5)
 
 def example_rock() -> str:
     """Create a rock-like form using noise distortion."""
-    base = sphere(3.0)
-    distorted = noise_distort(base, scale=0.5, strength=0.5)
-    
-    # Add some rough detail
-    sdf = offset(distorted, 0.1)
-    
     return """from shapeforge.sdf import sphere, noise_distort, offset
 
 # Organic rock form
@@ -167,26 +102,6 @@ sdf = offset(distorted, 0.1)
 
 def example_mechanical_part() -> str:
     """Create a mechanical part with boolean operations."""
-    # Base block
-    base = box((10.0, 8.0, 5.0))
-    
-    # Cylindrical hole through center
-    hole = translate(cylinder(radius=1.5, height=6.0), 0, 0, -0.5)
-    hole = rotate_x(hole, math.pi / 2)
-    
-    # Counterbore
-    counterbore = translate(cylinder(radius=3.0, height=1.0), 0, 0, 2.5)
-    counterbore = rotate_x(counterbore, math.pi / 2)
-    
-    # Threaded hole
-    thread = screw_thread(pitch=1.0, radius=2.0, height=4.0, threads=4)
-    thread = rotate_x(thread, math.pi / 2)
-    
-    # Combine
-    sdf = difference(base, hole)
-    sdf = difference(sdf, counterbore)
-    sdf = intersection(sdf, thread)  # Just show thread region
-    
     return """from shapeforge.sdf import box, cylinder, screw_thread, difference, intersection, translate, rotate_x
 import math
 
@@ -215,16 +130,6 @@ sdf = intersection(sdf, thread)  # Show thread region
 
 def example_repeating_pattern() -> str:
     """Create an infinite repeating pattern."""
-    # Unit cell: sphere in a box
-    unit = difference(box((2.0, 2.0, 2.0)), sphere(0.8))
-    
-    # Repeat in 3D grid
-    repeated = repeat(unit, (4.0, 4.0, 4.0))
-    
-    # Bound the infinite pattern
-    bounds = box((20.0, 20.0, 20.0))
-    sdf = intersection(repeated, bounds)
-    
     return """from shapeforge.sdf import box, sphere, difference, repeat, intersection
 
 # Repeating pattern of hollow spheres
@@ -242,15 +147,6 @@ sdf = intersection(repeated, bounds)
 
 def example_morphing() -> str:
     """Create a morphing animation between shapes."""
-    shape_a = sphere(2.0)
-    shape_b = box((3.0, 3.0, 3.0))
-    
-    # Morph parameter t from 0 to 1
-    # This would be animated by varying t
-    t = 0.5  # Mid-point
-    
-    sdf = morph(shape_a, shape_b, t)
-    
     return """from shapeforge.sdf import sphere, box, morph
 
 # Morph between sphere and cube
@@ -267,12 +163,6 @@ sdf = morph(shape_a, shape_b, t)
 
 def example_shell() -> str:
     """Create a thin-walled object."""
-    # Solid sphere
-    solid = sphere(3.0)
-    
-    # Create thin shell (2mm thick)
-    sdf = shell(solid, 0.02)  # 2mm thickness
-    
     return """from shapeforge.sdf import sphere, shell
 
 # Thin-walled sphere (2mm wall thickness)
@@ -284,12 +174,6 @@ sdf = shell(solid, 0.02)  # 2mm wall thickness
 
 def example_onion() -> str:
     """Create a thin surface (like an eggshell)."""
-    # Base shape
-    base = ellipsoid(2.0, 1.5, 1.0)
-    
-    # Thin surface
-    sdf = onion(base, 0.01)  # 1mm thick surface
-    
     return """from shapeforge.sdf import ellipsoid, onion
 
 # Thin ellipsoid surface (1mm thick)
@@ -301,8 +185,6 @@ sdf = onion(base, 0.01)  # 1mm thick surface
 
 def example_spiral() -> str:
     """Create a spiral tube."""
-    sdf = spiral(turns=4.0, radius=3.0, tube_radius=0.5)
-    
     return """from shapeforge.sdf import spiral
 
 # Spiral tube (4 turns, radius 3, tube radius 0.5)

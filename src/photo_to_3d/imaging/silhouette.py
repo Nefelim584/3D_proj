@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 from PIL import Image, ImageChops, ImageOps
 
 from photo_to_3d.imaging.focal_crop import BoundingBox2D, FocalCropper
 from photo_to_3d.imaging.pixels import luminance
 from photo_to_3d.models.common import ViewType
-
 
 VIEW_AZIMUTH_DEGREES: dict[ViewType, float] = {
     ViewType.FRONT: 0.0,
@@ -57,7 +57,7 @@ class SilhouetteMetrics:
             sum_all = sum(i * hist[i] for i in range(256))
             sum_b = 0
             w_b = 0
-            max_var = 0
+            max_var = 0.0
             threshold = 0
             for t in range(256):
                 w_b += hist[t]
@@ -87,8 +87,9 @@ class SilhouetteMetrics:
                 luminance(gray, (width - 1, height - 1)),
             ]
             background = sum(corners) / len(corners)
-            extrema = gray.getextrema()
-            dynamic_range = extrema[1] - extrema[0] if extrema[1] > extrema[0] else 1
+            # The single-band "L" conversion guarantees one pair of integer extrema.
+            min_value, max_value = cast("tuple[int, int]", gray.getextrema())
+            dynamic_range = max_value - min_value if max_value > min_value else 1
             tolerance = max(20, dynamic_range * 0.1)
             mask = gray.point(lambda value: 255 if abs(value - background) > tolerance else 0)
         return mask

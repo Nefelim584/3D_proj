@@ -161,6 +161,7 @@ class CodeSandboxResult:
 RUNNER_SCRIPT = r'''
 import json
 import math
+import os
 import random
 import sys
 from pathlib import Path
@@ -169,6 +170,9 @@ import bmesh
 import bpy
 import mathutils
 from mathutils import Color, Euler, Matrix, Vector
+
+# Blender ignores PYTHONPATH by default; expose only this package's trusted source root.
+sys.path.insert(0, os.environ["SHAPEFORGE_SRC"])
 
 from shapeforge.code_api import (
     array,
@@ -370,9 +374,7 @@ class CodeSandbox:
             for key in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER")
             if os.environ.get(key)
         }
-        src_path = str(Path(__file__).resolve().parent.parent)
-        existing_pythonpath = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{src_path}{os.pathsep}{existing_pythonpath}".rstrip(os.pathsep)
+        env["SHAPEFORGE_SRC"] = str(Path(__file__).resolve().parents[1])
         started = time.monotonic()
         try:
             completed = subprocess.run(

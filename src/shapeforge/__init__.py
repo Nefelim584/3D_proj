@@ -7,6 +7,8 @@ Usable three ways:
 * A Blender add-on: Add > ShapeForge menu with a measurement panel per structure.
 """
 
+from typing import TYPE_CHECKING
+
 from .core import (
     REGISTRY,
     Group,
@@ -29,21 +31,33 @@ from .core import (
     text,
 )
 from .materials import PRESETS, Material
-from .orchestrator import Orchestrator
 from .scene import Scene
-from .structures import __all__ as _structure_names
 from .structures import *  # noqa: F401,F403
+from .structures import __all__ as _structure_names
 from .units import default_unit, parse_angle, parse_length
+
+if TYPE_CHECKING:
+    from .orchestrator import Orchestrator
 
 bl_info = {
     "name": "ShapeForge",
     "author": "ShapeForge",
     "version": (0, 1, 0),
-    "blender": (4, 2, 0),
+    "blender": (5, 2, 0),
     "location": "View3D > Add > ShapeForge",
     "description": "Create walls, rooms, stairs, furniture and more by entering measurements",
     "category": "Add Mesh",
 }
+
+
+def __getattr__(name: str) -> "type[Orchestrator]":
+    if name == "Orchestrator":
+        # Blender imports geometry without the host's HTTP dependencies.
+        from .orchestrator import Orchestrator
+
+        globals()[name] = Orchestrator
+        return Orchestrator
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def register() -> None:

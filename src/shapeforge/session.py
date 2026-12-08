@@ -30,7 +30,7 @@ class DataclassJSONEncoder(json.JSONEncoder):
     """JSON encoder that handles dataclasses and common types."""
 
     def default(self, obj: Any) -> Any:
-        if is_dataclass(obj):
+        if is_dataclass(obj) and not isinstance(obj, type):
             return asdict(obj)
         if isinstance(obj, datetime):
             return obj.isoformat()

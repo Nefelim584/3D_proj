@@ -9,9 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import bpy  # noqa: E402
-
-from shapeforge.detail.pipeline import detail_pipeline, DetailLevel  # noqa: E402
+from shapeforge.detail.pipeline import DetailLevel, detail_pipeline  # noqa: E402
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

@@ -95,7 +95,7 @@ class ExecutionPlan:
         """Return steps in topological order."""
         # Kahn's algorithm
         in_degree = {step.id: len(step.depends_on) for step in self.steps}
-        adj = {step.id: [] for step in self.steps}
+        adj: dict[str, list[str]] = {step.id: [] for step in self.steps}
         for step in self.steps:
             for dep in step.depends_on:
                 adj[dep].append(step.id)
@@ -105,9 +105,9 @@ class ExecutionPlan:
 
         while queue:
             sid = queue.pop(0)
-            step = self.get_step(sid)
-            if step:
-                result.append(step)
+            current = self.get_step(sid)
+            if current is not None:
+                result.append(current)
             for neighbor in adj[sid]:
                 in_degree[neighbor] -= 1
                 if in_degree[neighbor] == 0:

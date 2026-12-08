@@ -198,8 +198,8 @@ def cmd_detail(args: argparse.Namespace) -> int:
 
 def cmd_generate(args: argparse.Namespace) -> int:
     from .gateway.factory import ModelGatewayFactory
-    from .text_to_scene_prompts import build_messages, load_few_shot_examples
     from .scene import Scene
+    from .text_to_scene_prompts import build_messages, load_few_shot_examples
 
     # Load few-shot examples
     examples_dir = Path(args.examples_dir) if args.examples_dir else None
@@ -237,7 +237,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False) as f:
             f.write(toml_text)
             temp_path = f.name
-        scene = Scene.load(temp_path)
+        Scene.load(temp_path)
         Path(temp_path).unlink(missing_ok=True)
     except Exception as exc:
         print(f"Generated TOML failed validation: {exc}", file=sys.stderr)

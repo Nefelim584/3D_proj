@@ -1,8 +1,8 @@
 """ShapeForge LLM gateway for text-to-scene generation."""
 
 from .base import BaseModelProvider, ModelRequest, ModelResponse
-from .openai_compat import OpenAICompatibleProvider
 from .factory import ModelGatewayFactory
+from .openai_compat import OpenAICompatibleProvider
 from .protocol import ChatMessage
 
 __all__ = [

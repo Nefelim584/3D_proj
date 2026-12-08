@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
-
+from pathlib import Path
 
 # Default few-shot examples (fallback if assets not available)
 DEFAULT_EXAMPLES: list[dict[str, str]] = [

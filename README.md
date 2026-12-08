@@ -5,7 +5,7 @@
 **Turn a small set of reference photos into an editable, parametric 3D asset.**
 
 [![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Blender](https://img.shields.io/badge/Blender-4.0%2B-E87D0D?logo=blender&logoColor=white)](https://www.blender.org/)
+[![Blender](https://img.shields.io/badge/Blender-5.2_LTS-E87D0D?logo=blender&logoColor=white)](https://www.blender.org/)
 [![CI](https://github.com/Nefelim584/3D_proj/actions/workflows/ci.yml/badge.svg)](https://github.com/Nefelim584/3D_proj/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-6E7781.svg)](LICENSE)
 
@@ -85,7 +85,7 @@ ShapeForge is the canonical scene-construction layer. The historical
 ### Requirements
 
 - Python 3.12 or newer
-- Blender 4.0 or newer
+- Blender 5.2 LTS (CI tests 5.2.5)
 - Ollama with the configured local models, or an OpenAI/Gemini API key
 
 ### Install
@@ -104,6 +104,9 @@ Install development dependencies when working on the project:
 ```bash
 pip install pytest pytest-cov
 ```
+
+For `photo-to-3d build`, also set up [Blender's Python dependencies](#development)
+and keep `PHOTO3D_BLENDER_PYTHONPATH` set when running the command.
 
 ### Run a reconstruction
 
@@ -146,6 +149,7 @@ The pipeline uses the following environment variables:
 | `PHOTO3D_BLENDER` | Preferred Blender executable path |
 | `SHAPEFORGE_BLENDER` | Alternate Blender executable path |
 | `BLENDER_PATH` | Legacy Blender executable path |
+| `PHOTO3D_BLENDER_PYTHONPATH` | Site-packages built for Blender's bundled Python, used only by the photo Blender runner |
 | `PHOTO3D_STORAGE_DIR` | Default session output directory |
 
 `PHOTO3D_API_KEY` takes precedence over provider-specific cloud keys.
@@ -241,10 +245,27 @@ authoring.
 
 ## Development
 
-Run the complete test suite:
+CI runs Ruff, mypy, regular tests, and Blender integration in separate jobs.
+Run the same checks locally with dependencies from `uv.lock`:
 
 ```bash
-.venv/bin/pytest -q
+uv run --locked --python 3.12 ruff check src tests
+uv run --locked --python 3.12 mypy src/photo_to_3d src/shapeforge
+uv run --locked --python 3.12 pytest -q -m 'not blender'
+```
+
+The regular test job enforces the 70% coverage gate. The integration job uses
+Blender 5.2.5 LTS; install it locally and put `blender` on `PATH` or set
+`SHAPEFORGE_BLENDER` to its executable to reproduce the integration check.
+
+Blender 5.2 uses Python 3.13. Install the same locked runtime dependencies
+for that interpreter in a separate environment before running integration tests:
+
+```bash
+blender_env=$(mktemp -d)
+UV_PROJECT_ENVIRONMENT="$blender_env" uv sync --locked --python 3.13 --no-dev --no-install-project
+blender_site=$("$blender_env/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+PHOTO3D_BLENDER_PYTHONPATH="$blender_site" uv run --locked --python 3.12 pytest -q -m blender --no-cov -rs
 ```
 
 Run focused suites:
