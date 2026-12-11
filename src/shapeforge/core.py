@@ -262,6 +262,9 @@ class Part:
     material: Material | None = None
     transform: Transform = field(default_factory=Transform)
     smooth: bool = False
+    role: str | None = None
+    grain_axis: int = 0
+    bevel: float = 0.0
 
     @classmethod
     def block(

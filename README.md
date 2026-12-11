@@ -245,6 +245,84 @@ authoring.
 
 ### Text → 3D with a local model
 
+Run `make t3d` from the repository root with `llm`, `uv`, and Blender available.
+It starts the local `llm -s -Q4u` preset on an available loopback port with an
+8192-token context, prompts for a scene description, and runs generation.
+On success it prints the directory containing `render.png`, `scene.blend`,
+and `scene.glb`. Outputs and `llm.log` are under `out/t3d/`. The command stops
+the server it started when it exits.
+
+For example, `Кровать` or `Bed` generates a parametric bed with a frame,
+headboard, mattress and bedding. Specify the width, depth and overall height
+in the prompt to change its dimensions.
+
+For the experimental direct-mesh headboard, run `make t3d HEADBOARD=mesh`
+(or `shapeforge generative --headboard mesh`). Describe the headboard's
+silhouette in the prompt, for example “a bed with a headboard that peaks on
+the left and slopes down to the right.” The model supplies only the headboard
+vertices and triangles, not the bed frame or bedding. Invalid meshes stop
+generation rather than falling back to the standard headboard. The accepted
+mesh is saved in `scene_spec.json` for offline `rebuild`. To trace this stage,
+use `make t3d-traced HEADBOARD=mesh`.
+
+Use `make t3d-traced HEADBOARD=profile` (CLI: `--headboard profile`) to let
+the model specify a 2D outline rather than triangles. ShapeForge extrudes it,
+adds a bevel and keeps the full mounting edge. `headboard_profile` in the
+saved bed parameters contains the normalized `outline` and the `thickness`
+and `bevel` in meters. Edit the bed width or the profile thickness, then use
+`rebuild`; thickness must stay within the bed's original mounting pocket
+(6 cm for the standard bed). The frame, bedding and wood grain are unchanged.
+
+A finish-only request such as “oak headboard and red duvet” can keep the
+standard headboard in either mode. Describe a silhouette to ask for custom
+geometry. Invalid custom geometry does not fall back to the standard part.
+
+For local input/output tracing, start the self-hosted Langfuse project with
+`make langfuse-up` (Docker Compose required), then run `make t3d-traced`.
+Open [the local UI](http://127.0.0.1:3000) using the initial login saved in
+`out/langfuse/.env`. The report stores `langfuse_trace_id`; the trace shows each
+DAG step and each model attempt, including prompt, response, timing and token
+usage when reported by the model. Plain `make t3d` does not load the tracing
+credentials. Keep secrets out of prompts and do not share the local credentials.
+
+### Plan an object from parts (A1)
+
+Run `make a1-traced` to start the local Qwen launcher and enter a prompt, or
+use `make a1` without Langfuse. With an already running llama.cpp endpoint:
+
+```bash
+shapeforge assembly-plan "A hand bell with a wooden handle, 16 cm tall" \
+  --provider llamacpp --base-url http://127.0.0.1:8080/v1 --model <model-id> \
+  -o out/bell-plan
+```
+
+`assembly_plan.json` records model-designed parts, instances and joint anchors
+without selecting a family. The model describes physical joints; ShapeForge
+indexes their anchors and derives the dependency direction from the root.
+`assembly_report.json` records the dynamic DAG, one brief per unique part and
+the trace ID when enabled. A1 does not
+start Blender or allocate meshes; these files describe the work for geometry
+generation. The original `generative` and `rebuild` commands are unchanged.
+
+### Generate each part's geometry (A2)
+
+Run `make a2-traced` (or `make a2` without Langfuse) with the local launcher.
+On an already running endpoint, use `shapeforge assembly-geometry` with the
+same provider and model flags as `assembly-plan`. The planner runs once, then
+the model chooses a mesh or a procedural operation list for each design.
+Only invalid parts are retried; successful parts are not regenerated.
+Revolution profiles specify ratios and are fitted to the planned part's
+dimensions. Direct mesh coordinates must already fill the normalized box.
+For a closed orientable mesh, ShapeForge aligns the face winding without
+moving any vertices. Open meshes and self-intersections still fail validation.
+
+`assembly_geometry.json` stores the validated triangles in local meters,
+including the operation list for procedural parts. `parts.blend` lays out
+one mesh per unique design for inspection; it is **not** the assembled object.
+Use `--no-blender` with `assembly-geometry` to write the JSON without a preview.
+
+### Run the parametric pipeline directly
+
 With Ollama running, pull the default planner model and ask for a plan:
 
 ```bash
@@ -289,6 +367,47 @@ The report links the new specification and exports and includes object transform
 Each render/export is written to a fresh `attempts/attempt-…/` subdirectory. A
 failed repeat in the same output directory does not overwrite the last successful
 files, and its failure report does not claim those files as current outputs.
+
+### Textured oak furniture
+
+With an LLM provider, `shapeforge generative` first plans geometry and then
+asks the same model to select presets and requested colors for the instantiated surfaces. For example:
+
+```text
+A 1.2 m wide, 70 cm deep, 75 cm tall dining table with an oiled oak top and black powder-coated metal legs.
+```
+
+The material step reports unsupported requests instead of substituting a
+different finish. Explicit family material parameters in `--constraints` take
+priority. `--plan-only` includes material selection, but skips Blender.
+Deterministic and explicit-plan runs, including `rebuild`, make no material
+model call. See `materials.assignments` and `materials.attempts` in the report.
+
+For a bed, the headboard can use `headboard_material` independently of the
+frame's `material`. A prompt such as “a single bed with an oiled oak headboard
+and a red duvet” keeps the wood grain on the headboard and colors the cloth
+without changing its finish. This works with either headboard geometry mode.
+
+For a `table` node in `scene_spec.json`, set `params.top_material` and/or
+`params.leg_material` to `oak_oiled_v1`, then run `shapeforge rebuild`. These
+overrides inherit `params.material` when omitted. Set `params.top_bevel` to
+`"2mm"` for a softened tabletop edge. The wood runs along the tabletop width
+and vertically on the legs; changing dimensions does not stretch the texture.
+The bundled 2K color, roughness and OpenGL normal maps are
+[Oak Veneer 01](https://polyhaven.com/a/oak_veneer_01) by Jenelle van Heerden /
+Poly Haven ([CC0](https://polyhaven.com/license)), at a tile size of 1.83 m.
+The preset adds a light oil-finish approximation.
+
+The saved specification keeps the material preset names, including their
+versions, and the per-part overrides. Rebuild uses the same local materials
+without calling a model; missing texture maps fail the build with a file path
+instead of producing a flat-color substitute.
+
+Exported `.blend` files pack the image textures. `.glb` embeds the base color,
+roughness and normal maps; the oil finish uses `KHR_materials_clearcoat` and
+requires viewer support. GLB does not contain the Blender camera, lights,
+world/HDRI, color management or render settings. These limitations are listed
+in `generative_report.json` under `render.glb_limitations`.
 
 ### Reproduce the local Text → 3D benchmark
 
@@ -344,6 +463,43 @@ The reference rebuild made zero model calls. Reopening BLEND and importing
 GLB in Blender confirmed that the table widened from 1.2 m to 1.5 m, the
 chair count dropped from four to three, world bounds and positions matched
 the reports, and the preview changed.
+
+### Compare headboard geometry (X3)
+
+Run the [headboard v1 corpus](benchmarks/headboard_v1.json) with local `llm` and Blender:
+
+```bash
+uv run --locked --python 3.12 --extra tracing --env-file out/langfuse/client.env \
+  python -m benchmarks.run_headboard --output out/headboard-v1
+```
+
+Add `--resume` with the same output directory to reuse completed designs.
+The benchmark fixes the bed (1.6 × 2.1 × 1.1 m), panel thickness (60 mm), oiled
+oak, lighting, and camera. It bypasses planning and material selection to
+measure only detail generation. It stops `llm` before rendering and replays
+each distinct scene from its saved spec. `comparison.png` shows the renders;
+`summary.json` records per-case measurements, model calls, and Langfuse trace IDs.
+
+Reference: Qwen3.5-4B HauhauCS Aggressive Q6_K via llama.cpp; temperature 0,
+seed 42, 1,200 output tokens per call; Blender 5.3.0. One result per case and mode.
+Silhouette pass means the height error is at most 5% of the full panel height
+at each of nine horizontal samples.
+
+| Metric | Stock | Direct mesh | Extruded profile |
+|---|---:|---:|---:|
+| Feasible silhouettes matched | 0/3 | 0/3 | 3/3 |
+| Impossible shape rejected without export | No | Yes | No |
+| Exports and offline replay verified (of 4 cases) | 4 | 1 | 4 |
+| Cases requiring a retry (of 4) | 0 | 4 | 0 |
+| LLM tokens across the corpus | 0 | 22,168 | 2,584 |
+| LLM time across the corpus | 0 s | 354.7 s | 26.5 s |
+| Mean exported headboard triangles | 12 | 24 | 48 |
+
+Use `HEADBOARD=profile` for custom planar silhouettes. Stock remains the default
+for an ordinary bed; `HEADBOARD=mesh` remains experimental. On the impossible
+request, the profile model substituted a valid sloping outline for the required
+crossing. Geometric validation checks the submitted data, not whether the model
+honored every requirement in the prompt.
 
 ## Development
 

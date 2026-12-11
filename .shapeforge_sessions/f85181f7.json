@@ -1,0 +1,111 @@
+{
+  "type": "plan",
+  "session_id": "f85181f7",
+  "user_prompt": "a table with four chairs in a 5x4 room",
+  "branch": "generative",
+  "steps": [
+    {
+      "id": "f85181f7_planner",
+      "name": "Execution Planning",
+      "agent": "generative",
+      "function": "planner_plan",
+      "params": {
+        "prompt": "a table with four chairs in a 5x4 room",
+        "constraints": {}
+      },
+      "depends_on": [],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "f85181f7_modeler",
+      "name": "Parametric Instantiation",
+      "agent": "generative",
+      "function": "parametric_modeler_instantiate",
+      "params": {
+        "plan": "{{f85181f7_planner.plan}}"
+      },
+      "depends_on": [
+        "f85181f7_planner"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "f85181f7_layout",
+      "name": "Layout Arrangement",
+      "agent": "generative",
+      "function": "layout_arrange",
+      "params": {
+        "scene_spec": "{{f85181f7_modeler.scene_spec}}",
+        "rules": {}
+      },
+      "depends_on": [
+        "f85181f7_modeler"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "f85181f7_render",
+      "name": "Render & Export",
+      "agent": "generative",
+      "function": "render_scene",
+      "params": {
+        "scene_spec": "{{f85181f7_layout.scene_spec}}",
+        "settings": {
+          "render": {
+            "engine": "CYCLES",
+            "resolution_x": 320,
+            "resolution_y": 240,
+            "samples": 2,
+            "denoise": false
+          }
+        },
+        "output_dir": "/private/var/folders/sw/trn64njd0q7b5p6d41y0qsgh0000gn/T/pytest-of-nefelim584/pytest-95/test_generative_e2e_full_cli_a0/first"
+      },
+      "depends_on": [
+        "f85181f7_layout"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-08T12:01:45.195848",
+  "metadata": {
+    "planning": {
+      "mode": "deterministic",
+      "provider": null,
+      "requested_model": null,
+      "attempts": 0,
+      "validation_errors": [],
+      "reason": "--deterministic requested"
+    },
+    "constraints": {},
+    "layout_rules": {},
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 320,
+        "resolution_y": 240,
+        "samples": 2,
+        "denoise": false
+      }
+    },
+    "output_dir": "/private/var/folders/sw/trn64njd0q7b5p6d41y0qsgh0000gn/T/pytest-of-nefelim584/pytest-95/test_generative_e2e_full_cli_a0/first",
+    "plan_only": false,
+    "blender_executable": null
+  }
+}

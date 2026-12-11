@@ -493,6 +493,16 @@ GENERATIVE_FUNCTIONS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
     },
+    "headboard_detail": {
+        "name": "headboard_detail",
+        "description": "Detail bed headboards from validated meshes or profiles",
+        "parameters": {
+            "type": "object",
+            "properties": {"plan": {"type": "object"}, "mode": {"type": "string", "enum": ["mesh", "profile"]}},
+            "required": ["plan", "mode"],
+            "additionalProperties": False,
+        },
+    },
     "parametric_modeler_instantiate": {
         "name": "parametric_modeler_instantiate",
         "description": "Instantiate parametric families from plan",
@@ -503,6 +513,16 @@ GENERATIVE_FUNCTIONS: dict[str, dict[str, Any]] = {
                 "families": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["plan"],
+            "additionalProperties": False,
+        },
+    },
+    "materials_select": {
+        "name": "materials_select",
+        "description": "Assign validated material presets to instantiated surfaces",
+        "parameters": {
+            "type": "object",
+            "properties": {"plan": {"type": "object"}, "scene_spec": {"type": "object"}},
+            "required": ["plan", "scene_spec"],
             "additionalProperties": False,
         },
     },

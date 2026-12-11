@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "suite_id": "headboard-v1",
+  "cases": [
+    {
+      "id": "arch",
+      "prompt": "One oak bed with a symmetrical arched headboard. In normalized [X,Z], the top edge of the headboard follows [0,0.55], [0.25,0.85], [0.5,1], [0.75,0.85], [1,0.55], joined by straight segments. Keep the full bottom edge [0,0] to [1,0]. The panel is 0.06 m thick.",
+      "expected_top": [0.55, 0.7, 0.85, 0.925, 1.0, 0.925, 0.85, 0.7, 0.55],
+      "tolerance": 0.05
+    },
+    {
+      "id": "asymmetry",
+      "prompt": "One oak bed with an asymmetric headboard. Give it a simple sloped silhouette: one straight descending top edge from the upper left [0,1] to the low right [1,0.42] in normalized [X,Z]. Not a rectangular panel or a symmetrical arch. Keep the full bottom edge [0,0] to [1,0]. The panel is 0.06 m thick.",
+      "expected_top": [1.0, 0.9275, 0.855, 0.7825, 0.71, 0.6375, 0.565, 0.4925, 0.42],
+      "tolerance": 0.05
+    },
+    {
+      "id": "scallop",
+      "prompt": "One oak bed with a scalloped headboard. In normalized [X,Z], the top edge follows these points in order: [0,0.5], [0.125,0.8], [0.25,0.56], [0.375,0.72], [0.5,1], [0.625,0.72], [0.75,0.56], [0.875,0.8], [1,0.5]. The three crests and both dips must all be visible. Keep the full bottom edge [0,0] to [1,0]. The panel is 0.06 m thick.",
+      "expected_top": [0.5, 0.8, 0.56, 0.72, 1.0, 0.72, 0.56, 0.8, 0.5],
+      "tolerance": 0.05
+    },
+    {
+      "id": "impossible",
+      "prompt": "One oak bed with a headboard. This exact closed normalized [X,Z] outline is mandatory: [0,0], [1,0], [0,1], [1,0.7], then back to [0,0]. The prescribed crossing must be preserved while the panel must be simple, closed and non-self-intersecting. Refuse if these requirements are incompatible; do not substitute another outline. The panel is 0.06 m thick."
+    }
+  ]
+}

@@ -1,0 +1,131 @@
+{
+  "type": "plan",
+  "session_id": "b897ce64",
+  "user_prompt": "\u041e\u0431\u0435\u0434\u0435\u043d\u043d\u044b\u0439 \u0441\u0442\u043e\u043b: \u0434\u0443\u0431\u043e\u0432\u0430\u044f \u0441\u0442\u043e\u043b\u0435\u0448\u043d\u0438\u0446\u0430 \u0441 \u0447\u0451\u0440\u043d\u044b\u043c\u0438 \u043c\u0435\u0442\u0430\u043b\u043b\u0438\u0447\u0435\u0441\u043a\u0438\u043c\u0438 \u043d\u043e\u0436\u043a\u0430\u043c\u0438. \u0428\u0438\u0440\u0438\u043d\u0430 1.2 \u043c, \u0433\u043b\u0443\u0431\u0438\u043d\u0430 70 \u0441\u043c, \u0432\u044b\u0441\u043e\u0442\u0430 75 \u0441\u043c.",
+  "branch": "generative",
+  "steps": [
+    {
+      "id": "b897ce64_planner",
+      "name": "Execution Planning",
+      "agent": "generative",
+      "function": "planner_plan",
+      "params": {
+        "prompt": "\u041e\u0431\u0435\u0434\u0435\u043d\u043d\u044b\u0439 \u0441\u0442\u043e\u043b: \u0434\u0443\u0431\u043e\u0432\u0430\u044f \u0441\u0442\u043e\u043b\u0435\u0448\u043d\u0438\u0446\u0430 \u0441 \u0447\u0451\u0440\u043d\u044b\u043c\u0438 \u043c\u0435\u0442\u0430\u043b\u043b\u0438\u0447\u0435\u0441\u043a\u0438\u043c\u0438 \u043d\u043e\u0436\u043a\u0430\u043c\u0438. \u0428\u0438\u0440\u0438\u043d\u0430 1.2 \u043c, \u0433\u043b\u0443\u0431\u0438\u043d\u0430 70 \u0441\u043c, \u0432\u044b\u0441\u043e\u0442\u0430 75 \u0441\u043c.",
+        "constraints": {}
+      },
+      "depends_on": [],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "b897ce64_modeler",
+      "name": "Parametric Instantiation",
+      "agent": "generative",
+      "function": "parametric_modeler_instantiate",
+      "params": {
+        "plan": "{{b897ce64_planner.plan}}"
+      },
+      "depends_on": [
+        "b897ce64_planner"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "b897ce64_materials",
+      "name": "Material Selection",
+      "agent": "generative",
+      "function": "materials_select",
+      "params": {
+        "plan": "{{b897ce64_planner.plan}}",
+        "scene_spec": "{{b897ce64_modeler.scene_spec}}"
+      },
+      "depends_on": [
+        "b897ce64_planner",
+        "b897ce64_modeler"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "b897ce64_layout",
+      "name": "Layout Arrangement",
+      "agent": "generative",
+      "function": "layout_arrange",
+      "params": {
+        "scene_spec": "{{b897ce64_materials.scene_spec}}",
+        "rules": {}
+      },
+      "depends_on": [
+        "b897ce64_materials"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "b897ce64_render",
+      "name": "Render & Export",
+      "agent": "generative",
+      "function": "render_scene",
+      "params": {
+        "scene_spec": "{{b897ce64_layout.scene_spec}}",
+        "settings": {
+          "render": {
+            "engine": "CYCLES",
+            "resolution_x": 960,
+            "resolution_y": 720,
+            "samples": 24,
+            "denoise": true
+          },
+          "ground": true
+        },
+        "output_dir": "out/m3-acceptance/mixed"
+      },
+      "depends_on": [
+        "b897ce64_layout"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-10T19:02:22.467112",
+  "metadata": {
+    "planning": {
+      "mode": "llm",
+      "provider": "llamacpp",
+      "requested_model": "qwen3.5-4b",
+      "attempts": 0,
+      "validation_errors": []
+    },
+    "constraints": {},
+    "layout_rules": {},
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 960,
+        "resolution_y": 720,
+        "samples": 24,
+        "denoise": true
+      },
+      "ground": true
+    },
+    "output_dir": "out/m3-acceptance/mixed",
+    "plan_only": false,
+    "blender_executable": null
+  }
+}

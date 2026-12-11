@@ -188,7 +188,7 @@ units = "m"
 ground = true
 
 [[object]]
-type = "house" | "room" | "wall" | "roof" | "stairs" | "opening" | "table" | "chair" | "shelf" | "dining_set" | "box" | "cylinder" | "cone" | "sphere" | "slab"
+type = "house" | "room" | "wall" | "roof" | "stairs" | "opening" | "table" | "chair" | "bed" | "shelf" | "dining_set" | "box" | "cylinder" | "cone" | "sphere" | "slab"
 name = "..."
 position = ["x", "y", "z"]          # strings with units: "1.5m"
 

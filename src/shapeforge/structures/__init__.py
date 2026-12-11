@@ -1,7 +1,7 @@
 """Built-in structure library. Importing this package registers every structure type."""
 
 from .architecture import House, Opening, Roof, Room, Stairs, Wall
-from .furniture import Chair, DiningSet, Shelf, Table
+from .furniture import Bed, Chair, DiningSet, Shelf, Table
 from .primitives import (
     BezierCurve,
     Box,
@@ -28,7 +28,7 @@ from .primitives import (
 )
 
 __all__ = [
-    "BezierCurve", "Box", "Chair", "Cone", "Cylinder", "DiningSet", "DoorFrame",
+    "Bed", "BezierCurve", "Box", "Chair", "Cone", "Cylinder", "DiningSet", "DoorFrame",
     "FenceProcedural", "FoliageCluster", "GrassPatch", "House", "Lathe", "Opening",
     "Pipe", "Point2D", "Point3D", "RockProcedural", "Roof", "RoofTile", "Room", "Shelf",
     "Slab", "Sphere", "StairProcedural", "Stairs", "Sweep", "Table", "TerrainSlab", "Torus",

@@ -352,6 +352,8 @@ def import_asset(params: dict[str, Any]) -> dict[str, Any]:
 @register_method("add_custom_mesh")
 def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
     """Add a custom mesh from vertices and faces."""
+    from shapeforge.blender.builder import mesh_from_pydata
+
     name = params.get("name", f"custom_{uuid.uuid4().hex[:8]}")
     vertices = params.get("vertices", [])
     faces = params.get("faces", [])
@@ -362,8 +364,7 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
     if not vertices or not faces:
         raise JsonRpcError(INVALID_PARAMETER, "vertices and faces are required")
 
-    mesh = bpy.data.meshes.new(name=f"{name}_mesh")
-    mesh.from_pydata(vertices, [], faces)
+    mesh = mesh_from_pydata(f"{name}_mesh", vertices, faces)
     mesh.update()
 
     if uvs:
@@ -966,7 +967,15 @@ def export_op(params: dict[str, Any]) -> dict[str, Any]:
         raise JsonRpcError(INVALID_PARAMETER, "path is required")
 
     if fmt.upper() == "GLB":
-        bpy.ops.export_scene.gltf(filepath=path, export_format="GLB")
+        bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", export_lights=False, export_cameras=False)
+        return {
+            "path": path,
+            "format": fmt,
+            "limitations": [
+                "Blender cameras, lights, world/HDRI, color management and render settings are not exported.",
+                "Clearcoat requires viewer support for KHR_materials_clearcoat.",
+            ],
+        }
     elif fmt.upper() == "GLTF":
         bpy.ops.export_scene.gltf(filepath=path, export_format="GLTF_SEPARATE")
     elif fmt.upper() == "OBJ":
@@ -976,6 +985,15 @@ def export_op(params: dict[str, Any]) -> dict[str, Any]:
     elif fmt.upper() == "STL":
         bpy.ops.export_mesh.stl(filepath=path)
     elif fmt.upper() == "BLEND":
+        for image in bpy.data.images:
+            if image.source != "FILE" or not image.users or image.packed_file is not None:
+                continue
+            try:
+                image.pack()
+            except RuntimeError as exc:
+                raise JsonRpcError(EXECUTION_FAILED, f"Could not pack image {image.filepath!r}: {exc}") from exc
+            if image.packed_file is None:
+                raise JsonRpcError(EXECUTION_FAILED, f"Could not pack image {image.filepath!r}")
         bpy.ops.wm.save_as_mainfile(filepath=path)
     else:
         raise JsonRpcError(INVALID_PARAMETER, f"Unsupported format: {fmt}")

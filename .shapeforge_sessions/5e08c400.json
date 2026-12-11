@@ -1,0 +1,131 @@
+{
+  "type": "plan",
+  "session_id": "5e08c400",
+  "user_prompt": "A dining table 1.2m wide, 70cm deep and 75cm tall, entirely made of natural oiled oak.",
+  "branch": "generative",
+  "steps": [
+    {
+      "id": "5e08c400_planner",
+      "name": "Execution Planning",
+      "agent": "generative",
+      "function": "planner_plan",
+      "params": {
+        "prompt": "A dining table 1.2m wide, 70cm deep and 75cm tall, entirely made of natural oiled oak.",
+        "constraints": {}
+      },
+      "depends_on": [],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "5e08c400_modeler",
+      "name": "Parametric Instantiation",
+      "agent": "generative",
+      "function": "parametric_modeler_instantiate",
+      "params": {
+        "plan": "{{5e08c400_planner.plan}}"
+      },
+      "depends_on": [
+        "5e08c400_planner"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "5e08c400_materials",
+      "name": "Material Selection",
+      "agent": "generative",
+      "function": "materials_select",
+      "params": {
+        "plan": "{{5e08c400_planner.plan}}",
+        "scene_spec": "{{5e08c400_modeler.scene_spec}}"
+      },
+      "depends_on": [
+        "5e08c400_planner",
+        "5e08c400_modeler"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "5e08c400_layout",
+      "name": "Layout Arrangement",
+      "agent": "generative",
+      "function": "layout_arrange",
+      "params": {
+        "scene_spec": "{{5e08c400_materials.scene_spec}}",
+        "rules": {}
+      },
+      "depends_on": [
+        "5e08c400_materials"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "5e08c400_render",
+      "name": "Render & Export",
+      "agent": "generative",
+      "function": "render_scene",
+      "params": {
+        "scene_spec": "{{5e08c400_layout.scene_spec}}",
+        "settings": {
+          "render": {
+            "engine": "CYCLES",
+            "resolution_x": 960,
+            "resolution_y": 720,
+            "samples": 24,
+            "denoise": true
+          },
+          "ground": true
+        },
+        "output_dir": "out/m3-acceptance/oak"
+      },
+      "depends_on": [
+        "5e08c400_layout"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-10T19:07:38.393602",
+  "metadata": {
+    "planning": {
+      "mode": "llm",
+      "provider": "llamacpp",
+      "requested_model": "qwen3.5-4b",
+      "attempts": 0,
+      "validation_errors": []
+    },
+    "constraints": {},
+    "layout_rules": {},
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 960,
+        "resolution_y": 720,
+        "samples": 24,
+        "denoise": true
+      },
+      "ground": true
+    },
+    "output_dir": "out/m3-acceptance/oak",
+    "plan_only": false,
+    "blender_executable": null
+  }
+}

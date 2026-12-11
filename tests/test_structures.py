@@ -4,6 +4,7 @@ import pytest
 
 from shapeforge import (
     REGISTRY,
+    Bed,
     Chair,
     DiningSet,
     House,
@@ -46,6 +47,30 @@ def test_measurements_accept_units():
     assert (table.width, table.depth) == (1.6, 0.9)
     assert table.height == pytest.approx(0.762)
     assert size(table) == pytest.approx((1.6, 0.9, 0.762))
+
+
+def test_table_rejects_bevel_that_consumes_the_top():
+    with pytest.raises(StructureError, match="top_bevel"):
+        Table(top_thickness="4cm", top_bevel="2cm")
+
+
+@pytest.mark.parametrize(("width", "pillows"), [("90cm", 1), ("1.6m", 2)])
+def test_bed_fits_requested_size_and_supports_bedding(width, pillows):
+    bed = Bed(width=width, depth="2.2m", height="105cm")
+    assert size(bed) == pytest.approx((bed.width, 2.2, 1.05))
+    parts = [part for part, _ in bed.build().walk()]
+    mattress, = [part for part in parts if part.name == "mattress"]
+    assert mattress.transform.location[2] == pytest.approx(bed.frame_height)
+    bedding = [part for part in parts if part.name in {"duvet", "pillow"}]
+    assert [part.name for part in bedding] == ["duvet", *["pillow"] * pillows]
+    assert all(part.transform.location[2] == pytest.approx(bed.frame_height + bed.mattress_thickness)
+               for part in bedding)
+    assert len([part for part in parts if part.name == "leg" and part.transform.location[2] == 0]) == 4
+
+
+def test_bed_rejects_mattress_above_headboard():
+    with pytest.raises(StructureError, match="height must exceed"):
+        Bed(height="45cm", frame_height="30cm", mattress_thickness="18cm")
 
 
 def test_wall_openings_remove_exact_volume():

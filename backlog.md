@@ -1,7 +1,64 @@
 # Backlog — ShapeForge & Photo-to-3D Studio
 
-*Historical roadmap and deferred items, consolidated from the earlier remediation plan.*
-*Last updated: 2026-12-07 · Phase G–K statuses resynced with code*
+*Архив реализованных этапов и отложенные работы. Порядок активных фаз и регрессии — в [TODO.md](TODO.md).*
+
+## Архив агентской архитектуры (бывшие фазы 0–9)
+
+Здесь зафиксировано, что было реализовано; это не подтверждение закрытия регрессий из новой дорожной карты. Номер в скобках — номер прежней фазы. Из частичных фаз перенесены только выполненные пункты.
+
+### Foundation и Blender Function Calling (0, 7)
+
+- [x] Постоянный Blender-демон: JSON-RPC 2.0 по stdio, структурированные ошибки, операции с геометрией, импортом, материалами, камерой, рендером и экспортом. `add_family` использует реестр ShapeForge.
+- [x] Асинхронный клиент: ограниченная очередь, сопоставление запросов/ответов, отмена ожидания по тайм-ауту, чтение stderr и завершение процесса. Watchdog и restart с backoff реализованы; тесты покрывают выход процесса, очередь и запоздалые ответы. Короткий soak пройден; долгий soak и восстановление зависшего процесса остаются в T3.
+- [x] Валидация tool-аргументов по JSON Schema, экспорт OpenAPI, тесты типов, обязательных полей, вложенных объектов и ошибок dispatch.
+- [x] Mesh ↔ JSON (`add_custom_mesh`, `get_mesh`), материалы/трансформации и round-trip через Blender. Экспорт GLB/GLTF/OBJ/FBX/STL/BLEND; opt-in повторы транспортных ошибок и тайм-аутов идемпотентных RPC.
+- [x] `SessionStore`: атомарное сохранение плана и контекста, LRU-кэш, API checkpoint, список и очистка сессий; unit-тесты загрузки и повреждённых данных (`tests/test_session.py`). Автоматическое сохранение и resume остаются в N1.
+
+### Reconstruction: Photo → 3D (1)
+
+- [x] `ReconstructionAgent`: preprocessing и Gatekeeper → typed decomposition → детерминированная сборка и экспорт → опциональный Critic. DAG передаёт артефакты и останавливается после ошибки этапа.
+- [x] `shapeforge reconstruct` запускает DAG и пишет `reconstruction_report.json`. Интеграционный тест со scripted vision использует реальный Blender (`tests/test_reconstruction_e2e_blender.py`); проверка с реальной локальной VLM остаётся в P4, после приёмки текстовой генерации.
+
+### Generative: Text → Parametric (2)
+
+- [x] `GenerativePlanner`: детерминированное планирование и LLM JSON с валидацией и repair; `PlanDAG` поддерживает роли, количества, зависимости, окружение, площадь и правила размещения.
+- [x] Моделирование через реестр, нормализация размеров, локальные AABB и раскладка по полу/стенам/опорам/периметру с seeded Poisson scatter и ограничением проходов.
+- [x] Рендер через Blender daemon, камера по габаритам, свет, экспорт GLB/BLEND и проверка файлов. `shapeforge generative` запускает DAG и пишет `generative_report.json`; есть fake-daemon тесты и реальный рендер комнаты (`tests/test_generative_e2e_blender.py`). Проверка планировщика на локальной модели и приёмка текстового пайплайна остаются в T1–T4.
+
+### Kitbash: Asset Library → Scene (3)
+
+- [x] `AssetDatabase`: GLB/GLTF/OBJ/FBX/STL, метаданные из sidecar, JSON-каталог, хеш-версии, фильтры и полевой лексический поиск. `AssetRetriever` применяет MMR; векторный backend не внедрён.
+- [x] `SceneComposer` переиспользует типы и раскладку generative; `SceneValidator` проверяет геометрию, коллизии, границы и опоры, отдельно отмечая замечания по стилю. DAG подключён к импорту и рендеру.
+- [x] `shapeforge compose` и `shapeforge asset scan|list|info|search`, CLI-тесты и сквозной Blender-тест с экспортом, сканированием, композицией и импортом (`tests/test_kitbash_e2e_blender.py`).
+
+### Arbitrary Geometry: SDF, Geometry Nodes, Code Sandbox (4–6)
+
+- [x] **SDF:** ограниченный AST и API примитивов/операций/трансформов; `SDFAgent` генерирует, валидирует и корректирует SDF, поддерживает шаблоны. `add_sdf_mesh` использует общий marching-cubes executor с адаптивным и uniform-режимами, dual contouring и нормалями. Есть 12 примеров; резьба, gyroid и lattice проверены через реальный Blender.
+- [x] **Geometry Nodes:** версионируемый `GNTreeSpec`, валидатор, агент с repair, компилятор, шаблоны и замена node group. Процедурные wood/bark/stone/grass с назначением материала через `GNAgent`/daemon и Blender-тестами.
+- [x] **Code Sandbox:** `SafeCodeValidator`, отдельный headless-воркер с тайм-аутом и ограничениями, `CodeAgent` с циклом исправления и API примитивов, boolean, extrude, bevel, array и curve-to-mesh. Наличие воркера не означает, что все маршруты его используют: незакрытая граница исполнения — N3.
+
+### Orchestrator & Agent Framework (8 и части 0)
+
+- [x] `ExecutionPlan` с шаблонными DAG, последовательным исполнением и ссылками `{{step.field}}`; keyword routing для шести веток. `ExecutionContext` хранит переменные, артефакты и результаты вызовов.
+- [x] Адаптеры OpenAI-compatible (включая Ollama и LM Studio) и Gemini; `run_with_llm` выполняет tool calls и legacy `function_call`, возвращает результаты и ошибки модели и ограничивает количество шагов. Локальный smoke вызвал `echo`; это не сквозная проверка модельного планирования.
+- [x] Промпты агентов и роутера, общая runtime-валидация `ToolAgent.execute`, лимит ошибок, unit-тесты роутера и tool-контрактов.
+
+### Migration & CLI (9.1, 9.3)
+
+- [x] `photo-to-3d build` переведён на `AgentReconstructionPipeline` поверх `ReconstructionAgent`, сохранив `PipelineOutput` и `session_manifest.json`.
+- [x] `shapeforge compose`, `generative`, `asset`, `reconstruct` подключены к новой архитектуре. Удаление прежней линейной обёртки и ADR ещё не завершены (P2, N1).
+
+Последний зафиксированный в прежней дорожной карте общий прогон (2026-12-07): `538 passed, 2 skipped`, покрытие `71.43%`. Это исторический результат, не текущая проверка CI.
+
+## Отложенные идеи из агентской дорожной карты
+
+- Клиентский/сетевой протокол сверх локального stdio, LLM-генерация произвольных DAG, параллельное исполнение, batching и кэширование — только при измеримой потребности; не являются условием стабильного локального сценария.
+- Персонализация GN-материалов: кэширование, дедупликация и вариативность экземпляров. Расширенный NavMesh и мягкие LLM-проверки композиции — после проверки актуальных ограничений на сценах.
+- Расширение каталога и TOML-импорт — после исправлений kitbash (N2); векторный поиск — только при наличии локального embedding-провайдера и измеримой пользе. Остальные задачи G–K ниже.
+
+## Предыдущая дорожная карта (фазы A–K)
+
+Статусы в этом разделе исторические. «Complete» означает, что исходный этап был закрыт, а не что измерение, компилятор или материалы не требуют повторной проверки.
 
 ---
 
@@ -112,7 +169,7 @@
 
 ---
 
-## Phase G: Asset Import & Management (Phase 2) 🔄 NEXT
+## Phase G: Asset Import & Management (Phase 2, deferred)
 
 **Goal:** Import external GLB/OBJ/FBX as first-class Scene objects.
 
@@ -197,7 +254,7 @@
 
 ---
 
-## Test Strategy
+## Historical Test Strategy
 
 | Phase | New Tests | Regression |
 |-------|-----------|------------|
@@ -240,11 +297,6 @@ Phase K (Infra):          █████████░░░░░░░░░
 
 ---
 
-## Priority Order
+## Возврат к отложенным работам
 
-1. **Soak gate** — `PHOTO3D_SOAK_SECONDS=3600` daemon run (verification, not a feature)
-2. **Phase 9 remainder** — retire `PhotoTo3DPipeline` and old stages (9.2); CLI migration is complete (`photo-to-3d build` uses `AgentReconstructionPipeline`)
-3. **G remainder** — `type = "asset"` TOML, mesh metadata extraction, import cache
-4. **H.6–H.7** — vector/embedding backend, only when an embedding provider exists
-5. **J** — Polish
-6. **K** — Ongoing hygiene
+Пункты G–K, включая визуальные регрессии, замеры производительности и polish, не меняют порядок активных фаз. К ним возвращаемся после локальной приёмки Text → 3D и Photo → 3D в порядке из [TODO.md](TODO.md).

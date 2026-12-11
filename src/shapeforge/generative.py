@@ -31,9 +31,14 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
+from shapeforge.color import ColorConverter
 from shapeforge.core import REGISTRY, StructureError, Transform, create
 from shapeforge.llm_clients import LLMClient
-from shapeforge.materials import Material
+from shapeforge.materials import PRESETS, Material
+from shapeforge.mesh_spec import MeshSpec
+from shapeforge.profile_spec import ProfileSpec
+from shapeforge.structures.furniture import Bed
+from shapeforge.tracing import trace_completion
 from shapeforge.units import parse_length
 
 logger = logging.getLogger("shapeforge.generative")
@@ -362,7 +367,8 @@ def _validate_placement(node: PlanNode) -> None:
             f"{', '.join(sorted(PLACEMENT_MODES))}"
         )
     if "position" in placement:
-        _vec3(placement["position"], f"plan node {node.id!r}: placement position")
+        parse_position = _vec2 if mode == "floor" else _vec3
+        parse_position(placement["position"], f"plan node {node.id!r}: {mode or 'explicit'} position")
     if "rotation" in placement:
         _vec3(placement["rotation"], f"plan node {node.id!r}: placement rotation")
     if "offset" in placement:
@@ -430,6 +436,7 @@ _FAMILY_ALIASES: dict[str, tuple[str, ...]] = {
     "roof": ("roof",),
     "table": ("table", "desk", "workbench", "dining table"),
     "chair": ("chair", "stool", "seat"),
+    "bed": ("bed", "кровать", "кровати", "кроватей"),
     "shelf": ("shelf", "bookshelf", "bookcase", "cabinet"),
     "dining_set": ("dining set", "dining suite"),
     "tree_procedural": ("tree", "pine", "oak", "birch", "fir", "spruce"),
@@ -555,22 +562,28 @@ Every node has id, family, params, role, count, depends_on and placement.
 
 - Include every requested family and every stated dimension in its params, even
   when the dimension would match a default. Lengths are meters or strings like "90cm".
+- Omit unspecified geometry parameters and use the family's defaults.
+- Ignore all colors, materials, coatings, and finishes when writing geometry. A separate stage handles them.
+  Do not invent a bevel, thickness, or other geometry for a finish, and do not refuse because of a finish.
 - Use count for repeated copies of one family. Use role structure, furniture, prop or scatter.
 - A requested room is a separate "room" node with role "structure", not just an
-  environment value. Its width and depth match area. Do not invent a room for an object on its own.
+  environment value. Its width and depth match area. For standalone furniture omit both the room node and area.
 - Chairs around a table use one chair node with mode around and depends_on containing the table node id.
-- Other placement modes: floor, explicit (requires position), wall (requires wall name:
-  south/east/north/west), scatter, or anchor (requires depends_on). Never put
+- Placement: floor (optional position [x,y]), explicit (requires [x,y,z]), wall (south/east/north/west),
+  scatter, or anchor (requires depends_on). Never put
   type, family, position or rotation inside params. Ids are unique and dependencies acyclic.
 - Preserve hard area, environment, name, counts and params. Do not copy example dimensions.
+- Use the matching family, not a stand-in primitive with a familiar ID. A bed or кровать is family "bed".
+  Do not split built-in parts (such as a bed's headboard, frame or bedding) into separate scene nodes.
+  Single-size / one-person / односпальная means a 0.9 m wide bed unless the user gives a width.
 - Emit a parametric plan; ShapeForge checks physical fit and placement. Do not
   estimate packing, clearances or collisions in the answer, or refuse on that basis.
 - Return {"refusal":"specific reason"} only for an unsupported family or an
   explicit contradiction in the request. Correct an incomplete draft instead of refusing it.
 
-Example request: A single chair 48cm wide and 51cm deep, seat 46cm above the ground.
-{"name":"chair","environment":"room","nodes":[
-  {"id":"chair","family":"chair","params":{"width":0.48,"depth":0.51,"seat_height":0.46},
+Example request: A one-person bed with a wooden headboard and blue bedding.
+{"name":"single-bed","environment":"room","nodes":[
+  {"id":"bed","family":"bed","params":{"width":0.9},
    "role":"furniture","count":1,"depends_on":[],"placement":{"mode":"floor"}}]}
 
 Example request: A 4m by 3m room with a table 1m wide, 80cm deep, 74cm tall, and two chairs around it.
@@ -590,8 +603,8 @@ def _compact_catalog() -> str:
     for name, cls in sorted(REGISTRY.items()):
         params = [
             param_name
-            for param_name, _spec, _default in cls.params()
-            if param_name not in {"name", "position", "rotation"}
+            for param_name, spec, _default in cls.params()
+            if spec.kind not in {"material", "mesh", "profile"} and param_name not in {"name", "position", "rotation"}
         ]
         description = cls.description().split(". ")[0][:60]
         line = f"{name} [{getattr(cls, 'category', 'Misc')}]: {', '.join(params)}"
@@ -626,7 +639,10 @@ def _repair_prompt(last_error: str, constraints: dict[str, Any]) -> str:
     if summary:
         lines.append("Hard constraints: " + json.dumps(summary, ensure_ascii=False, default=str))
     lines.append("Return the full corrected JSON plan, including all required families and dimensions.")
-    lines.append("Do not refuse because of a missing or invalid field in the previous answer. Fix the field.")
+    lines.append(
+        "Do not repeat the invalid plan. If the invalid parameter was not requested or constrained, "
+        "delete it to use the family default. Otherwise preserve the requirement and fix its representation."
+    )
     return "\n".join(lines)
 
 
@@ -977,8 +993,25 @@ def _finalize_plan(
     nodes = _copy_plan_nodes(nodes)
     data["nodes"] = nodes
     groups = _index_nodes(nodes)
+    if mode == "llm":
+        # A geometry plan cannot preempt material choice or opt-in mesh detail.
+        # Explicit caller parameters are merged below.
+        for family, members in groups.items():
+            if (structure := REGISTRY.get(family)) is not None:
+                fields = [name for name, spec, _ in structure.params() if spec.kind in {"material", "mesh", "profile"}]
+                for member in members:
+                    if isinstance(params := member.get("params"), dict):
+                        for name in fields:
+                            params.pop(name, None)
 
     required = set(constraint_params) | set(constraint_counts)
+    if mode == "llm":
+        name = prompt.strip(" \t\r\n.!?").casefold()
+        requested_family = name if name in REGISTRY else next(
+            (key for key, aliases in _FAMILY_ALIASES.items() if key in REGISTRY and name in aliases), None,
+        )
+        if requested_family is not None:
+            required.add(requested_family)
     missing = sorted(required - set(groups))
     if missing:
         if mode == "deterministic":
@@ -1074,7 +1107,7 @@ class GenerativePlanner:
             if trace is not None:
                 trace["attempts"] = attempt
             assert self.llm_client is not None
-            response = await self.llm_client.chat_with_functions(messages, [], None)
+            response = await trace_completion(self.llm_client, f"Planning attempt {attempt}", messages)
             if isinstance(response, dict):
                 _set_response_model(trace, response)
             raw = ""
@@ -1430,6 +1463,150 @@ def _coerce_scene(value: SceneSpec | dict[str, Any]) -> SceneSpec:
     return SceneSpec.from_dict(payload)
 
 
+# ─── Headboard detail ───────────────────────────────────────────────────────
+
+
+_HEADBOARD_PROMPT = """Model just the requested bed headboard as a closed low-poly triangle mesh.
+Return only JSON with exactly part:"headboard", vertices:[[x,y,z],...], faces:[[i,j,k],...].
+Use [0,1] coordinates. X=0 is the left edge, X=1 the right edge, so a peak on
+the left third must have X <= 0.333. Y is thickness (front=0, back=1); Z is height.
+Follow any requested normalized positions exactly. Keep all six extrema 0 and 1 so the overall bed
+dimensions do not change. The full unit square at z=0 remains flat and attaches to the frame.
+Use at most 64 vertices and 124 triangles. Face indices are zero-based, with consistent outward
+winding; every edge has two incident triangles, no self-intersections or disconnected pieces.
+The user JSON contains an example topology with a symmetrical crown. For a different silhouette,
+change the coordinates to match the requested shape. If keeping its topology, move matching
+front and back vertices together and keep the front and back caps triangulated. You may instead
+design your own topology. Do not copy the example shape if it differs from the request.
+Do not modify other bed parts, invent paths or emit code. If impossible, return {"refusal":"reason"}."""
+
+_PROFILE_PROMPT = """Design only the bed headboard outline as a simple polygon.
+Return JSON with exactly part:"headboard", outline:[[x,z],...], thickness, bevel.
+In normalized coordinates X=0 is left, X=1 is right, Z=0 is the frame, Z=1 is the top.
+Begin with [0,0],[1,0] in that order. Then follow the right side, the upper edge from
+right to left, and the left side. End before repeating [0,0]; the polygon closes implicitly.
+Use 3 to 32 points in [0,1], with no crossing or touching of nonadjacent edges.
+The mounting edge must remain complete, and at least one profile point must reach Z=1.
+Thickness and bevel are numbers in meters. Respect max_thickness_m. Use a small bevel
+(e.g. 0.002) unless the request specifies otherwise; it must be smaller than half the thickness.
+Draw the requested silhouette, not the example: a sloping top should have visibly different
+shoulder heights, and an arch should peak between the sides. Do not emit vertices in 3D,
+indices, paths or code. If impossible, return {"refusal":"reason"}."""
+_HEADBOARD_SCOPE = """
+First check whether the user requests a change to the headboard's shape.
+If they only name the headboard or request its material, color or finish (for example
+"дубовое изголовье" / "oak headboard"), return exactly {"use_default":true}.
+Do not invent a silhouette from a material. A separate stage applies materials.
+If the user requests a shape, return the requested geometry, or refuse if impossible.
+Never return use_default to recover from an invalid geometry response."""
+_MAX_HEADBOARD_RESPONSE = 16_384
+
+
+def _headboard_example() -> dict[str, Any]:
+    outline = [(0, 0), (1, 0), (1, 0.58), (0.8, 0.85), (0.5, 1), (0.2, 0.85), (0, 0.58)]
+    n = len(outline)
+    faces = [(0, i, i + 1) for i in range(1, n - 1)]
+    faces.extend((n, n + i + 1, n + i) for i in range(1, n - 1))
+    for i in range(n):
+        j = (i + 1) % n
+        faces.extend(((j, i, i + n), (j, i + n, j + n)))
+    return {"part": "headboard", "vertices": [(x, y, z) for y in (0, 1) for x, z in outline], "faces": faces}
+
+
+async def detail_headboards(
+    plan_spec: dict[str, Any], llm_client: LLMClient | None, trace: dict[str, Any], *, mode: str,
+) -> PlanDAG:
+    plan = _coerce_plan(plan_spec)
+    trace.update(mode=mode, attempts=0, validation_errors=[], parts=[])
+    param = f"headboard_{mode}"
+    parse = ProfileSpec.from_dict if mode == "profile" else MeshSpec.from_dict
+    other_param = "headboard_mesh" if mode == "profile" else "headboard_profile"
+    beds = [node for node in plan.nodes if node.family == "bed"]
+    if not beds:
+        raise GenerativeError(f"--headboard {mode} requires at least one bed")
+    for node in beds:
+        if node.params.get(other_param) is not None:
+            raise GenerativeError(f"bed {node.id!r}: {other_param} conflicts with --headboard {mode}")
+        existing = node.params.get(param)
+        detail: MeshSpec | ProfileSpec | None = None
+        if existing is not None:
+            detail = parse(existing)
+            source = "explicit"
+        else:
+            if llm_client is None:
+                raise GenerativeError(f"--headboard {mode} requires an LLM or an explicit {param}")
+            source = "llm"
+            request: dict[str, Any] = {"prompt": plan.prompt, "node": node.id, "label": node.label}
+            panel = None
+            if mode == "profile":
+                panel = Bed(**node.params)
+                request["max_thickness_m"] = panel.headboard_pocket
+                request["width_m"] = panel.width
+                request["height_m"] = panel.height - panel.frame_height
+                request["example_profile"] = {
+                    "part": "headboard",
+                    "outline": [[0, 0], [1, 0], [1, 0.6], [0.8, 0.85], [0.5, 1], [0.2, 0.85], [0, 0.6]],
+                    "thickness": min(0.045, panel.headboard_pocket), "bevel": min(0.002, panel.headboard_pocket / 8),
+                }
+            else:
+                request["example_mesh"] = _headboard_example()
+            messages: list[dict[str, Any]] = [
+                {
+                    "role": "system",
+                    "content": (_PROFILE_PROMPT if mode == "profile" else _HEADBOARD_PROMPT) + _HEADBOARD_SCOPE,
+                },
+                {"role": "user", "content": json.dumps(request, ensure_ascii=False)},
+            ]
+            for attempt in (1, 2, 3):
+                trace["attempts"] += 1
+                response = await trace_completion(llm_client, f"{node.id} headboard attempt {attempt}", messages)
+                _set_response_model(trace, response)
+                raw = None
+                try:
+                    raw = _response_message(response).get("content")
+                    if not isinstance(raw, str):
+                        raise GenerativeError(f"headboard {mode} response must be JSON text")
+                    if len(raw) > _MAX_HEADBOARD_RESPONSE or len(raw.encode("utf-8")) > _MAX_HEADBOARD_RESPONSE:
+                        raise GenerativeError(f"headboard {mode} response exceeds {_MAX_HEADBOARD_RESPONSE} bytes")
+                    payload = _extract_json(raw)
+                    if set(payload) == {"use_default"} and payload["use_default"] is True:
+                        if attempt == 1:
+                            break
+                        raise GenerativeError("cannot replace rejected geometry with the standard headboard")
+                    if (reason := _refusal_reason(payload)) is not None:
+                        raise _ModelRefusal(f"headboard {mode} refused for {node.id!r}: {reason}")
+                    detail = parse(payload)
+                    if panel is not None and isinstance(detail, ProfileSpec):
+                        detail.validate_panel(panel.width, panel.height - panel.frame_height, panel.headboard_pocket)
+                except _ModelRefusal:
+                    raise
+                except (ValueError, GenerativeError) as exc:
+                    _record_trace_error(trace, exc)
+                    if attempt == 3:
+                        raise GenerativeError(
+                            f"headboard {mode} failed for {node.id!r} after {attempt} attempts: {_concise_error(exc)}"
+                        ) from exc
+                    del messages[2:]
+                    if isinstance(raw, str) and len(raw) <= 4096:
+                        messages.append({"role": "assistant", "content": raw})
+                    messages.append({
+                        "role": "user", "content": f"Invalid {mode}: {_concise_error(exc)}. Return the corrected JSON.",
+                    })
+                    continue
+                break
+        if detail is None:
+            trace["parts"].append({"node": node.id, "part": "headboard", "source": "standard"})
+            continue
+        node.params[param] = detail.to_dict()
+        part: dict[str, Any] = {"node": node.id, "part": detail.part, "source": source}
+        if isinstance(detail, MeshSpec):
+            part.update(vertex_count=len(detail.vertices), face_count=len(detail.faces))
+        else:
+            part.update(point_count=len(detail.outline), thickness=detail.thickness, bevel=detail.bevel)
+        trace["parts"].append(part)
+    return plan
+
+
 # ─── Modeler ────────────────────────────────────────────────────────────────
 
 
@@ -1531,6 +1708,183 @@ class GenerativeModeler:
             environment=plan.environment,
             metadata={"prompt": plan.prompt},
         )
+
+
+# ─── Material selection ────────────────────────────────────────────────────
+
+
+_MATERIAL_PROMPT = """Select surface materials only; do not design or change geometry.
+Use only the exact node IDs, roles and preset IDs supplied by the user JSON.
+Return {"assignments":[{"node":"node ID","role":"role","preset":"preset ID","color":"#RRGGBB"}]}.
+Omit color unless a color was requested. If the preset is not that color, supply the requested sRGB hex color.
+Color overrides are only for untextured presets.
+Only assign surfaces with a material, finish, or color requested in the original prompt.
+Leave unspecified surfaces and locked roles alone. Return {"assignments":[]} if none need changes.
+Table roles: top is the tabletop; legs are its supports. A material for the entire table applies to both.
+Bed roles: headboard (изголовье) is independent of base (frame and legs).
+Duvet means blanket or одеяло; use the fabric preset for it. fabric alone is blue-gray, not red or any other color.
+Example: a red blanket on the bed node uses {"node":"bed","role":"duvet","preset":"fabric","color":"#b02a37"}.
+The base role on other objects covers surfaces without their own named role.
+Natural oak, oak wood, дуб or дубовый require oak_oiled_v1 without a color override.
+Do not approximate oak with wood plus a brown color. Use black_powder_coat_v1 for opaque black metal.
+If an unlocked requested material or part cannot be represented, return {"refusal":"specific reason"}.
+Do not silently approximate an unsupported finish, invent presets, or emit paths, textures or shader settings."""
+
+
+def _material_slots(family: str) -> dict[str, str]:
+    if family == "table":
+        return {"top": "top_material", "legs": "leg_material"}
+    return {
+        "base" if field == "material" else field.removesuffix("_material"): field
+        for field, spec, _ in REGISTRY[family].params()
+        if spec.kind == "material"
+    }
+
+
+def _material_choices(
+    payload: dict[str, Any], slots: dict[tuple[str, str], str],
+) -> dict[tuple[str, str], tuple[str, str | None]]:
+    if set(payload) == {"refusal"}:
+        raise _ModelRefusal(f"unsupported material request: {_refusal_reason(payload)}")
+    if set(payload) != {"assignments"} or not isinstance(payload["assignments"], list):
+        raise GenerativeError("expected a JSON object with an assignments array or a refusal")
+    choices: dict[tuple[str, str], tuple[str, str | None]] = {}
+    required = {"node", "role", "preset"}
+    for item in payload["assignments"]:
+        if not isinstance(item, dict) or set(item) not in (required, required | {"color"}):
+            raise GenerativeError("each material assignment must have node, role, preset and optionally color")
+        node, role, preset = (item[key] for key in ("node", "role", "preset"))
+        if not isinstance(node, str) or not isinstance(role, str) or (node, role) not in slots:
+            candidates = [node_id for node_id, slot in slots if slot == role]
+            hint = f"; use one of these node IDs for this role: {', '.join(candidates)}" if candidates else ""
+            raise GenerativeError(f"unknown material target {node!r}/{role!r}{hint}")
+        if not isinstance(preset, str) or preset not in PRESETS:
+            raise GenerativeError(f"unknown material preset {preset!r} for {node!r}/{role!r}")
+        # An empty optional color means the preset's native color, just like omission or null.
+        color = item.get("color")
+        if color == "":
+            color = None
+        if color is not None:
+            if not isinstance(color, str) or re.fullmatch(r"#[a-fA-F0-9]{6}", color) is None:
+                raise GenerativeError(f"material color for {node!r}/{role!r} must be #RRGGBB")
+            if PRESETS[preset].texture_set is not None:
+                raise GenerativeError(f"cannot override color of textured preset {preset!r} for {node!r}/{role!r}")
+        target = (node, role)
+        if target in choices:
+            raise GenerativeError(f"duplicate material assignment for {node!r}/{role!r}")
+        choices[target] = preset, color
+    return choices
+
+
+async def select_scene_materials(
+    scene_spec: dict[str, Any],
+    plan_spec: dict[str, Any],
+    llm_client: LLMClient | None,
+    trace: dict[str, Any],
+) -> SceneSpec:
+    """Resolve only material parameters, once per plan node, after instantiation."""
+    plan, scene = _coerce_plan(plan_spec), _coerce_scene(scene_spec)
+    objects: dict[str, list[SceneObject]] = defaultdict(list)
+    for obj in scene.objects:
+        objects[obj.group_id].append(obj)
+
+    slots: dict[tuple[str, str], str] = {}
+    locked: set[tuple[str, str]] = set()
+    targets = []
+    for node in plan.nodes:
+        if node.id not in objects:
+            continue
+        roles = _material_slots(node.family)
+        for role, param in roles.items():
+            target = (node.id, role)
+            slots[target] = param
+            if node.family == "table":
+                explicit = node.params.get(param) is not None or "material" in node.params
+            else:
+                explicit = param in node.params
+            if explicit:
+                locked.add(target)
+        targets.append({
+            "node": node.id, "family": node.family, "label": node.label,
+            "roles": list(roles), "locked": [role for role in roles if (node.id, role) in locked],
+        })
+
+    trace.update(mode="explicit" if locked else "defaults", attempts=0, validation_errors=[])
+    choices: dict[tuple[str, str], tuple[str, str | None]] = {}
+    if llm_client is not None and (len(locked) != len(slots) or any(not item["roles"] for item in targets)):
+        trace["mode"] = "llm"
+        request = {
+            "prompt": plan.prompt, "targets": targets,
+            "presets": {
+                name: {
+                    "oak_oiled_v1": "natural oiled oak with real wood grain",
+                    "black_powder_coat_v1": "opaque satin black powder-coated metal",
+                    "oak": "flat oak color without wood grain",
+                    "fabric": "matte blue-gray textile; accepts a requested color override",
+                }.get(name, name)
+                for name in PRESETS
+            },
+        }
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _MATERIAL_PROMPT},
+            {"role": "user", "content": json.dumps(request, ensure_ascii=False)},
+        ]
+        for attempt in (1, 2):
+            trace["attempts"] = attempt
+            response = await trace_completion(llm_client, f"Materials attempt {attempt}", messages)
+            _set_response_model(trace, response)
+            raw = None
+            try:
+                raw = _response_message(response).get("content")
+                if not isinstance(raw, str):
+                    raise GenerativeError("material response must contain JSON text")
+                choices = _material_choices(_extract_json(raw), slots)
+            except _ModelRefusal:
+                raise
+            except GenerativeError as exc:
+                _record_trace_error(trace, exc)
+                if attempt == 2:
+                    raise GenerativeError(f"material selection failed: {_concise_error(exc)}") from exc
+                if isinstance(raw, str) and len(raw) <= 4096:
+                    messages.append({"role": "assistant", "content": raw})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        f"Invalid answer: {_concise_error(exc)}. "
+                        "Use only declared targets, presets and optional color. "
+                        'If the requested finish cannot be represented, return {"refusal":"specific reason"}. '
+                        "Otherwise return corrected assignments. Return JSON only."
+                    ),
+                })
+                continue
+            break
+
+    assignments = []
+    for (node_id, role), param in slots.items():
+        target = (node_id, role)
+        group = objects[node_id]
+        selected = choices.get(target) if target not in locked else None
+        if selected is not None:
+            preset, color = selected
+            value: Any = preset
+            if color is not None:
+                rgba = ColorConverter.hex_to_linear_rgba(color, alpha=PRESETS[preset].color[3])
+                value = {"preset": preset, "color": list(rgba)}
+            for obj in group:
+                obj.params[param] = value
+        params = group[0].params
+        effective = params[param]
+        if effective is None and (group[0].family == "table" or (group[0].family == "bed" and role == "headboard")):
+            effective = params["material"]
+        assignment = {
+            "node": node_id, "role": role, "preset": selected[0] if selected is not None else effective,
+            "source": "model" if selected is not None else "explicit" if target in locked else "default",
+        }
+        if selected is not None and selected[1] is not None:
+            assignment["color"] = selected[1]
+        assignments.append(assignment)
+    trace["assignments"] = assignments
+    return scene
 
 
 # ─── Layout ─────────────────────────────────────────────────────────────────
@@ -2415,6 +2769,7 @@ class RenderResult:
     camera: dict[str, Any] = field(default_factory=dict)
     lighting: dict[str, Any] = field(default_factory=dict)
     settings: dict[str, Any] = field(default_factory=dict)
+    glb_limitations: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2425,6 +2780,7 @@ class RenderResult:
             "camera": dict(self.camera),
             "lighting": dict(self.lighting),
             "settings": dict(self.settings),
+            "glb_limitations": list(self.glb_limitations),
         }
 
 
@@ -2585,7 +2941,7 @@ class GenerativeRenderer:
         blend_path = attempt_path / "scene.blend"
         try:
             await daemon.call("render", {"output_path": str(render_path), "settings": render_settings})
-            await daemon.call("export", {"path": str(glb_path), "format": "GLB"})
+            glb_export = await daemon.call("export", {"path": str(glb_path), "format": "GLB"})
             await daemon.call("export", {"path": str(blend_path), "format": "BLEND"})
         except Exception as exc:
             raise GenerativeRenderError(
@@ -2607,6 +2963,7 @@ class GenerativeRenderer:
             camera=camera,
             lighting=lighting,
             settings=render_settings,
+            glb_limitations=glb_export.get("limitations", []),
         )
 
 

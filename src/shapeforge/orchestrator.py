@@ -18,6 +18,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from shapeforge.assembly_agent import design_assembly_part, generate_assembly_part, plan_assembly
 from shapeforge.assets import AssetDatabase, default_asset_database
 from shapeforge.blender.client import BlenderDaemonClient
 from shapeforge.function_schemas import get_schemas_by_category
@@ -27,11 +28,14 @@ from shapeforge.generative import (
     GenerativePlanner,
     GenerativeRenderer,
     SceneLayout,
+    detail_headboards,
+    select_scene_materials,
 )
 from shapeforge.kitbash import AssetRetriever, KitbashError, SceneComposer, SceneValidator
 from shapeforge.llm_clients import LLMClient, LLMError
 from shapeforge.session import SessionStore
 from shapeforge.tool_validation import ToolValidationError, validate_arguments
+from shapeforge.tracing import observation
 from shapeforge.types import (
     ExecutionContext,
     ExecutionPlan,
@@ -368,7 +372,12 @@ class GenerativeAgent(ToolAgent):
         self.layout = SceneLayout()
         self.renderer = GenerativeRenderer(daemon_client)
         self.register_function("planner_plan", self._planner_plan)
+        self.register_function("assembly_plan", self._assembly_plan)
+        self.register_function("assembly_part_design", self._assembly_part_design)
+        self.register_function("assembly_part_geometry", self._assembly_part_geometry)
+        self.register_function("headboard_detail", self._headboard_detail)
         self.register_function("parametric_modeler_instantiate", self._parametric_modeler_instantiate)
+        self.register_function("materials_select", self._materials_select)
         self.register_function("layout_arrange", self._layout_arrange)
         self.register_function("render_scene", self._render_scene)
 
@@ -386,6 +395,36 @@ class GenerativeAgent(ToolAgent):
             "environment": plan.environment,
         }
 
+    async def _assembly_plan(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        prompt = context.user_prompt.strip()
+        if not prompt:
+            raise GenerativeError("prompt is required")
+        return {"assembly_plan": await plan_assembly(self.llm_client, prompt)}
+
+    async def _assembly_part_design(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        planner = context.get_artifact(params["planner"])
+        part_id = params["part"]
+        brief = await design_assembly_part(self.llm_client, planner["assembly_plan"], part_id)
+        return {"part_id": part_id, "brief": brief}
+
+    async def _assembly_part_geometry(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        planner = context.get_artifact(params["planner"])
+        part_id = params["part"]
+        trace: dict[str, Any] = {}
+        context.metadata.setdefault("geometry", {})[part_id] = trace
+        try:
+            mesh = await generate_assembly_part(self.llm_client, planner["assembly_plan"], part_id, trace)
+        except (GenerativeError, LLMError) as exc:
+            trace["error"] = str(exc)
+            raise
+        return {"part_id": part_id, "geometry": mesh}
+
+    async def _headboard_detail(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        trace: dict[str, Any] = {}
+        context.metadata["geometry"] = trace
+        plan = await detail_headboards(params["plan"], self.llm_client, trace, mode=params["mode"])
+        return {"plan": plan.to_dict()}
+
     async def _parametric_modeler_instantiate(
         self, params: dict[str, Any], context: ExecutionContext
     ) -> dict[str, Any]:
@@ -397,6 +436,14 @@ class GenerativeAgent(ToolAgent):
             "scene_spec": scene.to_dict(),
             "object_count": len(scene.objects),
         }
+
+    async def _materials_select(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        trace: dict[str, Any] = {}
+        context.metadata["materials"] = trace
+        planning = context.metadata.get("planning", {})
+        client = self.llm_client if planning.get("mode") == "llm" else None
+        scene = await select_scene_materials(params["scene_spec"], params["plan"], client, trace)
+        return {"scene_spec": scene.to_dict()}
 
     async def _layout_arrange(
         self, params: dict[str, Any], context: ExecutionContext
@@ -442,8 +489,9 @@ class GenerativeAgent(ToolAgent):
         return """You are the Generative Agent. You handle text-to-parametric design:
 1. Planner: Create a validated PlanDAG from the prompt and constraints
 2. Parametric Modeler: Instantiate registry families and compute their bounds
-3. Layout: Place objects on the floor, against walls, around anchors, or by scattering
-4. Render: Build the scene in Blender, frame a camera, render and export GLB/BLEND"""
+3. Materials: Select validated presets for object surfaces without changing geometry
+4. Layout: Place objects on the floor, against walls, around anchors, or by scattering
+5. Render: Build the scene in Blender, frame a camera, render and export GLB/BLEND"""
 
     def get_function_schemas(self) -> list[dict[str, Any]]:
         return get_schemas_by_category("generative")
@@ -736,6 +784,13 @@ class Orchestrator:
             plan.steps = self._plan_reconstruction(prompt, session_id, context)
         elif branch == PipelineBranch.GENERATIVE:
             plan.steps = self._plan_generative(prompt, session_id, context)
+        elif branch == PipelineBranch.ASSEMBLY:
+            plan.steps = [PipelineStep(
+                id=f"{session_id}_planner",
+                name="Assembly Planning",
+                agent="generative",
+                function="assembly_plan",
+            )]
         elif branch == PipelineBranch.KITBASH:
             plan.steps = self._plan_kitbash(prompt, session_id, context)
         elif branch in (PipelineBranch.SDF, PipelineBranch.GEOMETRY_NODES, PipelineBranch.CODE_SANDBOX):
@@ -830,6 +885,7 @@ class Orchestrator:
         context = context or {}
         planner_id = f"{session_id}_planner"
         modeler_id = f"{session_id}_modeler"
+        materials_id = f"{session_id}_materials"
         layout_id = f"{session_id}_layout"
         render_id = f"{session_id}_render"
 
@@ -847,15 +903,39 @@ class Orchestrator:
                 function="planner_plan",
                 params={"prompt": prompt, "constraints": context.get("constraints") or {}},
             ),
+        ]
+        plan_id = planner_id
+        if (detail_mode := context.get("headboard")) in {"mesh", "profile"}:
+            plan_id = f"{session_id}_geometry"
+            steps.append(PipelineStep(
+                id=plan_id,
+                name="Geometry Detail",
+                agent="generative",
+                function="headboard_detail",
+                params={"plan": f"{{{{{planner_id}.plan}}}}", "mode": detail_mode},
+                depends_on=[planner_id],
+            ))
+        steps.extend([
             PipelineStep(
                 id=modeler_id,
                 name="Parametric Instantiation",
                 agent="generative",
                 function="parametric_modeler_instantiate",
-                params={"plan": f"{{{{{planner_id}.plan}}}}"},
-                depends_on=[planner_id],
+                params={"plan": f"{{{{{plan_id}.plan}}}}"},
+                depends_on=[plan_id],
             ),
-        ]
+            PipelineStep(
+                id=materials_id,
+                name="Material Selection",
+                agent="generative",
+                function="materials_select",
+                params={
+                    "plan": f"{{{{{plan_id}.plan}}}}",
+                    "scene_spec": f"{{{{{modeler_id}.scene_spec}}}}",
+                },
+                depends_on=[plan_id, modeler_id],
+            ),
+        ])
         if context.get("plan_only"):
             return steps
         steps.extend([
@@ -865,10 +945,10 @@ class Orchestrator:
                 agent="generative",
                 function="layout_arrange",
                 params={
-                    "scene_spec": f"{{{{{modeler_id}.scene_spec}}}}",
+                    "scene_spec": f"{{{{{materials_id}.scene_spec}}}}",
                     "rules": context.get("layout_rules") or {},
                 },
-                depends_on=[modeler_id],
+                depends_on=[materials_id],
             ),
             PipelineStep(
                 id=render_id,
@@ -983,8 +1063,12 @@ class Orchestrator:
         )
 
         completed: set[str] = set()
+        settled = 0
+        assembly_geometry = (
+            plan.branch == PipelineBranch.ASSEMBLY and context.variables.get("assembly_stage") == "geometry"
+        )
 
-        while len(completed) < len(plan.steps):
+        while settled < len(plan.steps):
             ready_steps = plan.get_ready_steps(completed)
             if not ready_steps:
                 # Check for failed steps
@@ -996,18 +1080,41 @@ class Orchestrator:
             # Execute ready steps (could be parallelized)
             for step in ready_steps:
                 await self._execute_step(step, context)
+                settled += 1
                 if step.status == StepStatus.COMPLETED:
                     completed.add(step.id)
                     context.set_artifact(step.id, step.result)
+                    if plan.branch == PipelineBranch.ASSEMBLY and step.function == "assembly_plan":
+                        plan.steps.extend(
+                            PipelineStep(
+                                id=f"{plan.session_id}_part_{part['id']}",
+                                name=f"Part {'Geometry' if assembly_geometry else 'Design'}: {part['id']}",
+                                agent="generative",
+                                function="assembly_part_geometry" if assembly_geometry else "assembly_part_design",
+                                params={"planner": step.id, "part": part["id"]},
+                                depends_on=[step.id],
+                            )
+                            for part in step.result["assembly_plan"]["parts"]
+                        )
                 elif step.status == StepStatus.FAILED:
-                    completed.add(step.id)
+                    context.metadata.setdefault("failed_step", step.name)
+                    context.metadata.setdefault("error", step.error)
+                    if assembly_geometry and step.function == "assembly_part_geometry":
+                        continue
                     for pending in plan.steps:
                         if pending.status == StepStatus.PENDING:
                             pending.status = StepStatus.SKIPPED
-                    context.metadata["failed_step"] = step.name
-                    context.metadata["error"] = step.error
-                    return context
+                    return self._finish_plan(plan, context)
 
+        return self._finish_plan(plan, context)
+
+    def _finish_plan(self, plan: ExecutionPlan, context: ExecutionContext) -> ExecutionContext:
+        if plan.branch == PipelineBranch.ASSEMBLY:
+            context.metadata["steps"] = [
+                {"id": step.id, "name": step.name, "depends_on": step.depends_on, "status": step.status.value}
+                for step in plan.steps
+            ]
+            self.session_store.save_plan(plan)
         return context
 
     async def _execute_step(self, step: PipelineStep, context: ExecutionContext) -> None:
@@ -1025,8 +1132,11 @@ class Orchestrator:
         try:
             # Resolve parameter references from context
             resolved_params = self._resolve_params(step.params, context)
-            step.result = await agent.execute(step.function, resolved_params, context)
-            step.status = StepStatus.COMPLETED
+            with observation(step.name, resolved_params) as span:
+                step.result = await agent.execute(step.function, resolved_params, context)
+                if span is not None:
+                    span.update(output=step.result)
+                step.status = StepStatus.COMPLETED
         except Exception as e:
             if step.agent == "generative" and isinstance(e, (GenerativeError, LLMError)):
                 logger.info("Step %s refused: %s", step.name, e)

@@ -12,6 +12,7 @@ class PipelineBranch(Enum):
     """Pipeline branches the orchestrator can route to."""
     RECONSTRUCTION = "reconstruction"
     GENERATIVE = "generative"
+    ASSEMBLY = "assembly"
     KITBASH = "kitbash"
     SDF = "sdf"
     GEOMETRY_NODES = "geometry_nodes"

@@ -1,0 +1,111 @@
+{
+  "type": "plan",
+  "session_id": "625a2617",
+  "user_prompt": "a table with four chairs in a 5x4 room",
+  "branch": "generative",
+  "steps": [
+    {
+      "id": "625a2617_planner",
+      "name": "Execution Planning",
+      "agent": "generative",
+      "function": "planner_plan",
+      "params": {
+        "prompt": "a table with four chairs in a 5x4 room",
+        "constraints": {}
+      },
+      "depends_on": [],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "625a2617_modeler",
+      "name": "Parametric Instantiation",
+      "agent": "generative",
+      "function": "parametric_modeler_instantiate",
+      "params": {
+        "plan": "{{625a2617_planner.plan}}"
+      },
+      "depends_on": [
+        "625a2617_planner"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "625a2617_layout",
+      "name": "Layout Arrangement",
+      "agent": "generative",
+      "function": "layout_arrange",
+      "params": {
+        "scene_spec": "{{625a2617_modeler.scene_spec}}",
+        "rules": {}
+      },
+      "depends_on": [
+        "625a2617_modeler"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "625a2617_render",
+      "name": "Render & Export",
+      "agent": "generative",
+      "function": "render_scene",
+      "params": {
+        "scene_spec": "{{625a2617_layout.scene_spec}}",
+        "settings": {
+          "render": {
+            "engine": "CYCLES",
+            "resolution_x": 320,
+            "resolution_y": 240,
+            "samples": 2,
+            "denoise": false
+          }
+        },
+        "output_dir": "out/generative/20261208-115623"
+      },
+      "depends_on": [
+        "625a2617_layout"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-08T11:56:23.333668",
+  "metadata": {
+    "planning": {
+      "mode": "deterministic",
+      "provider": null,
+      "requested_model": null,
+      "attempts": 0,
+      "validation_errors": [],
+      "reason": "--deterministic requested"
+    },
+    "constraints": {},
+    "layout_rules": {},
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 320,
+        "resolution_y": 240,
+        "samples": 2,
+        "denoise": false
+      }
+    },
+    "output_dir": "out/generative/20261208-115623",
+    "plan_only": false,
+    "blender_executable": null
+  }
+}

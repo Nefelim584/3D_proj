@@ -1,0 +1,82 @@
+{
+  "type": "plan",
+  "session_id": "fc8f5b65",
+  "user_prompt": "oak desk",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "fc8f5b65_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "completed",
+      "result": {
+        "assembly_plan": {
+          "name": "desk",
+          "size_m": [
+            1.2,
+            0.6,
+            0.75
+          ],
+          "root": "top_1",
+          "parts": [
+            {
+              "id": "top",
+              "purpose": "work surface",
+              "size_m": [
+                1.2,
+                0.6,
+                0.04
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": []
+            }
+          ],
+          "instances": [
+            {
+              "id": "top_1",
+              "part": "top"
+            }
+          ],
+          "joints": []
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T12:54:08.572965",
+      "completed_at": "2026-12-11T12:54:08.573253"
+    },
+    {
+      "id": "fc8f5b65_part_top",
+      "name": "Part Design: top",
+      "agent": "generative",
+      "function": "assembly_part_design",
+      "params": {
+        "planner": "fc8f5b65_planner",
+        "part": "top"
+      },
+      "depends_on": [
+        "fc8f5b65_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "top",
+        "brief": {
+          "part": "top",
+          "construction": "flat slab",
+          "features": [
+            "square edge"
+          ],
+          "anchors": {}
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T12:54:08.573267",
+      "completed_at": "2026-12-11T12:54:08.573780"
+    }
+  ],
+  "created_at": "2026-12-11T12:54:08.571453",
+  "metadata": {}
+}

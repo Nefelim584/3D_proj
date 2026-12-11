@@ -1,0 +1,74 @@
+{
+  "type": "plan",
+  "session_id": "70ffd475",
+  "user_prompt": "A one-piece turned wooden peg, exactly 6 cm wide, 6 cm deep and 10 cm high. It is rotationally symmetric about the vertical axis, with a 6 cm diameter at the bottom, tapering to a 3 cm diameter at the top. Flat ends.",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "70ffd475_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "completed",
+      "result": {
+        "assembly_plan": {
+          "name": "wooden_peg",
+          "size_m": [
+            0.06,
+            0.06,
+            0.1
+          ],
+          "root": "peg",
+          "instances": [
+            {
+              "id": "peg",
+              "part": "peg"
+            }
+          ],
+          "parts": [
+            {
+              "id": "peg",
+              "purpose": "A single turned wooden peg with a 6 cm diameter base tapering to a 3 cm diameter top, featuring flat ends and rotational symmetry.",
+              "size_m": [
+                0.06,
+                0.06,
+                0.1
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": []
+            }
+          ],
+          "joints": []
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T14:28:38.930627",
+      "completed_at": "2026-12-11T14:28:47.913409"
+    },
+    {
+      "id": "70ffd475_part_peg",
+      "name": "Part Geometry: peg",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "70ffd475_planner",
+        "part": "peg"
+      },
+      "depends_on": [
+        "70ffd475_planner"
+      ],
+      "status": "failed",
+      "result": null,
+      "error": "part 'peg' failed after 3 attempts: mesh extents do not reach X=0 (minimum is 0.47)",
+      "started_at": "2026-12-11T14:28:47.913505",
+      "completed_at": "2026-12-11T14:29:00.253693"
+    }
+  ],
+  "created_at": "2026-12-11T14:28:38.928374",
+  "metadata": {
+    "assembly_stage": "geometry"
+  }
+}

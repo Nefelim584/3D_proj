@@ -148,6 +148,19 @@ def test_planner_repairs_invalid_llm_plan() -> None:
     assert [node.id for node in plan.nodes] == ["table"]
 
 
+@pytest.mark.parametrize("prompt", ["Кровать", "кровать", "Bed"])
+def test_single_family_prompt_cannot_be_substituted_by_a_box(prompt: str) -> None:
+    primitive = '{"nodes":[{"id":"bed","family":"box","params":{"width":1.6,"depth":2.1,"height":0.45}}]}'
+    bed = '{"nodes":[{"id":"bed","family":"bed"}]}'
+    llm = FakeLLM([primitive, bed])
+    trace: dict[str, Any] = {}
+    plan = asyncio.run(GenerativePlanner(llm_client=llm).plan(prompt, trace=trace))
+    assert [node.family for node in plan.nodes] == ["bed"]
+    assert trace["attempts"] == 2
+    assert "missing required family 'bed'" in trace["validation_errors"][0]
+    assert [node.family for node in GenerativePlanner().deterministic_plan(prompt).nodes] == ["bed"]
+
+
 def test_planner_rejects_unknown_families_and_bad_params() -> None:
     planner = GenerativePlanner()
     with pytest.raises(PlanValidationError, match="could not identify"):
@@ -879,6 +892,7 @@ def test_orchestrator_runs_generative_dag_end_to_end(tmp_path: Path, monkeypatch
     assert [step.function for step in plan.steps] == [
         "planner_plan",
         "parametric_modeler_instantiate",
+        "materials_select",
         "layout_arrange",
         "render_scene",
     ]
@@ -888,7 +902,7 @@ def test_orchestrator_runs_generative_dag_end_to_end(tmp_path: Path, monkeypatch
     assert Path(render_artifact["render_path"]).is_file()
     assert Path(render_artifact["glb_path"]).is_file()
     assert Path(render_artifact["blend_path"]).is_file()
-    layout_artifact = context.get_artifact(plan.steps[2].id)
+    layout_artifact = context.get_artifact(plan.steps[-2].id)
     assert layout_artifact["warnings"] == []
     assert context.branch == PipelineBranch.GENERATIVE
 

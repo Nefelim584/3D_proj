@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from .color import ColorConverter
+
 RGBA = tuple[float, float, float, float]
 
 
@@ -15,6 +17,7 @@ class Material:
     roughness: float = 0.5
     metallic: float = 0.0
     transmission: float = 0.0
+    texture_set: str | None = None
 
     @property
     def is_transparent(self) -> bool:
@@ -31,11 +34,16 @@ def hex_to_rgba(value: str) -> RGBA:
     return tuple(channels)  # type: ignore[return-value]
 
 
+# Bundled texture-set IDs are immutable; use a new ID when their maps change.
+OAK_TEXTURE_SET = "oak_veneer_01"
+
+
 PRESETS: dict[str, Material] = {
     m.name: m
     for m in [
         Material("wood", hex_to_rgba("#a0703c"), roughness=0.6),
         Material("oak", hex_to_rgba("#c49a6c"), roughness=0.55),
+        Material("oak_oiled_v1", hex_to_rgba("#c49a6c"), roughness=0.45, texture_set=OAK_TEXTURE_SET),
         Material("walnut", hex_to_rgba("#5a3a22"), roughness=0.5),
         Material("plaster", hex_to_rgba("#eeebe4"), roughness=0.9),
         Material("white", hex_to_rgba("#f5f5f5"), roughness=0.4),
@@ -45,6 +53,7 @@ PRESETS: dict[str, Material] = {
         Material("tile", hex_to_rgba("#d8d4cc"), roughness=0.2),
         Material("metal", hex_to_rgba("#b8b8bc"), roughness=0.3, metallic=1.0),
         Material("steel", hex_to_rgba("#7d8085"), roughness=0.35, metallic=1.0),
+        Material("black_powder_coat_v1", ColorConverter.hex_to_linear_rgba("#292929"), roughness=0.46),
         Material("glass", (0.85, 0.93, 1.0, 0.25), roughness=0.02, transmission=1.0),
         Material("fabric", hex_to_rgba("#566b8a"), roughness=1.0),
         Material("grass", hex_to_rgba("#4f7a35"), roughness=1.0),
@@ -66,7 +75,7 @@ def resolve_material(value: Any) -> Material | None:
         raise ValueError(f"Unknown material {value!r}; presets: {', '.join(PRESETS)}")
     if isinstance(value, dict):
         data = dict(value)
-        base = PRESETS.get(data.pop("preset", ""), None)
+        base = PRESETS.get(data.pop("preset", ""))
         color = data.pop("color", None)
         if isinstance(color, str):
             color = hex_to_rgba(color)
@@ -78,8 +87,11 @@ def resolve_material(value: Any) -> Material | None:
             "roughness": data.pop("roughness", base.roughness if base else Material.roughness),
             "metallic": data.pop("metallic", base.metallic if base else Material.metallic),
             "transmission": data.pop("transmission", base.transmission if base else 0.0),
+            "texture_set": data.pop("texture_set", base.texture_set if base else None),
         }
         if data:
             raise ValueError(f"Unknown material keys: {', '.join(data)}")
+        if fields["texture_set"] not in (None, OAK_TEXTURE_SET):
+            raise ValueError(f"Unknown texture set {fields['texture_set']!r}")
         return Material(**fields)
     raise ValueError(f"Cannot interpret material {value!r}")

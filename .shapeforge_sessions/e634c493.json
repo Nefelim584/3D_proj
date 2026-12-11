@@ -1,0 +1,25 @@
+{
+  "type": "plan",
+  "session_id": "e634c493",
+  "user_prompt": "A single solid right tetrahedron, one indivisible part, exactly four triangular faces. The vertices are (0,0,0), (1,0,0), (0,1,0), (0,0,1) in its normalized local box. Its width, depth and height are 0.1 m.",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "e634c493_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "failed",
+      "result": null,
+      "error": "invalid assembly plan: instances: Field required; parts.0.size_m: Field required; parts.0.up: Field required",
+      "started_at": "2026-12-11T14:28:29.637614",
+      "completed_at": "2026-12-11T14:28:36.369008"
+    }
+  ],
+  "created_at": "2026-12-11T14:28:29.636125",
+  "metadata": {
+    "assembly_stage": "geometry"
+  }
+}

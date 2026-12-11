@@ -30,6 +30,29 @@ def test_create_openai_compatible_clients():
         create_llm_client("openai", model="gpt-4o")
 
 
+def test_openai_compatible_sends_fixed_sampling_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload: dict[str, Any] = {}
+
+    async def post(_client: httpx.AsyncClient, path: str, *, json: dict[str, Any]) -> httpx.Response:
+        assert path == "/chat/completions"
+        payload.update(json)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+
+    async def request() -> None:
+        options = {"temperature": 0.0, "seed": 42, "max_tokens": 1200,
+                   "chat_template_kwargs": {"enable_thinking": False}}
+        client = OpenAICompatibleClient("http://127.0.0.1:8080/v1", model="m", completion_options=options)
+        try:
+            await client.chat_with_functions([{"role": "user", "content": "draw a profile"}], [])
+        finally:
+            await client.aclose()
+        assert payload == {**options, "model": "m", "messages": [{"role": "user", "content": "draw a profile"}]}
+
+    asyncio.run(request())
+
+
 def test_openai_compatible_connection_error_identifies_model_without_credentials(monkeypatch):
     async def request():
         client = create_llm_client("local", base_url="http://user:token@127.0.0.1:1234/v1", model="local-model")

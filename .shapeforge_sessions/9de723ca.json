@@ -1,0 +1,148 @@
+{
+  "type": "plan",
+  "session_id": "9de723ca",
+  "user_prompt": "\u041e\u0434\u043d\u043e\u0441\u043f\u0430\u043b\u044c\u043d\u0430\u044f \u043a\u0440\u043e\u0432\u0430\u0442\u044c \u0441 \u0434\u0443\u0431\u043e\u0432\u044b\u043c \u0438\u0437\u0433\u043e\u043b\u043e\u0432\u044c\u0435\u043c \u0438 \u043a\u0440\u0430\u0441\u043d\u044b\u043c \u043e\u0434\u0435\u044f\u043b\u043e\u043c",
+  "branch": "generative",
+  "steps": [
+    {
+      "id": "9de723ca_planner",
+      "name": "Execution Planning",
+      "agent": "generative",
+      "function": "planner_plan",
+      "params": {
+        "prompt": "\u041e\u0434\u043d\u043e\u0441\u043f\u0430\u043b\u044c\u043d\u0430\u044f \u043a\u0440\u043e\u0432\u0430\u0442\u044c \u0441 \u0434\u0443\u0431\u043e\u0432\u044b\u043c \u0438\u0437\u0433\u043e\u043b\u043e\u0432\u044c\u0435\u043c \u0438 \u043a\u0440\u0430\u0441\u043d\u044b\u043c \u043e\u0434\u0435\u044f\u043b\u043e\u043c",
+        "constraints": {}
+      },
+      "depends_on": [],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "9de723ca_geometry",
+      "name": "Geometry Detail",
+      "agent": "generative",
+      "function": "headboard_detail",
+      "params": {
+        "plan": "{{9de723ca_planner.plan}}",
+        "mode": "mesh"
+      },
+      "depends_on": [
+        "9de723ca_planner"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "9de723ca_modeler",
+      "name": "Parametric Instantiation",
+      "agent": "generative",
+      "function": "parametric_modeler_instantiate",
+      "params": {
+        "plan": "{{9de723ca_geometry.plan}}"
+      },
+      "depends_on": [
+        "9de723ca_geometry"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "9de723ca_materials",
+      "name": "Material Selection",
+      "agent": "generative",
+      "function": "materials_select",
+      "params": {
+        "plan": "{{9de723ca_geometry.plan}}",
+        "scene_spec": "{{9de723ca_modeler.scene_spec}}"
+      },
+      "depends_on": [
+        "9de723ca_geometry",
+        "9de723ca_modeler"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "9de723ca_layout",
+      "name": "Layout Arrangement",
+      "agent": "generative",
+      "function": "layout_arrange",
+      "params": {
+        "scene_spec": "{{9de723ca_materials.scene_spec}}",
+        "rules": {}
+      },
+      "depends_on": [
+        "9de723ca_materials"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "9de723ca_render",
+      "name": "Render & Export",
+      "agent": "generative",
+      "function": "render_scene",
+      "params": {
+        "scene_spec": "{{9de723ca_layout.scene_spec}}",
+        "settings": {
+          "render": {
+            "engine": "CYCLES",
+            "resolution_x": 640,
+            "resolution_y": 480,
+            "samples": 8,
+            "denoise": true
+          }
+        },
+        "output_dir": "/Users/nefelim584/PycharmProjects/3Dmodelling/out/bed-material-final/x1"
+      },
+      "depends_on": [
+        "9de723ca_layout"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-11T12:21:58.982718",
+  "metadata": {
+    "planning": {
+      "mode": "llm",
+      "provider": "llamacpp",
+      "requested_model": "/Users/nefelim584/models/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf",
+      "attempts": 0,
+      "validation_errors": []
+    },
+    "constraints": {},
+    "layout_rules": {},
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 640,
+        "resolution_y": 480,
+        "samples": 8,
+        "denoise": true
+      }
+    },
+    "output_dir": "/Users/nefelim584/PycharmProjects/3Dmodelling/out/bed-material-final/x1",
+    "plan_only": false,
+    "headboard": "mesh",
+    "blender_executable": null
+  }
+}

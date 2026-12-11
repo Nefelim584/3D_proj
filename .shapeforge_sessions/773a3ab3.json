@@ -1,0 +1,334 @@
+{
+  "type": "plan",
+  "session_id": "773a3ab3",
+  "user_prompt": "One oak bed with a scalloped headboard. In normalized [X,Z], the top edge follows these points in order: [0,0.5], [0.125,0.8], [0.25,0.56], [0.375,0.72], [0.5,1], [0.625,0.72], [0.75,0.56], [0.875,0.8], [1,0.5]. The three crests and both dips must all be visible. Keep the full bottom edge [0,0] to [1,0]. The panel is 0.06 m thick.",
+  "branch": "generative",
+  "steps": [
+    {
+      "id": "773a3ab3_planner",
+      "name": "Execution Planning",
+      "agent": "generative",
+      "function": "planner_plan",
+      "params": {
+        "prompt": "One oak bed with a scalloped headboard. In normalized [X,Z], the top edge follows these points in order: [0,0.5], [0.125,0.8], [0.25,0.56], [0.375,0.72], [0.5,1], [0.625,0.72], [0.75,0.56], [0.875,0.8], [1,0.5]. The three crests and both dips must all be visible. Keep the full bottom edge [0,0] to [1,0]. The panel is 0.06 m thick.",
+        "constraints": {
+          "name": "generative_scene",
+          "environment": "room",
+          "area": null,
+          "nodes": [
+            {
+              "id": "bed",
+              "family": "bed",
+              "params": {
+                "width": 1.6,
+                "depth": 2.1,
+                "height": 1.1,
+                "frame_height": 0.3,
+                "material": "oak_oiled_v1",
+                "headboard_profile": {
+                  "part": "headboard",
+                  "outline": [
+                    [
+                      0.0,
+                      0.0
+                    ],
+                    [
+                      1.0,
+                      0.0
+                    ],
+                    [
+                      1.0,
+                      0.5
+                    ],
+                    [
+                      0.875,
+                      0.8
+                    ],
+                    [
+                      0.75,
+                      0.56
+                    ],
+                    [
+                      0.625,
+                      0.72
+                    ],
+                    [
+                      0.5,
+                      1.0
+                    ],
+                    [
+                      0.375,
+                      0.72
+                    ],
+                    [
+                      0.25,
+                      0.56
+                    ],
+                    [
+                      0.125,
+                      0.8
+                    ],
+                    [
+                      0.0,
+                      0.5
+                    ]
+                  ],
+                  "thickness": 0.06,
+                  "bevel": 0.002
+                }
+              },
+              "role": "furniture",
+              "count": 1,
+              "depends_on": [],
+              "placement": {
+                "mode": "explicit",
+                "position": [
+                  0,
+                  0,
+                  0
+                ]
+              },
+              "label": ""
+            }
+          ]
+        }
+      },
+      "depends_on": [],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "773a3ab3_modeler",
+      "name": "Parametric Instantiation",
+      "agent": "generative",
+      "function": "parametric_modeler_instantiate",
+      "params": {
+        "plan": "{{773a3ab3_planner.plan}}"
+      },
+      "depends_on": [
+        "773a3ab3_planner"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "773a3ab3_materials",
+      "name": "Material Selection",
+      "agent": "generative",
+      "function": "materials_select",
+      "params": {
+        "plan": "{{773a3ab3_planner.plan}}",
+        "scene_spec": "{{773a3ab3_modeler.scene_spec}}"
+      },
+      "depends_on": [
+        "773a3ab3_planner",
+        "773a3ab3_modeler"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "773a3ab3_layout",
+      "name": "Layout Arrangement",
+      "agent": "generative",
+      "function": "layout_arrange",
+      "params": {
+        "scene_spec": "{{773a3ab3_materials.scene_spec}}",
+        "rules": {
+          "seed": 42
+        }
+      },
+      "depends_on": [
+        "773a3ab3_materials"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "773a3ab3_render",
+      "name": "Render & Export",
+      "agent": "generative",
+      "function": "render_scene",
+      "params": {
+        "scene_spec": "{{773a3ab3_layout.scene_spec}}",
+        "settings": {
+          "engine": "CYCLES",
+          "resolution_x": 640,
+          "resolution_y": 480,
+          "samples": 8,
+          "denoise": true,
+          "ground": false,
+          "camera": {
+            "location": [
+              2.446111680555876,
+              -5.435803734568612,
+              3.4309759793213646
+            ],
+            "rotation": [
+              64.20466720167519,
+              0.0,
+              24.227745317954174
+            ],
+            "focal_length": 50
+          },
+          "lighting": {
+            "rig": "THREE_POINT",
+            "params": {
+              "key_energy": 5,
+              "fill_energy": 2,
+              "rim_energy": 3
+            }
+          }
+        },
+        "output_dir": "/Users/nefelim584/PycharmProjects/3Dmodelling/out/x3-reference/scallop-profile"
+      },
+      "depends_on": [
+        "773a3ab3_layout"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-11T11:53:56.085328",
+  "metadata": {
+    "planning": {
+      "mode": "explicit",
+      "provider": null,
+      "requested_model": null,
+      "attempts": 0,
+      "validation_errors": [],
+      "reason": "rebuild from a saved specification"
+    },
+    "source_spec": "/Users/nefelim584/PycharmProjects/3Dmodelling/out/x3-reference/scallop-profile.json",
+    "output_dir": "/Users/nefelim584/PycharmProjects/3Dmodelling/out/x3-reference/scallop-profile",
+    "blender_executable": "/opt/homebrew/Caskroom/blender/5.3.0/.homebrew-command-wrappers/blender",
+    "constraints": {
+      "name": "generative_scene",
+      "environment": "room",
+      "area": null,
+      "nodes": [
+        {
+          "id": "bed",
+          "family": "bed",
+          "params": {
+            "width": 1.6,
+            "depth": 2.1,
+            "height": 1.1,
+            "frame_height": 0.3,
+            "material": "oak_oiled_v1",
+            "headboard_profile": {
+              "part": "headboard",
+              "outline": [
+                [
+                  0.0,
+                  0.0
+                ],
+                [
+                  1.0,
+                  0.0
+                ],
+                [
+                  1.0,
+                  0.5
+                ],
+                [
+                  0.875,
+                  0.8
+                ],
+                [
+                  0.75,
+                  0.56
+                ],
+                [
+                  0.625,
+                  0.72
+                ],
+                [
+                  0.5,
+                  1.0
+                ],
+                [
+                  0.375,
+                  0.72
+                ],
+                [
+                  0.25,
+                  0.56
+                ],
+                [
+                  0.125,
+                  0.8
+                ],
+                [
+                  0.0,
+                  0.5
+                ]
+              ],
+              "thickness": 0.06,
+              "bevel": 0.002
+            }
+          },
+          "role": "furniture",
+          "count": 1,
+          "depends_on": [],
+          "placement": {
+            "mode": "explicit",
+            "position": [
+              0,
+              0,
+              0
+            ]
+          },
+          "label": ""
+        }
+      ]
+    },
+    "layout_rules": {
+      "seed": 42
+    },
+    "render_settings": {
+      "engine": "CYCLES",
+      "resolution_x": 640,
+      "resolution_y": 480,
+      "samples": 8,
+      "denoise": true,
+      "ground": false,
+      "camera": {
+        "location": [
+          2.446111680555876,
+          -5.435803734568612,
+          3.4309759793213646
+        ],
+        "rotation": [
+          64.20466720167519,
+          0.0,
+          24.227745317954174
+        ],
+        "focal_length": 50
+      },
+      "lighting": {
+        "rig": "THREE_POINT",
+        "params": {
+          "key_energy": 5,
+          "fill_energy": 2,
+          "rim_energy": 3
+        }
+      }
+    }
+  }
+}

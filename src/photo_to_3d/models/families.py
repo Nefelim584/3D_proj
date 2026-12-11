@@ -55,7 +55,7 @@ def family_schema(family: str) -> dict[str, Any]:
     properties: dict[str, Any] = {}
     required: list[str] = []
     for name, spec, default in structure_cls.params():
-        if spec.kind == "material":
+        if spec.kind in {"material", "mesh", "profile"}:
             continue
         value_schema: dict[str, Any]
         if spec.kind in {"length", "number"}:
@@ -66,8 +66,6 @@ def family_schema(family: str) -> dict[str, Any]:
             value_schema = {"type": "boolean"}
         elif spec.kind == "choice":
             value_schema = {"type": "string", "enum": list(spec.options)}
-        elif spec.kind == "material":
-            value_schema = {"type": ["string", "object"]}
         elif spec.kind == "text":
             value_schema = {"type": "string"}
         elif spec.kind in {"vector", "rotation"}:

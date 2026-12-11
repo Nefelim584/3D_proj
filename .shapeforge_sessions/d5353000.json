@@ -1,0 +1,217 @@
+{
+  "type": "plan",
+  "session_id": "d5353000",
+  "user_prompt": "A dining table 1.2m wide, 70cm deep and 75cm tall",
+  "branch": "generative",
+  "steps": [
+    {
+      "id": "d5353000_planner",
+      "name": "Execution Planning",
+      "agent": "generative",
+      "function": "planner_plan",
+      "params": {
+        "prompt": "A dining table 1.2m wide, 70cm deep and 75cm tall",
+        "constraints": {
+          "name": "dining-table",
+          "environment": "room",
+          "area": null,
+          "nodes": [
+            {
+              "id": "dining-table",
+              "family": "table",
+              "params": {
+                "width": 1.2,
+                "depth": 0.7,
+                "height": 0.75,
+                "top_thickness": 0.04,
+                "leg_size": 0.06,
+                "leg_inset": 0.05,
+                "material": "oak",
+                "top_bevel": 0.002
+              },
+              "role": "furniture",
+              "count": 1,
+              "depends_on": [],
+              "placement": {
+                "mode": "floor"
+              },
+              "label": ""
+            }
+          ]
+        }
+      },
+      "depends_on": [],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "d5353000_modeler",
+      "name": "Parametric Instantiation",
+      "agent": "generative",
+      "function": "parametric_modeler_instantiate",
+      "params": {
+        "plan": "{{d5353000_planner.plan}}"
+      },
+      "depends_on": [
+        "d5353000_planner"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "d5353000_layout",
+      "name": "Layout Arrangement",
+      "agent": "generative",
+      "function": "layout_arrange",
+      "params": {
+        "scene_spec": "{{d5353000_modeler.scene_spec}}",
+        "rules": {
+          "seed": 0,
+          "margin": 0.3,
+          "clearance": 0.15
+        }
+      },
+      "depends_on": [
+        "d5353000_modeler"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "d5353000_render",
+      "name": "Render & Export",
+      "agent": "generative",
+      "function": "render_scene",
+      "params": {
+        "scene_spec": "{{d5353000_layout.scene_spec}}",
+        "settings": {
+          "camera": {
+            "location": [
+              0.63,
+              -0.66,
+              0.98
+            ],
+            "rotation": [
+              65.97895789144367,
+              0.0,
+              31.328692867804172
+            ],
+            "focal_length": 45
+          },
+          "ground": true,
+          "lighting": {
+            "rig": "THREE_POINT",
+            "params": {
+              "key_energy": 2.4,
+              "fill_energy": 600,
+              "rim_energy": 650
+            }
+          },
+          "render": {
+            "engine": "CYCLES",
+            "resolution_x": 640,
+            "resolution_y": 480,
+            "samples": 16,
+            "denoise": true
+          }
+        },
+        "output_dir": "out/m1-oak-ab/detail-flat"
+      },
+      "depends_on": [
+        "d5353000_layout"
+      ],
+      "status": "pending",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-10T18:47:13.606677",
+  "metadata": {
+    "planning": {
+      "mode": "explicit",
+      "provider": null,
+      "requested_model": null,
+      "attempts": 0,
+      "validation_errors": [],
+      "reason": "rebuild from a saved specification"
+    },
+    "source_spec": "out/m1-oak-ab/detail-flat.json",
+    "output_dir": "out/m1-oak-ab/detail-flat",
+    "blender_executable": null,
+    "constraints": {
+      "name": "dining-table",
+      "environment": "room",
+      "area": null,
+      "nodes": [
+        {
+          "id": "dining-table",
+          "family": "table",
+          "params": {
+            "width": 1.2,
+            "depth": 0.7,
+            "height": 0.75,
+            "top_thickness": 0.04,
+            "leg_size": 0.06,
+            "leg_inset": 0.05,
+            "material": "oak",
+            "top_bevel": 0.002
+          },
+          "role": "furniture",
+          "count": 1,
+          "depends_on": [],
+          "placement": {
+            "mode": "floor"
+          },
+          "label": ""
+        }
+      ]
+    },
+    "layout_rules": {
+      "seed": 0,
+      "margin": 0.3,
+      "clearance": 0.15
+    },
+    "render_settings": {
+      "camera": {
+        "location": [
+          0.63,
+          -0.66,
+          0.98
+        ],
+        "rotation": [
+          65.97895789144367,
+          0.0,
+          31.328692867804172
+        ],
+        "focal_length": 45
+      },
+      "ground": true,
+      "lighting": {
+        "rig": "THREE_POINT",
+        "params": {
+          "key_energy": 2.4,
+          "fill_energy": 600,
+          "rim_energy": 650
+        }
+      },
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 640,
+        "resolution_y": 480,
+        "samples": 16,
+        "denoise": true
+      }
+    }
+  }
+}

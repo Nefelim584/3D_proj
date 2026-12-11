@@ -39,10 +39,13 @@ class OpenAICompatibleClient(LLMClient):
         api_key: str = "local",
         model: str = "qwen2.5-coder:7b",
         timeout: float = 120.0,
+        *,
+        completion_options: dict[str, Any] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
+        self._completion_options = dict(completion_options or {})
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             headers={"Authorization": f"Bearer {api_key}"},
@@ -56,6 +59,7 @@ class OpenAICompatibleClient(LLMClient):
         function_call: str | dict[str, Any] | None = "auto",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
+            **self._completion_options,
             "model": self.model,
             "messages": messages,
         }
