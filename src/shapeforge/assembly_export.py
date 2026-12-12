@@ -15,11 +15,21 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from .assembly import AssemblyPlan
-from .assembly_budget import DIRECT_LIMIT, PROCEDURAL_LIMIT, check_triangle_budget
+from .assembly_budget import DIRECT_LIMIT, check_triangle_budget, procedural_limit
+from .assembly_glb import GlbError, measure_glb
+from .assembly_limits import (
+    ASSEMBLY_RENDER_ENGINES,
+    MAX_ASSEMBLY_COORDINATE_M,
+    check_artifact_size,
+    check_lighting_budget,
+    check_prompt_budget,
+    check_render_budget,
+)
 from .blender.client import BlenderDaemonClient
 from .generative import fit_camera
-from .mesh_spec import fit_solid_to_unit_box, validate_solid_mesh
+from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .part_materials import parse_part_material
+from .part_operations import validate_assembly_operations
 
 SCENE_SCHEMA_VERSION = 1
 ASSEMBLY_BLEND_FILENAME = "assembly.blend"
@@ -158,13 +168,17 @@ def parse_scene_document(
     if not isinstance(prompt, str) or not prompt:
         raise AssemblySceneError("scene.prompt must be a non-empty string")
     try:
+        check_prompt_budget(prompt)
+    except ValueError as exc:
+        raise AssemblySceneError(str(exc)) from None
+    try:
         plan = AssemblyPlan.model_validate(data.get("plan"))
     except Exception as exc:  # pydantic ValidationError is not imported here on purpose
         raise AssemblySceneError(f"scene.plan is invalid: {exc}") from None
 
     raw_parts = data.get("parts")
-    if not isinstance(raw_parts, list):
-        raise AssemblySceneError("scene.parts must be a list")
+    if not isinstance(raw_parts, list) or len(raw_parts) != len(plan.parts):
+        raise AssemblySceneError("scene.parts must contain exactly one entry per planned part")
     parts: dict[str, ScenePart] = {}
     declared = {part.id: part for part in plan.parts}
     for index, raw in enumerate(raw_parts):
@@ -190,8 +204,8 @@ def parse_scene_document(
         raise AssemblySceneError(str(exc)) from exc
 
     raw_instances = data.get("instances")
-    if not isinstance(raw_instances, list):
-        raise AssemblySceneError("scene.instances must be a list")
+    if not isinstance(raw_instances, list) or len(raw_instances) != len(plan.instances):
+        raise AssemblySceneError("scene.instances must contain exactly one entry per planned instance")
     instances: dict[str, SceneInstance] = {}
     declared_instances = {instance.id: instance.part for instance in plan.instances}
     for index, raw in enumerate(raw_instances):
@@ -225,8 +239,10 @@ def parse_scene_document(
         if abs((bounds_max[axis] - bounds_min[axis]) - size_m[axis]) > 1e-6:
             raise AssemblySceneError("scene size_m must match its bounds")
     raw_warnings = data.get("warnings", [])
-    if not isinstance(raw_warnings, list) or not all(isinstance(item, str) for item in raw_warnings):
-        raise AssemblySceneError("scene.warnings must be a list of strings")
+    if not isinstance(raw_warnings, list) or len(raw_warnings) > 128 or not all(
+        isinstance(item, str) and len(item) <= 400 for item in raw_warnings
+    ):
+        raise AssemblySceneError("scene.warnings must contain at most 128 short strings")
 
     merged = _merge_settings(settings if settings is not None else data.get("render_settings"))
     return AssemblyScene(
@@ -249,14 +265,14 @@ async def export_scene(
     daemon: Any = None,
 ) -> dict[str, Any]:
     """Build the scene in Blender, render a preview and export BLEND + baked GLB."""
-    output_dir = Path(output_dir)
+    output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     client = daemon or BlenderDaemonClient()
     if client.is_running:
         raise AssemblySceneError("refusing to clear an already-running Blender scene")
-    blend = (output_dir / ASSEMBLY_BLEND_FILENAME).resolve()
-    glb = (output_dir / ASSEMBLY_GLB_FILENAME).resolve()
-    render = (output_dir / ASSEMBLY_RENDER_FILENAME).resolve()
+    blend = output_dir / ASSEMBLY_BLEND_FILENAME
+    glb = output_dir / ASSEMBLY_GLB_FILENAME
+    render = output_dir / ASSEMBLY_RENDER_FILENAME
 
     with TemporaryDirectory(dir=output_dir, prefix=".assembly-") as directory:
         temporary = Path(directory)
@@ -269,7 +285,8 @@ async def export_scene(
         camera_config = dict(settings["camera"])
         lighting = dict(settings["lighting"])
         try:
-            await client.start_daemon(blender_executable=blender_executable)
+            await client.start_daemon(blender_executable=blender_executable, assembly_workspace=temporary)
+            worker = await client.call("health_check")
             await client.call("clear_scene")
             part_sizes = {part.id: part.size_m for part in scene.plan.parts}
             object_names = []
@@ -326,22 +343,32 @@ async def export_scene(
             await client.call("render", {
                 "output_path": str(render_candidate), "settings": render_settings,
             })
-            if not render_candidate.is_file() or render_candidate.stat().st_size == 0:
-                raise AssemblySceneError("Blender reported success but did not write the preview")
+            check_artifact_size(render_candidate, "preview")
             await client.call("export", {"path": str(blend_candidate), "format": "BLEND"})
-            if not blend_candidate.is_file() or blend_candidate.stat().st_size == 0:
-                raise AssemblySceneError("Blender reported success but did not write the .blend")
+            check_artifact_size(blend_candidate, "BLEND")
             await client.call(
                 "export_part_materials_glb",
                 {"path": str(glb_candidate), "objects": object_names},
             )
-            if not glb_candidate.is_file() or glb_candidate.stat().st_size == 0:
-                raise AssemblySceneError("Blender reported success but did not write the .glb")
+            check_artifact_size(glb_candidate, "GLB")
         finally:
             await client.stop_daemon()
         blend_candidate.replace(blend)
         glb_candidate.replace(glb)
         render_candidate.replace(render)
+        # Measure the file a user would open, not the in-memory scene: an
+        # exporter that drops or misplaces parts must fail here.
+        try:
+            exported = measure_glb(glb)
+        except GlbError as exc:
+            raise AssemblySceneError(f"exported GLB is unreadable: {exc}") from None
+        tolerance = 1e-3
+        declared = tuple(high - low for low, high in zip(scene.bounds_min, scene.bounds_max, strict=True))
+        if any(abs(a - b) > tolerance for a, b in zip(exported.size, declared, strict=True)):
+            raise AssemblySceneError(
+                f"exported GLB spans {[round(value, 6) for value in exported.size]} m, "
+                f"but the scene declares {[round(value, 6) for value in declared]} m"
+            )
 
     return {
         "blend": str(blend),
@@ -350,7 +377,10 @@ async def export_scene(
         "camera": camera,
         "lighting": lighting,
         "render_settings": render_settings,
+        "blender_version": worker.get("blender_version"),
+        "isolation": client.isolation_status,
         "objects": object_names,
+        "exported_glb": exported.to_dict(),
     }
 
 
@@ -375,13 +405,13 @@ def _merge_settings(value: object) -> dict[str, Any]:
     if ("location" in camera) != ("rotation" in camera):
         raise AssemblySceneError("camera must have both location and rotation or neither")
     _keys(lighting, "render_settings.lighting", {"rig", "params"})
-    _positive(render["resolution_x"], "render.resolution_x")
-    _positive(render["resolution_y"], "render.resolution_y")
-    samples = render["samples"]
-    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
-        raise AssemblySceneError("render.samples must be an integer of at least 1")
-    if not isinstance(render["engine"], str) or not render["engine"]:
-        raise AssemblySceneError("render.engine must be a non-empty string")
+    try:
+        check_render_budget(render["resolution_x"], render["resolution_y"], render["samples"])
+        check_lighting_budget(lighting["rig"], lighting["params"])
+    except ValueError as exc:
+        raise AssemblySceneError(str(exc)) from None
+    if not isinstance(render["engine"], str) or render["engine"].upper() not in ASSEMBLY_RENDER_ENGINES:
+        raise AssemblySceneError("render.engine is not an allowed assembly render engine")
     if not isinstance(render["denoise"], bool):
         raise AssemblySceneError("render.denoise must be true or false")
     focal = _positive(camera.get("focal_length", 50.0), "camera.focal_length")
@@ -390,9 +420,6 @@ def _merge_settings(value: object) -> dict[str, Any]:
     for key in ("location", "rotation"):
         if key in camera:
             _vec3(camera[key], f"camera.{key}")
-    if not isinstance(lighting.get("rig"), str) or not lighting["rig"]:
-        raise AssemblySceneError("lighting.rig must be a non-empty string")
-    _object(lighting.get("params", {}), "lighting.params")
     camera["focal_length"] = focal
     return {"render": render, "camera": camera, "lighting": lighting}
 
@@ -416,14 +443,29 @@ def _camera(scene: AssemblyScene, config: dict[str, Any], aspect: float) -> dict
 
 def _parse_geometry(value: object, part: Any, part_id: str) -> dict[str, Any]:
     geometry = _object(value, f"geometry for part {part_id!r}")
-    allowed = {"method", "vertices_m", "faces", "operations"}
+    # ``fit`` is optional because interpretation of ``vertices_m`` did not
+    # change: those metres remain the single source of truth. When recorded it
+    # is checked against the declared size, so a future mapping cannot be
+    # reintroduced silently or a stale artifact reinterpreted.
+    allowed = {"method", "vertices_m", "faces", "operations", "fit"}
     unexpected = set(geometry) - allowed
     if unexpected:
         raise AssemblySceneError(f"geometry for {part_id!r} has unexpected field(s): {', '.join(sorted(unexpected))}")
     method = geometry.get("method", "mesh")
     if method not in ("mesh", "procedural"):
         raise AssemblySceneError(f"geometry for {part_id!r} has an unknown method")
-    max_vertices, max_triangles = PROCEDURAL_LIMIT if method == "procedural" else DIRECT_LIMIT
+    operations = geometry.get("operations", [])
+    if not isinstance(operations, list):
+        raise AssemblySceneError(f"geometry for part {part_id!r} operations must be a list")
+    if method == "procedural":
+        try:
+            max_vertices, max_triangles = procedural_limit(validate_assembly_operations(operations))
+        except ValueError as exc:
+            raise AssemblySceneError(f"operations for part {part_id!r} are invalid: {exc}") from None
+    else:
+        if operations:
+            raise AssemblySceneError(f"mesh for part {part_id!r} cannot include operations")
+        max_vertices, max_triangles = DIRECT_LIMIT
     vertices = geometry.get("vertices_m")
     faces = geometry.get("faces")
     if not isinstance(vertices, list) or not isinstance(faces, list) or not vertices:
@@ -440,7 +482,10 @@ def _parse_geometry(value: object, part: Any, part_id: str) -> dict[str, Any]:
         if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
                    and math.isfinite(value) for value in coordinates):
             raise AssemblySceneError(f"geometry for part {part_id!r} has a non-finite coordinate")
-        extents.append(max(coordinates) - min(coordinates))
+        minimum = min(coordinates)
+        if abs(minimum) > 1e-6:
+            raise AssemblySceneError(f"geometry for part {part_id!r} must start at zero on {name}")
+        extents.append(max(coordinates) - minimum)
         if abs(extents[-1] - part.size_m[axis]) > 1e-6:
             raise AssemblySceneError(
                 f"geometry for part {part_id!r} spans {extents[-1]:.6f}m on {name}, "
@@ -450,17 +495,55 @@ def _parse_geometry(value: object, part: Any, part_id: str) -> dict[str, Any]:
         normalized, fitted_faces = fit_solid_to_unit_box(
             vertices, faces, max_vertices=max_vertices, max_triangles=max_triangles,
         )
-        validate_solid_mesh(normalized, fitted_faces, max_vertices=max_vertices, max_triangles=max_triangles)
+        vertices_unit, faces_unit = validate_solid_mesh(
+            normalized, fitted_faces, max_vertices=max_vertices, max_triangles=max_triangles,
+        )
+        validate_part_anchors(vertices_unit, faces_unit, [anchor.model_dump() for anchor in part.anchors])
     except ValueError as exc:
         raise AssemblySceneError(f"geometry for part {part_id!r} is invalid: {exc}") from None
     cleaned: dict[str, Any] = {"vertices_m": vertices, "faces": faces}
     if "method" in geometry:
         cleaned["method"] = method
     if "operations" in geometry:
-        if not isinstance(geometry["operations"], list):
-            raise AssemblySceneError(f"geometry for part {part_id!r} operations must be a list")
-        cleaned["operations"] = geometry["operations"]
+        cleaned["operations"] = operations
+    if "fit" in geometry:
+        cleaned["fit"] = _check_fit(geometry["fit"], part, part_id, extents)
     return cleaned
+
+
+def _check_fit(value: object, part: Any, part_id: str, extents: list[float]) -> dict[str, Any]:
+    """Validate a recorded authored-to-metre mapping against the actual mesh.
+
+    The record is evidence, not an instruction: ``vertices_m`` are already in
+    metres. A scale that would not reproduce them means the artifact and its
+    own provenance disagree, which is a corrupted artifact rather than an
+    alternative interpretation to honor.
+    """
+    fit = _object(value, f"fit for part {part_id!r}")
+    required = {"mode", "authored_extent", "scale"}
+    allowed = required | {"distorts_section"}
+    unexpected = set(fit) - allowed
+    if unexpected or required - set(fit):
+        raise AssemblySceneError(
+            f"fit for part {part_id!r} must contain exactly "
+            f"{', '.join(sorted(required))} and optionally distorts_section"
+        )
+    if "distorts_section" in fit and not isinstance(fit["distorts_section"], bool):
+        raise AssemblySceneError(f"fit.distorts_section for {part_id!r} must be true or false")
+    if fit["mode"] != "per_axis":
+        raise AssemblySceneError(f"fit for part {part_id!r} has an unknown mode")
+    authored = _vec3(fit["authored_extent"], f"fit.authored_extent for {part_id!r}")
+    scale = _vec3(fit["scale"], f"fit.scale for {part_id!r}")
+    for axis, name in enumerate(("X", "Y", "Z")):
+        if authored[axis] <= 0 or scale[axis] <= 0:
+            raise AssemblySceneError(f"fit for part {part_id!r} must be positive on {name}")
+        recorded = authored[axis] * scale[axis]
+        if abs(recorded - extents[axis]) > 1e-6:
+            raise AssemblySceneError(
+                f"fit for part {part_id!r} maps {authored[axis]:.6f} x {scale[axis]:.6f} = "
+                f"{recorded:.6f}m on {name}, but the mesh spans {extents[axis]:.6f}m"
+            )
+    return dict(fit)
 
 
 # --- strict helpers --------------------------------------------------------
@@ -488,8 +571,8 @@ def _vec3(value: object, what: str) -> Vec3:
     for component in value:
         if isinstance(component, bool) or not isinstance(component, (int, float)):
             raise AssemblySceneError(f"{what} must contain only numbers")
-        if not math.isfinite(component):
-            raise AssemblySceneError(f"{what} must be finite")
+        if not -MAX_ASSEMBLY_COORDINATE_M <= component <= MAX_ASSEMBLY_COORDINATE_M:
+            raise AssemblySceneError(f"{what} must contain finite values within ±{MAX_ASSEMBLY_COORDINATE_M:g}")
         result.append(float(component))
     return (result[0], result[1], result[2])
 

@@ -121,9 +121,11 @@ def test_export_scene_writes_placed_blend_glb_and_preview(tmp_path: Path) -> Non
     blend = Path(result["blend"])
     glb = Path(result["glb"])
     render = Path(result["render"])
-    assert blend.is_file() and blend.stat().st_size > 0
+    with blend.open("rb") as stream:
+        assert stream.read(7) == b"BLENDER"
     assert glb.is_file() and glb.stat().st_size > 0
     assert render.is_file() and render.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert result["isolation"]["mode"] == "assembly"
 
     document, _ = _glb_document(glb)
     nodes = {node["name"]: node for node in document["nodes"]}
