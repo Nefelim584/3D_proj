@@ -250,9 +250,13 @@ def pipe(inner_radius: float, outer_radius: float, height: float, segments: int 
 
 def lathe(profile: list[Vec2], segments: int = 32) -> Mesh:
     """Revolve a 2D profile around Z-axis to create a solid of revolution.
-    
+
     Profile should be a list of (radius, z) points from bottom to top.
     The profile should start at z=0 and radius >= 0.
+
+    A zero radius at either end closes that end at a single apex vertex, as a
+    cone tip does. Emitting one coincident vertex per segment there would make
+    the mesh non-manifold, so the apex is shared by all side triangles.
     """
     if len(profile) < 2:
         raise ValueError("profile needs at least 2 points")
@@ -260,45 +264,65 @@ def lathe(profile: list[Vec2], segments: int = 32) -> Mesh:
         raise ValueError("profile must start at z=0")
     if any(r < 0 for r, _ in profile):
         raise ValueError("profile radii must be non-negative")
-    
-    vertices = []
-    faces: list[tuple[int, ...]] = []
-    
-    # Generate vertices by revolving profile
+
+    count = len(profile)
+    bottom_apex = profile[0][0] == 0.0
+    top_apex = profile[-1][0] == 0.0
+    vertices: list[Vec3] = []
+    # ring[i][j] is the vertex of profile point j at segment i, or -1 at an apex.
+    ring: list[list[int]] = []
     for i in range(segments):
         theta = 2 * math.pi * i / segments
         cos_t = math.cos(theta)
         sin_t = math.sin(theta)
-        
-        for r, z in profile:
+        row = []
+        for j, (r, z) in enumerate(profile):
+            if (j == 0 and bottom_apex) or (j == count - 1 and top_apex):
+                row.append(-1)
+                continue
+            row.append(len(vertices))
             vertices.append((r * cos_t, r * sin_t, z))
-    
-    # Generate faces connecting profile segments
+        ring.append(row)
+
+    apex = {}
+    if bottom_apex:
+        apex[0] = len(vertices)
+        vertices.append((0.0, 0.0, profile[0][1]))
+    if top_apex:
+        apex[count - 1] = len(vertices)
+        vertices.append((0.0, 0.0, profile[-1][1]))
+
+    faces: list[tuple[int, ...]] = []
     for i in range(segments):
         i_next = (i + 1) % segments
-        for j in range(len(profile) - 1):
-            v1 = i * len(profile) + j
-            v2 = i_next * len(profile) + j
-            v3 = i_next * len(profile) + j + 1
-            v4 = i * len(profile) + j + 1
-            faces.append((v1, v2, v3, v4))
-    
-    # Cap bottom if first radius > 0
-    if profile[0][0] > 0:
+        for j in range(count - 1):
+            a0, a1 = ring[i][j], ring[i][j + 1]
+            b0, b1 = ring[i_next][j], ring[i_next][j + 1]
+            if a0 == -1 and a1 == -1:
+                continue
+            if a0 == -1:
+                # The lower ring collapses into the apex.
+                faces.append((apex[j], b1, a1))
+            elif a1 == -1:
+                faces.append((a0, b0, apex[j + 1]))
+            else:
+                faces.append((a0, b0, b1))
+                faces.append((a0, b1, a1))
+
+    if not bottom_apex:
         center_bottom = len(vertices)
-        vertices.append((0, 0, 0))
+        vertices.append((0.0, 0.0, profile[0][1]))
         for i in range(segments):
             i_next = (i + 1) % segments
-            faces.append((i_next * len(profile), i * len(profile), center_bottom))
-    
-    # Cap top if last radius > 0
-    if profile[-1][0] > 0:
+            faces.append((ring[i_next][0], ring[i][0], center_bottom))
+
+    if not top_apex:
         center_top = len(vertices)
-        vertices.append((0, 0, profile[-1][1]))
+        vertices.append((0.0, 0.0, profile[-1][1]))
         for i in range(segments):
             i_next = (i + 1) % segments
-            faces.append((i * len(profile) + len(profile) - 1, i_next * len(profile) + len(profile) - 1, center_top))
-    
+            faces.append((ring[i][-1], ring[i_next][-1], center_top))
+
     return Mesh(vertices, faces)
 
 
