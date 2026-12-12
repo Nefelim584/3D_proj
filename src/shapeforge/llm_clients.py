@@ -2,15 +2,69 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import math
 from abc import ABC, abstractmethod
 from typing import Any
 
 import httpx
 
+from .wire_json import decode_json_object
+
+logger = logging.getLogger(__name__)
+
+# The local llama.cpp launcher reserves this window for one slot. A pipeline
+# call spends roughly half of it on the request and half on the reply.
+LOCAL_LLAMA_CONTEXT_TOKENS = 30_000
+LOCAL_LLAMA_REPLY_TOKENS = 15_000
+
+# Completion envelopes stay far below this ceiling. Refuse anything larger while
+# it is still on the wire instead of buffering and parsing it.
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_ERASE_BYTES = 4096
+_SLOT_ERASE_TIMEOUT_SECONDS = 5.0
+# Ask for an unencoded body so a compressed payload cannot expand past the cap.
+_IDENTITY_ENCODING = {"accept-encoding": "identity"}
+
 
 class LLMError(RuntimeError):
     """The provider rejected a chat completion or returned malformed data."""
+
+
+class LLMSlotPoisonedError(LLMError):
+    """A managed llama.cpp slot is in an unknown state and must not be reused."""
+
+
+def _safe_location(base_url: str) -> str:
+    """Describe an endpoint without userinfo, paths or query secrets."""
+    url = httpx.URL(base_url)
+    return f"{url.host}:{url.port}" if url.port else url.host
+
+
+def _require_finite_timeout(timeout: float) -> None:
+    try:
+        usable = math.isfinite(float(timeout)) and float(timeout) > 0
+    except (TypeError, ValueError):
+        usable = False
+    if not usable:
+        raise ValueError("LLM clients require a finite positive completion timeout")
+
+
+async def _read_bounded(
+    response: httpx.Response, *, label: str, max_bytes: int = _MAX_RESPONSE_BYTES,
+) -> bytes:
+    """Read a body under a byte cap without trusting the remote content encoding."""
+    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in {"", "identity"}:
+        raise LLMError(f"Response from {label} used an unsupported content encoding")
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > max_bytes:
+            raise LLMError(f"Response from {label} exceeded {max_bytes} bytes")
+        body.extend(chunk)
+    return bytes(body)
 
 
 class LLMClient(ABC):
@@ -22,6 +76,8 @@ class LLMClient(ABC):
         messages: list[dict[str, Any]],
         functions: list[dict[str, Any]],
         function_call: str | dict[str, Any] | None = "auto",
+        *,
+        response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Return an OpenAI-shaped response containing ``choices[0].message``."""
 
@@ -41,53 +97,148 @@ class OpenAICompatibleClient(LLMClient):
         timeout: float = 120.0,
         *,
         completion_options: dict[str, Any] | None = None,
+        reset_context: bool = False,
+        supports_json_schema: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self._completion_options = dict(completion_options or {})
-        self._client = httpx.AsyncClient(
-            base_url=self.base_url,
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=timeout,
-        )
+        # Control endpoints sit at the server root, outside the /v1 API prefix.
+        self._root_url = self.base_url[:-3] if self.base_url.endswith("/v1") else self.base_url
+        # llama.cpp keeps the request in its slot after replying. Erase it so
+        # the next call starts from an empty context instead of reusing space.
+        self._reset_context = reset_context
+        # Only llama.cpp constrains decoding with a supplied JSON Schema.
+        self.supports_json_schema = supports_json_schema
+        # One managed slot, one caller: the lock spans request and confirmed erase.
+        self._slot = asyncio.Lock()
+        self._poisoned: str | None = None
+        _require_finite_timeout(timeout)
+        self._deadline = float(timeout)
+        client_options: dict[str, Any] = {
+            "base_url": self.base_url,
+            "headers": {"Authorization": f"Bearer {api_key}"},
+            "timeout": timeout,
+        }
+        if reset_context:
+            # The managed launcher owns a loopback server; proxy environment
+            # variables must never reroute it.
+            client_options["trust_env"] = False
+        self._client = httpx.AsyncClient(**client_options)
 
     async def chat_with_functions(
         self,
         messages: list[dict[str, Any]],
         functions: list[dict[str, Any]],
         function_call: str | dict[str, Any] | None = "auto",
+        *,
+        response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             **self._completion_options,
             "model": self.model,
             "messages": messages,
         }
+        if response_format is not None:
+            # Per-call grammar; other calls keep the configured JSON mode.
+            payload["response_format"] = response_format
         if functions:
             payload["tools"] = [
                 {"type": "function", "function": function} for function in functions
             ]
             if function_call is not None:
                 payload["tool_choice"] = function_call
+        if self._reset_context:
+            return await self._managed_completion(payload)
+        try:
+            async with asyncio.timeout(self._deadline):
+                return await self._completion(payload)
+        except TimeoutError:
+            raise LLMError(f"Timed out calling model {self.model!r}") from None
 
+    async def _completion(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST one completion and decode a bounded JSON object."""
+        label = f"model {self.model!r}"
+        location = _safe_location(self.base_url)
         try:
-            response = await self._client.post("/chat/completions", json=payload)
+            async with self._client.stream(
+                "POST", "/chat/completions", json=payload, headers=_IDENTITY_ENCODING,
+            ) as response:
+                if response.status_code >= 400:
+                    # Never echo the remote body: it may contain prompts or secrets.
+                    raise LLMError(f"HTTP {response.status_code} from {label}")
+                raw = await _read_bounded(response, label=label)
         except httpx.TimeoutException as exc:
-            raise LLMError(f"Timed out calling model {self.model!r}") from exc
+            raise LLMError(f"Timed out calling {label}") from exc
         except httpx.RequestError as exc:
-            host = self._client.base_url.host
-            port = self._client.base_url.port
-            location = f"{host}:{port}" if port else host
-            raise LLMError(f"Request to model {self.model!r} at {location} failed: {type(exc).__name__}") from exc
-        if response.status_code >= 400:
-            raise LLMError(f"HTTP {response.status_code}: {response.text[:1000]}")
+            raise LLMError(
+                f"Request to {label} at {location} failed: {type(exc).__name__}"
+            ) from exc
         try:
-            data = response.json()
-        except json.JSONDecodeError as exc:
-            raise LLMError(f"Provider returned non-JSON response: {response.text[:500]}") from exc
-        if not isinstance(data, dict) or not data.get("choices"):
-            raise LLMError(f"Provider returned no choices: {data!r}")
+            data = decode_json_object(raw, max_bytes=_MAX_RESPONSE_BYTES)
+        except ValueError as exc:
+            raise LLMError(f"Response from {label} was not a usable JSON object: {exc}") from exc
+        if not data.get("choices"):
+            raise LLMError(f"Provider returned no choices for {label}")
         return data
+
+    async def _managed_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Serialise request and erase on the single managed slot, failing closed."""
+        self._raise_if_poisoned()
+        async with self._slot:
+            self._raise_if_poisoned()
+            try:
+                async with asyncio.timeout(self._deadline):
+                    data = await self._completion(payload)
+                    await self._erase_slot()
+            except asyncio.CancelledError:
+                self._poison("the completion call was cancelled")
+                raise
+            except TimeoutError as exc:
+                self._poison("the completion deadline expired")
+                raise LLMError(f"Timed out calling model {self.model!r}") from exc
+            except Exception as exc:
+                self._poison(f"a completion call failed ({type(exc).__name__})")
+                raise
+            return data
+
+    async def _erase_slot(self) -> None:
+        label = "managed llama.cpp slot"
+        try:
+            async with asyncio.timeout(_SLOT_ERASE_TIMEOUT_SECONDS), self._client.stream(
+                "POST",
+                f"{self._root_url}/slots/0",
+                params={"action": "erase"},
+                content=b"",
+                headers=_IDENTITY_ENCODING,
+                timeout=_SLOT_ERASE_TIMEOUT_SECONDS,
+            ) as response:
+                if response.status_code != 200:
+                    raise LLMError(f"Failed to erase {label} after a reply: HTTP {response.status_code}")
+                raw = await _read_bounded(response, label=label, max_bytes=_MAX_ERASE_BYTES)
+                confirmation = decode_json_object(raw, max_bytes=_MAX_ERASE_BYTES)
+        except asyncio.CancelledError:
+            raise
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
+            raise LLMError(f"Failed to erase {label} after a reply: {type(exc).__name__}") from exc
+        slot = confirmation.get("id_slot")
+        erased = confirmation.get("n_erased")
+        if type(slot) is not int or slot != 0 or type(erased) is not int or erased < 0:
+            raise LLMError(f"Failed to erase {label} after a reply: invalid confirmation")
+
+    def _raise_if_poisoned(self) -> None:
+        if self._poisoned is None:
+            return
+        raise LLMSlotPoisonedError(
+            f"Managed llama.cpp slot at {_safe_location(self.base_url)} is poisoned after "
+            f"{self._poisoned}; restart the model server before another request"
+        )
+
+    def _poison(self, reason: str) -> None:
+        if self._poisoned is None:
+            self._poisoned = reason
+            logger.error("Managed llama.cpp slot is poisoned: %s", reason)
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -106,6 +257,8 @@ class GeminiClient(LLMClient):
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
+        _require_finite_timeout(timeout)
+        self._deadline = float(timeout)
         self._client = httpx.AsyncClient(timeout=timeout)
 
     async def chat_with_functions(
@@ -113,19 +266,35 @@ class GeminiClient(LLMClient):
         messages: list[dict[str, Any]],
         functions: list[dict[str, Any]],
         function_call: str | dict[str, Any] | None = "auto",
+        *,
+        response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload = self.build_payload(messages, functions, function_call)
-        response = await self._client.post(
-            f"{self.base_url}/models/{self.model}:generateContent",
-            params={"key": self.api_key},
-            json=payload,
-        )
-        if response.status_code >= 400:
-            raise LLMError(f"Gemini HTTP {response.status_code}: {response.text[:1000]}")
+        if response_format is not None:
+            # Gemini has no strict grammar; keep JSON mode and note the schema.
+            logger.warning("Gemini ignores the per-call JSON Schema; the reply is validated locally")
+        label = f"Gemini model {self.model!r}"
+        location = _safe_location(self.base_url)
         try:
-            data = response.json()
-        except json.JSONDecodeError as exc:
-            raise LLMError(f"Gemini returned non-JSON response: {response.text[:500]}") from exc
+            async with asyncio.timeout(self._deadline), self._client.stream(
+                "POST",
+                f"{self.base_url}/models/{self.model}:generateContent",
+                json=payload,
+                headers={**_IDENTITY_ENCODING, "x-goog-api-key": self.api_key},
+            ) as response:
+                if response.status_code >= 400:
+                    raise LLMError(f"HTTP {response.status_code} from {label}")
+                raw = await _read_bounded(response, label=label)
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            raise LLMError(f"Timed out calling {label}") from exc
+        except httpx.RequestError as exc:
+            raise LLMError(
+                f"Request to {label} at {location} failed: {type(exc).__name__}"
+            ) from exc
+        try:
+            data = decode_json_object(raw, max_bytes=_MAX_RESPONSE_BYTES)
+        except ValueError as exc:
+            raise LLMError(f"Response from {label} was not a usable JSON object: {exc}") from exc
         return self.normalize_response(data)
 
     @classmethod
@@ -190,7 +359,7 @@ class GeminiClient(LLMClient):
         """Convert Gemini candidates into an OpenAI-shaped assistant message."""
         candidates = data.get("candidates") or []
         if not candidates:
-            raise LLMError(f"Gemini returned no candidates: {data!r}")
+            raise LLMError("Gemini returned no candidates")
         parts = candidates[0].get("content", {}).get("parts", [])
         text_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []

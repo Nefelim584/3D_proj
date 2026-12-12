@@ -57,11 +57,14 @@ def test_resume_preserves_completed_refusal_and_requests_only_missing_design(
     profile = {"part": "headboard", "outline": [[0, 0], [1, 0], [1, 0.6], [0, 1]], "thickness": 0.06, "bevel": 0.002}
     reply = {"choices": [{"message": {"content": json.dumps(profile)}}]}
 
-    async def post(_client: httpx.AsyncClient, _path: str, *, json: dict) -> httpx.Response:
-        payloads.append(json)
+    async def handle(request: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(request.content))
         return httpx.Response(200, json=reply)
 
-    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(handle)),
+    )
     rows = asyncio.run(_design(tmp_path, [{"id": "bed", "prompt": "One bed"}], "http://127.0.0.1:8080/v1", "m"))
     assert len(payloads) == 1
     assert rows[1] == row
