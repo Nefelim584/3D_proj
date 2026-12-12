@@ -246,8 +246,11 @@ authoring.
 ### Text → 3D with a local model
 
 Run `make t3d` from the repository root with `llm`, `uv`, and Blender available.
-It starts the local `llm -s -Q4u` preset on an available loopback port with an
-8192-token context, prompts for a scene description, and runs generation.
+It starts the local `llm -s -Q4u` preset on an available loopback port with a
+30,000-token context in a single slot, prompts for a scene description, and
+runs generation. Each assembly call may spend up to 15,000 tokens on the reply;
+the previous request is erased from the slot before the next call, so calls do
+not share space in the window.
 On success it prints the directory containing `render.png`, `scene.blend`,
 and `scene.glb`. Outputs and `llm.log` are under `out/t3d/`. The command stops
 the server it started when it exits.
@@ -277,13 +280,16 @@ A finish-only request such as “oak headboard and red duvet” can keep the
 standard headboard in either mode. Describe a silhouette to ask for custom
 geometry. Invalid custom geometry does not fall back to the standard part.
 
-For local input/output tracing, start the self-hosted Langfuse project with
-`make langfuse-up` (Docker Compose required), then run `make t3d-traced`.
-Open [the local UI](http://127.0.0.1:3000) using the initial login saved in
-`out/langfuse/.env`. The report stores `langfuse_trace_id`; the trace shows each
-DAG step and each model attempt, including prompt, response, timing and token
-usage when reported by the model. Plain `make t3d` does not load the tracing
-credentials. Keep secrets out of prompts and do not share the local credentials.
+For local tracing, start the self-hosted Langfuse project with `make langfuse-up`
+(Docker Compose required), then run `make t3d-traced`. Open [the local UI](http://127.0.0.1:3000)
+using the initial login saved in `out/langfuse/.env`. The report stores `langfuse_trace_id`.
+Traces default to metadata, not prompts, model replies, or images. For local
+content debugging, restrict project access and configure 1–7 days of retention
+in Langfuse first. Then run, for example,
+`SHAPEFORGE_TRACE_CONTENT=1 SHAPEFORGE_TRACE_RETENTION_DAYS=7 make t3d-traced`.
+The retention variable attests to the server's policy; the CLI does not set or
+verify that policy. If the deployment cannot enforce retention, leave content
+tracing off. Plain `make t3d` does not load the tracing credentials.
 
 ### Plan an object from parts (A1)
 
@@ -319,7 +325,14 @@ object. For a closed orientable mesh, ShapeForge aligns the face winding without
 moving any vertices. Open meshes, flat axes and self-intersections still fail
 validation.
 The geometry model receives named local extents (`extent_m.x`, `.y`, `.z`)
-alongside the shape brief, original prompt and contact interfaces.
+alongside the shape brief, original prompt and contact interfaces. With the
+local llama.cpp provider, this one call is grammar-constrained: the single
+reply must match a JSON Schema built from the same budget constants. A string
+where a coordinate pair belongs, a field outside `base`, or a profile longer
+than the selected segment count cannot be emitted, so a retry spends its
+attempt on shape rather than on repairing JSON. That schema describes one
+closed solid, so it enforces shape but not topology: self-intersections, wrong
+winding and bad anchors are still rejected locally.
 
 `assembly_geometry.json` stores the validated triangles in local meters,
 including the operation list for procedural parts. `parts.blend` lays out
@@ -359,11 +372,29 @@ mesh and material, and the solved instance transforms. Rebuild it with no model
 calls:
 
 ```bash
-shapeforge assembly-rebuild out/desk/assembly_scene.json --output out/desk/rebuilt
+shapeforge assembly-rebuild out/desk/accepted/<attempt-id>/assembly_scene.json --output out/desk/rebuilt
 ```
 
 `assembly.blend`, `assembly.glb` and `assembly_render.png` show the assembled
 object: parts keep their own materials, and the GLB still carries baked maps.
+The exporter reads the GLB it just wrote and compares its world-space size with
+the scene; the measured result lands in `export.exported_glb` of the report, and
+a mismatch fails the export before publication. Offline rebuild runs the same
+check, so a rebuilt scene proves its own geometry rather than inheriting trust.
+
+Assembly and offline rebuild accept bounded scene documents, meshes and
+procedural recipes, not executable code or external lighting assets. The local
+launcher starts one keyed llama.cpp server per run. It uses loopback only and
+stops the worker if cleanup cannot be confirmed. When pointing the CLI at a
+manually started llama.cpp server, dedicate it to one assembly run and restart
+it after an uncertain request or failed erase. There is no cloud fallback.
+
+The export report records Blender's isolation status. Set
+`SHAPEFORGE_REQUIRE_BLENDER_ISOLATION=1` to refuse export without full OS
+confinement. Native collision checks run in a separate worker; on macOS its
+profile blocks network access and writes outside the workspace and restricts
+reads in user and temporary directories. macOS does not enforce an
+address-space limit for this worker.
 
 ### Repair conflicted assemblies (A8)
 
@@ -422,18 +453,26 @@ instances, not final materials; composition still checks collisions.
 ### Detail any assembly part (A9)
 
 The model may author up to **128 vertices / 252 triangles** per direct mesh.
-Procedural recipes are tessellated locally to at most **512 vertices / 1,020
-triangles** per design. A placed assembly may use at most **8,192 triangles**
-including repeated instances. Offline rebuild enforces the same limits.
+Most procedural recipes are tessellated locally to at most **512 vertices /
+1,020 triangles** per design. A `revolve` can use up to **1,026 vertices /
+2,048 triangles**: 128 profile points fit with 8 segments, 64 with 16, and 21
+with 48. The point cap is enforced by the selected segment count, and the
+error names the limit and asks for corners only. A placed assembly may use at
+most **8,192 triangles**, including repeated instances. Offline rebuild
+enforces the same mesh limits.
 
 Use `curve_extrude` for a closed cubic Bézier silhouette and `round` for
 multi-segment rounding on a convex extrusion's caps. `revolve` supports up to
 64 segments; `loft` joins elliptical or rounded rectangular sections and can
-add radial folds with `wave`. Flat regions don't need a higher polygon count.
+add radial folds with `wave`. A `revolve` profile may end at radius `0` to close
+that end in a point, as a cone tip does; an end thinner than one hundred-
+thousandth of the widest radius is snapped to that point, because a smaller
+ring would tessellate into zero-area triangles. Flat regions don't need a
+higher polygon count.
 The mesh is fitted to the planned dimensions and checked against its anchors
 before composition. BLEND and GLB both contain the tessellated triangles.
 
-### Pipeline checks and request acceptance (A5–A6)
+### Pipeline checks, strict publication and replay (A5–A6, A11)
 
 `shapeforge assembly-compose` reports assembly, export, and request
 conformance separately. The `acceptance` field in `assembly_report.json`
@@ -449,8 +488,10 @@ failure: warning text is trace evidence, while bounds inconsistency is a bug.
 
 Pass `--requirements requirements.json` to check independently specified
 requirements against the placed meshes and assigned PBR recipes. Without
-requirements, conformance is `unverified`; a readable GLB does not imply
-that the prompt was satisfied. For example:
+that file, the CLI checks unambiguous overall dimensions it can extract
+deterministically, but passing inferred checks alone leaves conformance
+`unverified`. A readable GLB does not imply that the prompt was satisfied.
+For example:
 
 ```json
 {
@@ -466,18 +507,61 @@ that the prompt was satisfied. For example:
 `part` matches an exact design ID in `assembly_plan.json`. `size` measures a
 world-axis span of every instance of that design, or the whole assembly if
 `part` is omitted. `thin_axis` checks the smallest world-axis span of a panel.
-`support` checks that the specified `by` parts are joined below the supported
-parts at touching bounds, or checks ground contact if `by` is `null`. It does
-not certify stability. `surface` checks the assigned base color and/or pattern
-(`uniform`, `noise`, `bands`, `weave`), not lighting or rendered appearance.
-Use `unverified` with a `detail` for requirements needing visual review.
-Requirements apply only when supplied; they do not select a family, supply
-geometry, or change the model's plan.
+`joint` measures where two designs actually touch along one world axis:
+`{"id": "seat-joint", "kind": "joint", "a": "seat", "b": "leg", "axis": "z",
+"meters": 0.42, "tolerance_m": 0.005}` requires a real contact face, a shared
+contact area and a plane within tolerance, so a gap or an overlap fails even
+when the parts are otherwise correct. `round` measures circularity of the
+cross-section perpendicular to `axis` on the placed mesh; a square section or a
+circle rescaled into an ellipse fails, which no uniform-looking `size_m` can
+hide. `support` checks that the specified `by` parts are joined below the
+supported parts at touching bounds, or checks ground contact if `by` is `null`.
+It does not certify stability. `surface` checks the assigned base color and/or
+pattern (`uniform`, `noise`, `bands`, `weave`), not lighting or rendered
+appearance. Use `unverified` with a `detail` for requirements needing visual
+review. Requirements do not select a family, supply geometry, or change the
+model's plan.
 
-Add `--strict-acceptance` to exit nonzero unless export, structural checks,
-and every supplied requirement pass. Failed or unverified requirements do
-not delete the exported artifacts. With `--no-blender`, conformance can still
-be evaluated on the saved scene, but strict acceptance cannot pass.
+Run strict A4 via the local launcher:
+
+```bash
+make a4 REQUIREMENTS=benchmarks/assembly_v1/requirements/plaque-single.json STRICT_ACCEPTANCE=1 SEED=42
+```
+
+The launcher rejects missing or invalid requirements before starting the
+model. Direct CLI runs use `--requirements`, `--strict-acceptance` and `--seed`.
+Strict acceptance requires successful export, structural checks and passing
+independent requirements. `--no-blender` still evaluates placed meshes but
+cannot publish an accepted result.
+
+Each A4 attempt writes a private staging directory. A complete accepted
+bundle appears atomically at `<output>/accepted/<attempt-id>/`; rejected,
+unverified and failed attempts belong in `<output>/diagnostics/<attempt-id>/`.
+For `make a4`, the output root is the launcher's new `run-*` directory. Each
+published directory contains `assembly_report.json` and a manifest of
+artifact names, sizes and SHA-256 digests. There are no current-result files
+at the output root.
+
+Use `--record-replay` on `assembly-compose` or `scripts/t3d.py a4` to keep
+model replies in the private attempt. `assembly-compose --replay PATH` checks
+request fingerprints and reproduces the run without an LLM; a changed prompt
+or mismatched transcript fails rather than falling back to a provider. Treat
+replay files as sensitive — they contain model output.
+
+The versioned [assembly corpus](benchmarks/assembly_v1/corpus.json) has
+hand-authored requirements and fixtures. Keep offline verdicts and real-model
+measurements separate:
+
+```bash
+python -m benchmarks.run_assembly candidates --output out/assembly-a11
+python -m benchmarks.run_assembly live --case plaque-single --seed 42 --output out/assembly-a11
+python -m benchmarks.run_assembly replay --case plaque-single --recording PATH --output out/assembly-a11
+```
+
+Use `--baseline PATH` to compare matching cases and configuration. The report
+separates deviation from explicit dimensions from deviation from the planner's
+estimate. Peak process-tree RSS is sampled, not a hard memory limit. Fixed
+seeds do not guarantee identical outputs across binaries or model versions.
 
 To re-verify a past run without another model call:
 
@@ -487,15 +571,18 @@ import json
 from pathlib import Path
 from shapeforge.assembly_acceptance import acceptance_summary
 
-report = json.loads(Path('out/t3d/run-axclphb0/assembly_report.json').read_text())
+# Newest A11+ run. The launcher also prints the exact path as 'Report: <path>'.
+paths = Path('out/t3d').glob('run-*/*/*/assembly_report.json')
+report = json.loads(max(paths, key=lambda p: p.stat().st_mtime).read_text())
 print(acceptance_summary(report))
 "
 ```
 
-Offline reproduction uses the saved scene, never the model:
+Offline reproduction uses the saved scene, never the model. Pass the attempt
+directory printed by the launcher:
 
 ```bash
-shapeforge assembly-rebuild out/t3d/run-axclphb0/assembly_scene.json -o out/a5-rebuild
+shapeforge assembly-rebuild out/t3d/run-<id>/diagnostics/<attempt-id>/assembly_scene.json -o out/a5-rebuild
 ```
 
 ### Run the parametric pipeline directly
