@@ -7,6 +7,7 @@ import pytest
 from shapeforge.mesh_spec import (
     MeshSpec,
     MeshSpecError,
+    fit_solid_to_unit_box,
     validate_part_anchors,
     validate_solid_mesh,
 )
@@ -36,6 +37,26 @@ def _cube() -> tuple[list[list[float]], list[list[int]]]:
             [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
         ],
     )
+
+
+def test_fit_solid_to_unit_box_maps_a_local_frame_to_the_unit_cube() -> None:
+    vertices, faces = _prism()
+    moved = [[x * 24.0 + 3.0, y * 12.0 + 1.0, z * 3.0 + 0.5] for x, y, z in vertices]
+
+    fitted_vertices, fitted_faces = fit_solid_to_unit_box(moved, faces)
+
+    assert [[round(c, 12) for c in point] for point in fitted_vertices] == [
+        [float(c) for c in point] for point in vertices
+    ]
+    assert fitted_faces == tuple(tuple(face) for face in faces)
+
+
+def test_fit_solid_to_unit_box_rejects_a_flat_axis() -> None:
+    vertices, faces = _cube()
+    flat = [[x, y, 0.0] for x, y, _ in vertices]
+
+    with pytest.raises(MeshSpecError, match="zero extent on Z"):
+        fit_solid_to_unit_box(flat, faces)
 
 
 def test_generic_solid_accepts_non_square_base() -> None:

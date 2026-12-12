@@ -4,6 +4,7 @@ from collections import Counter
 import pytest
 
 from shapeforge.geometry import Mesh, polygon_area
+from shapeforge.mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from shapeforge.part_operations import (
     MAX_TRIANGLES,
     MAX_VERTICES,
@@ -152,7 +153,7 @@ def test_revolve_centers_the_taper_on_the_requested_axis(axis, axial, radial):
 
 
 def test_revolve_fits_to_the_envelope_without_losing_profile_ratios():
-    vertices, faces = build_part_operations([_revolve([[0.03, 0], [0.03, 0.05], [0.015, 0.1]], segments=8)])
+    vertices, faces = build_part_operations([_revolve([[.03, -3], [.03, -2], [.015, -1]], segments=8)])
     _assert_closed(vertices, faces)
     assert {z for _, _, z in vertices} == {0.0, 0.5, 1.0}
     assert max(x for x, _, z in vertices if z == 0) == 1.0
@@ -251,17 +252,17 @@ def test_extrude_budget_boundaries():
         build_part_operations([_extrude(_regular_polygon(65))])
 
     vertices, faces = build_part_operations(
-        [_extrude(_regular_polygon(32)), {"op": "bevel", "amount": 0.02}]
+        [_extrude(_regular_polygon(32)), {"op": "round", "amount": 0.02, "steps": 7}]
     )
     _assert_closed(vertices, faces)
-    assert (len(vertices), len(faces)) == (128, 252)
-    with pytest.raises(PartOperationsError, match="132 vertices"):
-        build_part_operations([_extrude(_regular_polygon(33)), {"op": "bevel", "amount": 0.02}])
+    assert (len(vertices), len(faces)) == (512, 1020)
+    with pytest.raises(PartOperationsError, match="528 vertices"):
+        build_part_operations([_extrude(_regular_polygon(33)), {"op": "round", "amount": 0.02, "steps": 7}])
 
 
 @pytest.mark.parametrize(
     ("segments", "count", "expected"),
-    [(16, 7, (114, 224)), (12, 10, (122, 240)), (8, 15, (122, 240))],
+    [(16, 31, (498, 992)), (32, 15, (482, 960)), (64, 7, (450, 896))],
 )
 def test_revolve_budget_boundaries(segments, count, expected):
     profile = [[0.2, index / (count - 1)] for index in range(count)]
@@ -277,10 +278,10 @@ def test_revolve_budget_boundaries(segments, count, expected):
     [
         [[0.0, 0.0], [0.2, 1.0]],
         [[-0.6, 0.0], [0.2, 1.0]],
-        [[0.2, 0.1], [0.2, 1.0]],
         [[0.2, 0.0], [0.2, 0.5], [0.2, 0.5]],
         [[0.2, 0.0]],
-        [[0.2, -0.1], [0.2, 1.0]],
+        [[0.2, 1], [0.2, -1]],
+        [[0.2, -1e308], [0.2, 1e308]],
     ],
 )
 def test_revolve_profile_validation(profile):
@@ -336,3 +337,59 @@ def test_revolve_segments_validation(segments):
 def test_operation_grammar_is_strict(operations):
     with pytest.raises(PartOperationsError):
         build_part_operations(operations)
+
+
+_CIRCLE = {
+    "op": "curve_extrude", "axis": "z", "steps": 8, "start": [1, 0],
+    "curves": [[[1, .552], [.552, 1], [0, 1]], [[-.552, 1], [-1, .552], [-1, 0]],
+               [[-1, -.552], [-.552, -1], [0, -1]], [[.552, -1], [1, -.552], [1, 0]]],
+}
+
+
+def _validate_detailed(operations):
+    vertices, faces = fit_solid_to_unit_box(
+        *build_part_operations(operations), max_vertices=MAX_VERTICES, max_triangles=MAX_TRIANGLES,
+    )
+    _assert_closed(vertices, faces)
+    return validate_solid_mesh(vertices, faces, max_vertices=MAX_VERTICES, max_triangles=MAX_TRIANGLES)
+
+
+def test_curved_outline_and_rounding_retain_real_flat_contact():
+    curve_only = _validate_detailed([_CIRCLE])
+    vertices, faces = _validate_detailed([_CIRCLE, {"op": "round", "amount": .12, "steps": 4}])
+    assert _volume(*curve_only) == pytest.approx(math.pi / 4, abs=.006)
+    assert _volume(vertices, faces) < _volume(*curve_only)
+    assert len({z for _, _, z in vertices}) == 10
+    validate_part_anchors(vertices, faces, [
+        {"id": "mount", "position": [.5, .5, 0], "normal": "-z"},
+        {"id": "crown", "position": [.5, .5, 1], "normal": "+z"},
+    ])
+    with pytest.raises(ValueError, match="no mesh surface"):
+        validate_part_anchors(vertices, faces, [{"id": "corner", "position": [0, 0, 1], "normal": "+z"}])
+
+
+def test_open_curve_is_rejected_before_tessellation():
+    with pytest.raises(PartOperationsError, match="end at start"):
+        build_part_operations([{**_CIRCLE, "curves": _CIRCLE["curves"][:-1]}])
+
+
+def test_second_base_is_reported_before_its_shape_is_parsed():
+    with pytest.raises(PartOperationsError, match=r"operations\[1\] is a second base"):
+        build_part_operations([_revolve([[.1, 0], [.2, 1]]), {"op": "loft"}])
+
+
+def test_loft_waves_change_silhouette_without_moving_cap_anchors():
+    loft = {"op": "loft", "axis": "y", "power": 2, "segments": 32,
+            "sections": [[0, .45, .55], [.2, .8, .9], [.5, 1, 1], [.8, .8, .9], [1, .45, .55]]}
+    plain = _validate_detailed([loft])
+    vertices, faces = _validate_detailed([{**loft, "wave": {"count": 4, "amount": .15}}])
+    assert _volume(vertices, faces) < _volume(*plain)
+    assert min(x for x, _, _ in vertices) == 0 and max(z for _, _, z in vertices) == 1
+    validate_part_anchors(vertices, faces, [
+        {"id": "end", "position": [.5, 1, .5], "normal": "+y"},
+        {"id": "start", "position": [.5, 0, .5], "normal": "-y"},
+    ])
+    with pytest.raises(PartOperationsError, match="wave.count"):
+        build_part_operations([{**loft, "wave": {"count": 9, "amount": .1}}])
+    with pytest.raises(PartOperationsError, match="strictly increase"):
+        build_part_operations([{**loft, "sections": [[0, 1, 1], [0, 1, 1], [1, 1, 1]]}])

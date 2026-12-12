@@ -15,8 +15,10 @@ frame when mapped into the replacement part.
 
 Generic part meshes use :func:`validate_solid_mesh`, which shares the topology,
 orientation and self-intersection checks but accepts any solid touching every
-face of the unit cube. :func:`validate_part_anchors` then verifies that the
-plan's attachment points lie on an outward-compatible surface of that solid.
+face of the unit cube. An assembly part may be authored in any consistent local
+frame: :func:`fit_solid_to_unit_box` maps it into that cube before validation.
+:func:`validate_part_anchors` then verifies that the plan's attachment points
+lie on an outward-compatible surface of that solid.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ __all__ = [
     "MAX_VERTICES",
     "MeshSpec",
     "MeshSpecError",
+    "fit_solid_to_unit_box",
     "validate_part_anchors",
     "validate_solid_mesh",
 ]
@@ -147,7 +150,9 @@ class MeshSpec:
 # --------------------------------------------------------------------------- parsing
 
 
-def _coerce_vertices(value: Any, *, max_vertices: int = MAX_VERTICES) -> tuple[Vec3, ...]:
+def _coerce_vertices(
+    value: Any, *, max_vertices: int = MAX_VERTICES, bounded: bool = True,
+) -> tuple[Vec3, ...]:
     if _is_text(value) or isinstance(value, Mapping) or not isinstance(value, Sequence):
         raise MeshSpecError("vertices must be a list of [x, y, z] points")
     if not value:
@@ -167,11 +172,16 @@ def _coerce_vertices(value: Any, *, max_vertices: int = MAX_VERTICES) -> tuple[V
                 raise MeshSpecError(f"vertices[{index}][{axis}] must be a number")
             if isinstance(component, float) and not math.isfinite(component):
                 raise MeshSpecError(f"vertices[{index}][{axis}] must be finite")
-            if not -_COORD_TOL <= component <= 1.0 + _COORD_TOL:
-                raise MeshSpecError(
-                    f"vertices[{index}][{axis}] is outside normalized bounds [0, 1]"
+            if bounded:
+                if not -_COORD_TOL <= component <= 1.0 + _COORD_TOL:
+                    raise MeshSpecError(
+                        f"vertices[{index}][{axis}] is outside normalized bounds [0, 1]"
+                    )
+                point.append(
+                    0.0 if component <= _COORD_TOL else 1.0 if component >= 1 - _COORD_TOL else float(component)
                 )
-            point.append(0.0 if component <= _COORD_TOL else 1.0 if component >= 1 - _COORD_TOL else float(component))
+            else:
+                point.append(float(component))
         vertices.append((point[0], point[1], point[2]))
     return tuple(vertices)
 
@@ -229,6 +239,42 @@ def validate_solid_mesh(
     return parsed_vertices, _validated_solid(parsed_vertices, parsed_faces, repair_winding=True)
 
 
+def fit_solid_to_unit_box(
+    vertices: Any,
+    faces: Any,
+    *,
+    max_vertices: int = MAX_VERTICES,
+    max_triangles: int = MAX_TRIANGLES,
+) -> tuple[tuple[Vec3, ...], tuple[Face, ...]]:
+    """Map a model-authored solid onto the unit cube used by part scaling.
+
+    A model may describe the part in any consistent local unit and origin; the
+    assembly owns the conversion to real meters. Each axis is mapped linearly so
+    the solid's own extent becomes exactly 0..1, preserving proportions. A flat
+    axis is rejected because the declared part volume cannot be recovered from it.
+    Topology is validated afterwards by :func:`validate_solid_mesh`.
+    """
+    parsed_vertices = _coerce_vertices(vertices, max_vertices=max_vertices, bounded=False)
+    parsed_faces = _coerce_faces(faces, max_triangles=max_triangles)
+
+    minimum = [min(point[axis] for point in parsed_vertices) for axis in range(3)]
+    maximum = [max(point[axis] for point in parsed_vertices) for axis in range(3)]
+    extents = [maximum[axis] - minimum[axis] for axis in range(3)]
+    for axis, name in enumerate(("X", "Y", "Z")):
+        if extents[axis] <= 0.0:
+            raise MeshSpecError(f"mesh has zero extent on {name}, so it has no volume")
+
+    fitted = tuple(
+        (
+            (point[0] - minimum[0]) / extents[0],
+            (point[1] - minimum[1]) / extents[1],
+            (point[2] - minimum[2]) / extents[2],
+        )
+        for point in parsed_vertices
+    )
+    return fitted, parsed_faces
+
+
 @lru_cache(maxsize=64)
 def _validated_solid(
     vertices: tuple[Vec3, ...], faces: tuple[Face, ...], *, repair_winding: bool = False,
@@ -238,7 +284,7 @@ def _validated_solid(
     Plans are recreated from JSON between stages and again inside Blender, so
     the same immutable geometry may be validated several times in one process.
     ``lru_cache`` stores only successful results (exceptions are never cached)
-    and the small bound keeps at most a handful of 124-triangle meshes alive.
+    and the bound limits the lifetime of previously validated meshes.
     """
     return _validate_solid(vertices, faces, repair_winding=repair_winding)
 

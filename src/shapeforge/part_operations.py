@@ -3,23 +3,18 @@
 The planner may not emit vertices or code, only a short, strict list of mesh
 operations.  This module turns that list into a closed, outward-oriented
 triangle mesh whose coordinates stay inside the unit part envelope
-``[0, 1]^3``.  Each part is one base plus optional modifiers::
-
-    [{"op": "extrude", "axis": "x" | "y" | "z",
-      "outline": [[u, v], ...]}]                       # unit depth
-    [{"op": "revolve", "axis": "x" | "y" | "z",
-      "profile": [[radius, height], ...],
-      "segments": 8 | 12 | 16}]                        # real end caps
-    ... optionally followed by ...
-    {"op": "bevel", "amount": 0.02}                    # extrude only
-    {"op": "mirror", "axis": "x" | "y" | "z"}          # reflect + rewind
+``[0, 1]^3``. Each part uses one base with optional modifiers. ``extrude``
+uses a polygon; ``curve_extrude`` samples a closed cubic Bézier path.
+``revolve`` uses radius/height pairs and ``loft`` joins scaled superellipse
+sections with planar caps and optional radial waves. A convex extrusion can
+have a single chamfer (``bevel``) or a multi-segment ``round`` on its caps.
+``mirror`` can end any list.
 
 Axes are cyclic permutations: ``z`` extrudes in ``(x, y)``, ``x`` in
-``(y, z)`` and ``y`` in ``(z, x)``. Revolve profiles describe ratios; the
-maximum radius becomes 0.5 and the final height becomes 1 before construction.
-Every operation object has exactly the
-keys shown above; unknown keys, unknown operations and out-of-range payloads
-are rejected.  The caller owns topology, anchor and final-bound validation;
+``(y, z)`` and ``y`` in ``(z, x)``. Revolve profiles use relative coordinates:
+the maximum radius becomes 0.5 and the heights are mapped to [0, 1].
+Unknown keys, unknown operations and out-of-range values are rejected.
+The caller owns topology, anchor and final-bound validation;
 this module enforces complexity before generating geometry so an operation
 list can never exceed :data:`MAX_VERTICES` or :data:`MAX_TRIANGLES`.
 """
@@ -27,10 +22,11 @@ list can never exceed :data:`MAX_VERTICES` or :data:`MAX_TRIANGLES`.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
+from .assembly_budget import PROCEDURAL_LIMIT
 from .geometry import Mesh, Vec2, Vec3, extrude, lathe, polygon_area
 
 __all__ = [
@@ -42,15 +38,12 @@ __all__ = [
     "build_part_operations",
 ]
 
-# The shared part validator accepts meshes up to these sizes.
-MAX_VERTICES = 128
-MAX_TRIANGLES = 252
+MAX_VERTICES, MAX_TRIANGLES = PROCEDURAL_LIMIT
 
 MAX_OPERATIONS = 3
 MAX_OUTLINE_POINTS = 64
-# Every profile point costs segments * 2 triangles, so this is far above the
-# real budget; the early cap keeps malformed payloads cheap to reject.
-MAX_PROFILE_POINTS = MAX_VERTICES
+MAX_PROFILE_POINTS = 32
+_MAX_CURVE_POINTS = 128
 
 # Linear tolerance for duplicate points and degenerate edges.
 _EPS = 1e-9
@@ -61,7 +54,7 @@ _AREA_EPS = 1e-12
 Face = tuple[int, int, int]
 
 _AXES = {"x", "y", "z"}
-_SEGMENTS = {8, 12, 16}
+_SEGMENTS = (8, 12, 16, 24, 32, 48, 64)
 
 
 class PartOperationsError(ValueError):
@@ -72,10 +65,14 @@ class PartOperationsError(ValueError):
 class _Plan:
     """Normalized operation list, ready to build."""
 
-    kind: str  # "extrude" or "revolve"
+    kind: str
     axis: str
-    points: tuple[Vec2, ...]  # outline for extrude, profile for revolve
+    points: tuple[Vec2, ...] = ()
+    sections: tuple[Vec3, ...] = ()
+    power: float = 2.0
+    wave: tuple[int, float] | None = None
     bevel: float | None = None
+    edge_steps: int = 1
     segments: int | None = None
     mirror: str | None = None
 
@@ -109,7 +106,7 @@ def _axis(value: object, label: str) -> str:
 
 def _segments(value: object, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value not in _SEGMENTS:
-        allowed = ", ".join(str(item) for item in sorted(_SEGMENTS))
+        allowed = ", ".join(map(str, _SEGMENTS))
         raise PartOperationsError(f"{label} must be one of {allowed}")
     return value
 
@@ -152,14 +149,14 @@ def _segments_touch(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool:
     )
 
 
-def _outline(value: object) -> tuple[Vec2, ...]:
+def _outline(value: object, max_points: int = MAX_OUTLINE_POINTS) -> tuple[Vec2, ...]:
     """Validate and normalize a simple planar polygon to counter-clockwise order."""
     if (
         not isinstance(value, Sequence)
         or isinstance(value, (str, bytes))
-        or not 3 <= len(value) <= MAX_OUTLINE_POINTS
+        or not 3 <= len(value) <= max_points
     ):
-        raise PartOperationsError(f"outline must contain 3 to {MAX_OUTLINE_POINTS} points")
+        raise PartOperationsError(f"outline must contain 3 to {max_points} points")
 
     points = [_pair(raw, f"outline[{i}]") for i, raw in enumerate(value)]
     for i, (u, v) in enumerate(points):
@@ -174,23 +171,32 @@ def _outline(value: object) -> tuple[Vec2, ...]:
     for i in range(len(points)):
         for j in range(i):
             if math.dist(points[i], points[j]) <= _EPS:
-                raise PartOperationsError("outline has duplicate points")
+                raise PartOperationsError(f"outline has duplicate points: outline[{j}] and outline[{i}]")
 
     # Collinear samples do not change the shape.  A U-turn instead overlaps
     # the previous edge and is not a simple polygon.
     changed = True
+    source_indices = list(range(len(points)))
     while changed and len(points) >= 3:
         changed = False
         kept: list[Vec2] = []
+        kept_indices: list[int] = []
         for i, b in enumerate(points):
             a, c = points[i - 1], points[(i + 1) % len(points)]
             if abs(_cross(a, b, c)) > _CROSS_EPS:
                 kept.append(b)
+                kept_indices.append(source_indices[i])
                 continue
             if math.dist(a, c) + _EPS < max(math.dist(a, b), math.dist(b, c)):
-                raise PartOperationsError("outline doubles back along an edge")
+                raise PartOperationsError(
+                    f"outline doubles back at outline[{source_indices[i]}]: "
+                    f"edges outline[{source_indices[i - 1]}]->outline[{source_indices[i]}] and "
+                    f"outline[{source_indices[i]}]->outline[{source_indices[(i + 1) % len(points)]}] "
+                    "retrace each other; walk the perimeter once"
+                )
             changed = True
         points = kept
+        source_indices = kept_indices
     if len(points) < 3:
         raise PartOperationsError("outline collapses to a line")
 
@@ -200,7 +206,11 @@ def _outline(value: object) -> tuple[Vec2, ...]:
             if j == i + 1 or (i == 0 and j == count - 1):
                 continue
             if _segments_touch(points[i], points[(i + 1) % count], points[j], points[(j + 1) % count]):
-                raise PartOperationsError("outline self-intersects")
+                raise PartOperationsError(
+                    f"outline self-intersects: edge outline[{source_indices[i]}]->"
+                    f"outline[{source_indices[(i + 1) % count]}] intersects edge "
+                    f"outline[{source_indices[j]}]->outline[{source_indices[(j + 1) % count]}]"
+                )
 
     area = polygon_area(points)
     if abs(area) <= _AREA_EPS:
@@ -228,11 +238,12 @@ def _profile(value: object) -> tuple[Vec2, ...]:
     for i in range(len(points) - 1):
         if not points[i][1] < points[i + 1][1]:
             raise PartOperationsError("profile heights must be strictly increasing")
-    if points[0][1] != 0.0:
-        raise PartOperationsError("profile must start at height 0")
+    minimum = points[0][1]
+    span = points[-1][1] - minimum
+    if not math.isfinite(span):
+        raise PartOperationsError("profile height span must be finite")
     max_radius = max(radius for radius, _ in points)
-    final_height = points[-1][1]
-    return tuple((0.5 * (radius / max_radius), height / final_height) for radius, height in points)
+    return tuple((0.5 * (radius / max_radius), (height - minimum) / span) for radius, height in points)
 
 
 def _is_convex(points: Sequence[Vec2]) -> bool:
@@ -395,6 +406,54 @@ def _parse_extrude(operation: Mapping[str, Any]) -> _Plan:
     )
 
 
+def _samples(count: int) -> Iterator[tuple[float, float, float, float]]:
+    for i in range(count):
+        t = i / count
+        s = 1.0 - t
+        yield s**3, 3 * s * s * t, 3 * s * t * t, t**3
+
+
+def _integer(value: object, label: str, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise PartOperationsError(f"{label} must be an integer in [{minimum}, {maximum}]")
+    return value
+
+
+def _parse_curve_extrude(operation: Mapping[str, Any]) -> _Plan:
+    _require_keys(operation, {"op", "axis", "start", "curves", "steps"}, "curve_extrude")
+    axis = _axis(operation["axis"], "curve_extrude.axis")
+    steps = _integer(operation["steps"], "curve_extrude.steps", 2, 12)
+    curves = operation["curves"]
+    if not isinstance(curves, (list, tuple)) or not 2 <= len(curves) <= 16:
+        raise PartOperationsError("curve_extrude.curves must contain 2 to 16 cubic segments")
+    if len(curves) * steps > _MAX_CURVE_POINTS:
+        raise PartOperationsError(f"curve_extrude exceeds {_MAX_CURVE_POINTS} outline samples")
+    start = _pair(operation["start"], "curve_extrude.start")
+    controls = [start]
+    for index, curve in enumerate(curves):
+        if not isinstance(curve, (list, tuple)) or len(curve) != 3:
+            raise PartOperationsError(f"curves[{index}] needs two control points and an endpoint")
+        controls.extend(_pair(point, f"curves[{index}][{i}]") for i, point in enumerate(curve))
+    if controls[-1] != start:
+        raise PartOperationsError("curve_extrude must end at start to close the contour")
+    # Normalize once before sampling so arbitrary input units don't affect the curve check.
+    low_u, low_v = min(u for u, _ in controls), min(v for _, v in controls)
+    span = max(max(u for u, _ in controls) - low_u, max(v for _, v in controls) - low_v)
+    if not 0.0 < span < math.inf:
+        raise PartOperationsError("curve_extrude needs a finite, nonzero control envelope")
+    controls = [((u - low_u) / span, (v - low_v) / span) for u, v in controls]
+    weights = tuple(_samples(steps))
+    outline = []
+    for i in range(0, len(controls) - 1, 3):
+        (ax, ay), (bx, by), (cx, cy), (dx, dy) = controls[i:i + 4]
+        for a, b, c, d in weights:
+            outline.append((
+                min(1.0, a * ax + b * bx + c * cx + d * dx),
+                min(1.0, a * ay + b * by + c * cy + d * dy),
+            ))
+    return _Plan(kind="extrude", axis=axis, points=_outline(outline, _MAX_CURVE_POINTS))
+
+
 def _parse_revolve(operation: Mapping[str, Any]) -> _Plan:
     _require_keys(operation, {"op", "axis", "profile", "segments"}, "revolve")
     return _Plan(
@@ -405,12 +464,52 @@ def _parse_revolve(operation: Mapping[str, Any]) -> _Plan:
     )
 
 
-def _parse_bevel(operation: Mapping[str, Any]) -> float:
-    _require_keys(operation, {"op", "amount"}, "bevel")
-    amount = _number(operation["amount"], "bevel.amount")
+def _parse_loft(operation: Mapping[str, Any]) -> _Plan:
+    keys = {"op", "axis", "sections", "power", "segments"}
+    _require_keys(operation, keys | {"wave"} if "wave" in operation else keys, "loft")
+    segments = _segments(operation["segments"], "loft.segments")
+    axis = _axis(operation["axis"], "loft.axis")
+    power = _number(operation["power"], "loft.power")
+    if not 2.0 <= power <= 8.0:
+        raise PartOperationsError("loft.power must be in [2, 8]")
+    raw_sections = operation["sections"]
+    if not isinstance(raw_sections, (list, tuple)) or not 2 <= len(raw_sections) <= MAX_PROFILE_POINTS:
+        raise PartOperationsError(f"loft.sections must contain 2 to {MAX_PROFILE_POINTS} sections")
+    _check_budget(segments * len(raw_sections) + 2, 2 * segments * len(raw_sections), "loft")
+    sections: list[Vec3] = []
+    for i, raw in enumerate(raw_sections):
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+            raise PartOperationsError(f"sections[{i}] must be [height, width, depth]")
+        z, width, depth = (_number(x, f"sections[{i}]") for x in raw)
+        if not (0 <= z <= 1 and 0 < width <= 1 and 0 < depth <= 1):
+            raise PartOperationsError(f"sections[{i}] needs height in [0, 1] and widths in (0, 1]")
+        if sections and z <= sections[-1][0]:
+            raise PartOperationsError("loft section heights must strictly increase")
+        sections.append((z, width, depth))
+    if sections[0][0] != 0.0 or sections[-1][0] != 1.0:
+        raise PartOperationsError("loft must have its first and final sections at heights 0 and 1")
+    wave = None
+    if "wave" in operation:
+        wave_data = operation["wave"]
+        if not isinstance(wave_data, Mapping):
+            raise PartOperationsError("loft.wave must have count and amount")
+        _require_keys(wave_data, {"count", "amount"}, "loft.wave")
+        count = _integer(wave_data["count"], "loft.wave.count", 2, segments // 4)
+        amount = _number(wave_data["amount"], "loft.wave.amount")
+        if not 0 < amount <= 0.2:
+            raise PartOperationsError("loft.wave.amount must be in (0, 0.2]")
+        wave = count, amount
+    return _Plan(kind="loft", axis=axis, sections=tuple(sections), segments=segments, power=power, wave=wave)
+
+
+def _parse_round(operation: Mapping[str, Any], op: str) -> tuple[float, int]:
+    keys = {"op", "amount", "steps"} if op == "round" else {"op", "amount"}
+    _require_keys(operation, keys, op)
+    amount = _number(operation["amount"], f"{op}.amount")
     if not 0.0 < amount < 0.5:
-        raise PartOperationsError("bevel.amount must be in (0, 0.5)")
-    return amount
+        raise PartOperationsError(f"{op}.amount must be in (0, 0.5)")
+    steps = _integer(operation["steps"], "round.steps", 2, 8) if op == "round" else 1
+    return amount, steps
 
 
 def _parse_mirror(operation: Mapping[str, Any]) -> str:
@@ -431,17 +530,25 @@ def _parse_operations(operations: object) -> _Plan:
     name = _operation_name(operations[0], 0)
     if name == "extrude":
         plan = _parse_extrude(operations[0])
+    elif name == "curve_extrude":
+        plan = _parse_curve_extrude(operations[0])
     elif name == "revolve":
         plan = _parse_revolve(operations[0])
+    elif name == "loft":
+        plan = _parse_loft(operations[0])
     else:
-        raise PartOperationsError("the first operation must be extrude or revolve")
+        raise PartOperationsError("the first operation must be extrude, curve_extrude, revolve or loft")
+    bases = ("extrude", "curve_extrude", "revolve", "loft")
+    for index in range(1, len(operations)):
+        if (extra := _operation_name(operations[index], index)) in bases:
+            raise PartOperationsError(f"operations[{index}] is a second base ({extra!r}); use exactly one base")
 
     index = 1
-    bevel: float | None = None
-    if index < len(operations) and _operation_name(operations[index], index) == "bevel":
+    if index < len(operations) and (modifier := _operation_name(operations[index], index)) in ("bevel", "round"):
         if plan.kind != "extrude":
-            raise PartOperationsError("bevel is only supported after extrude")
-        bevel = _parse_bevel(operations[index])
+            raise PartOperationsError(f"{modifier} is only supported after extrude or curve_extrude")
+        bevel, steps = _parse_round(operations[index], modifier)
+        plan = replace(plan, bevel=bevel, edge_steps=steps)
         index += 1
 
     mirror: str | None = None
@@ -450,29 +557,23 @@ def _parse_operations(operations: object) -> _Plan:
         index += 1
 
     if index != len(operations):
-        raise PartOperationsError("operations must be one base, an optional bevel, then an optional mirror")
+        unsupported = _operation_name(operations[index], index)
+        raise PartOperationsError(
+            f"operations[{index}].op {unsupported!r} is not supported here; use one base, optional edge treatment, "
+            "then an optional mirror"
+        )
 
     if plan.kind == "extrude":
         count = len(plan.points)
-        if bevel is None:
-            vertices, triangles = 2 * count, 4 * count - 4
-        else:
-            vertices, triangles = 4 * count, 8 * count - 4
-        _check_budget(vertices, triangles, "extrude" if bevel is None else "beveled extrude")
-    else:
+        rings = 2 if plan.bevel is None else 2 * (plan.edge_steps + 1)
+        _check_budget(rings * count, 2 * rings * count - 4, name)
+    elif plan.kind == "revolve":
         segments = plan.segments
         assert segments is not None
         count = len(plan.points)
         _check_budget(segments * count + 2, 2 * segments * count, "revolve")
 
-    return _Plan(
-        kind=plan.kind,
-        axis=plan.axis,
-        points=plan.points,
-        bevel=bevel,
-        segments=plan.segments,
-        mirror=mirror,
-    )
+    return replace(plan, mirror=mirror)
 
 
 def _check_budget(vertices: int, triangles: int, label: str) -> None:
@@ -496,7 +597,9 @@ def _cycle(point: Vec3, axis: str) -> Vec3:
     return v, w, u
 
 
-def _build_extrude(points: tuple[Vec2, ...], axis: str, bevel: float | None) -> tuple[list[Vec3], list[Face]]:
+def _build_extrude(
+    points: tuple[Vec2, ...], axis: str, bevel: float | None, steps: int,
+) -> tuple[list[Vec3], list[Face]]:
     if bevel is None:
         local: Mesh = extrude(list(points), 1.0)
         faces: list[Face] = []
@@ -506,28 +609,33 @@ def _build_extrude(points: tuple[Vec2, ...], axis: str, bevel: float | None) -> 
 
     inner = _inset_convex(points, bevel)
     count = len(points)
-    rings: list[list[Vec3]] = [
-        [(u, v, 0.0) for u, v in inner],
-        [(u, v, bevel) for u, v in points],
-        [(u, v, 1.0 - bevel) for u, v in points],
-        [(u, v, 1.0) for u, v in inner],
-    ]
-    vertices = [vertex for ring in rings for vertex in ring]
+    lower: list[tuple[list[Vec2], float]] = [(inner, 0.0)]
+    for i in range(1, steps):
+        angle = math.pi / 2 * i / steps
+        t = math.sin(angle)
+        section = [(u + (x - u) * t, v + (y - v) * t) for (u, v), (x, y) in zip(inner, points, strict=True)]
+        lower.append((section, bevel * (1.0 - math.cos(angle))))
+    lower.append((list(points), bevel))
+    rings = lower + [(section, 1.0 - height) for section, height in reversed(lower)]
+    vertices = [_cycle((u, v, height), axis) for section, height in rings for u, v in section]
 
     faces = []
     bottom = _triangulate_polygon(inner)
     faces.extend((a, c, b) for a, b, c in bottom)
-    top_offset = 3 * count
+    top_offset = (len(rings) - 1) * count
     faces.extend((top_offset + a, top_offset + b, top_offset + c) for a, b, c in bottom)
-    for ring in range(3):
+    faces.extend(_ring_sides(count, len(rings)))
+    return vertices, faces
+
+
+def _ring_sides(count: int, rings: int) -> Iterator[Face]:
+    for ring in range(rings - 1):
         lower = ring * count
-        upper = (ring + 1) * count
+        upper = lower + count
         for i in range(count):
             j = (i + 1) % count
-            faces.append((lower + i, lower + j, upper + j))
-            faces.append((lower + i, upper + j, upper + i))
-
-    return [_cycle(vertex, axis) for vertex in vertices], faces
+            yield lower + i, lower + j, upper + j
+            yield lower + i, upper + j, upper + i
 
 
 def _build_revolve(points: tuple[Vec2, ...], axis: str, segments: int) -> tuple[list[Vec3], list[Face]]:
@@ -544,6 +652,34 @@ def _build_revolve(points: tuple[Vec2, ...], axis: str, segments: int) -> tuple[
             faces.append((a, c, d))
         else:  # lathe only emits triangles and quads.
             raise PartOperationsError("revolve produced an unexpected face")
+    return vertices, faces
+
+
+def _build_loft(plan: _Plan, segments: int) -> tuple[list[Vec3], list[Face]]:
+    rim = []
+    exponent = 2.0 / plan.power
+    for i in range(segments):
+        angle = math.tau * i / segments
+        c, s = math.cos(angle), math.sin(angle)
+        # Snap the cardinal axes before taking a fractional power.
+        u = 0.0 if abs(c) < _EPS else math.copysign(abs(c)**exponent, c)
+        v = 0.0 if abs(s) < _EPS else math.copysign(abs(s)**exponent, s)
+        if plan.wave is not None:
+            count, amount = plan.wave
+            modulation = (1.0 + amount * math.cos(angle * count)) / (1.0 + amount)
+            u, v = u * modulation, v * modulation
+        rim.append((u / 2, v / 2))
+    vertices = [
+        _cycle((0.5 + u * width, 0.5 + v * depth, z), plan.axis)
+        for z, width, depth in plan.sections for u, v in rim
+    ]
+    bottom, top = len(vertices), len(vertices) + 1
+    vertices.extend((_cycle((0.5, 0.5, 0.0), plan.axis), _cycle((0.5, 0.5, 1.0), plan.axis)))
+    faces = list(_ring_sides(segments, len(plan.sections)))
+    upper = bottom - segments
+    for i in range(segments):
+        j = (i + 1) % segments
+        faces.extend(((bottom, j, i), (top, upper + i, upper + j)))
     return vertices, faces
 
 
@@ -567,10 +703,13 @@ def build_part_operations(operations: object) -> tuple[tuple[Vec3, ...], tuple[F
     """
     plan = _parse_operations(operations)
     if plan.kind == "extrude":
-        vertices, faces = _build_extrude(plan.points, plan.axis, plan.bevel)
+        vertices, faces = _build_extrude(plan.points, plan.axis, plan.bevel, plan.edge_steps)
     else:
         assert plan.segments is not None
-        vertices, faces = _build_revolve(plan.points, plan.axis, plan.segments)
+        if plan.kind == "loft":
+            vertices, faces = _build_loft(plan, plan.segments)
+        else:
+            vertices, faces = _build_revolve(plan.points, plan.axis, plan.segments)
 
     if plan.mirror is not None:
         vertices, faces = _mirror(vertices, faces, plan.mirror)
