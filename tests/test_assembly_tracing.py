@@ -1,12 +1,14 @@
-"""A5 tracing: per-part spans carry the validation evidence, not only results."""
+"""Assembly trace metrics, local content policy, and credential redaction."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
+import sys
 from copy import deepcopy
 from io import BytesIO
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,9 +25,11 @@ class FakeSpan:
         self.name = name
         self.inputs = inputs
         self.output: Any = None
+        self.details: dict[str, Any] = {}
         self.client = client
 
     def update(self, **kwargs: Any) -> None:
+        self.details.update(kwargs)
         if "output" in kwargs:
             self.output = kwargs["output"]
         if "level" in kwargs:
@@ -37,6 +41,7 @@ class FakeClient:
         self.spans: list[FakeSpan] = []
         self.error_levels: list[tuple[str, Any]] = []
         self.flushed = 0
+        self.sdk_exceptions: list[Any] = []
 
     def start_as_current_observation(self, name: str, input: Any, **kwargs: Any):
         span = FakeSpan(name, input, self)
@@ -55,6 +60,8 @@ class _Context:
         return self.span
 
     def __exit__(self, *exc: Any) -> bool:
+        if exc and exc[0] is not None:
+            self.span.client.sdk_exceptions.append(exc[1])
         return False
 
 
@@ -123,17 +130,18 @@ def test_each_assembly_step_span_contains_its_validation_trace(fake_tracing: Fak
     ))
 
     assert "error" not in execution.metadata
-    spans = {span.name: span for span in fake_tracing.spans}
-    for part_id in ("base", "pad"):
-        geometry = spans[f"Part Geometry: {part_id}"].output
-        assert geometry["result"]["part_id"] == part_id
-        assert geometry["trace"]["attempts"] == 1
-        assert geometry["trace"]["validation_errors"] == []
-        assert geometry["trace"]["method"] == "mesh"
-        material = spans[f"Part Material: {part_id}"].output
-        assert material["trace"]["attempts"] == 1
-        assert material["trace"]["pattern"] == "uniform"
-    composition = spans["Assembly Composition"].output
+    geometry = [span.output for span in fake_tracing.spans if span.name == "Part Geometry"]
+    material = [span.output for span in fake_tracing.spans if span.name == "Part Material"]
+    assert len(geometry) == len(material) == 2
+    for data in geometry:
+        assert data["trace"]["attempts"] == 1
+        assert data["trace"]["validation_errors_count"] == 0
+        assert data["trace"]["method"] == "mesh"
+        assert "result" not in data
+    for data in material:
+        assert data["trace"]["attempts"] == 1
+        assert data["trace"]["pattern"] == "uniform"
+    composition = next(span.output for span in fake_tracing.spans if span.name == "Assembly Composition")
     assert composition["trace"]["attempts"] == 1
     assert composition["trace"]["instances"] == 2
 
@@ -144,8 +152,7 @@ def test_planner_span_contains_result_and_attempt_evidence(fake_tracing: FakeCli
     ))
 
     planner = next(span for span in fake_tracing.spans if span.name == "Assembly Planning")
-    assert planner.output["result"]["assembly_plan"]["root"] == "base"
-    assert planner.output["trace"] == {"attempts": 1, "validation_errors": []}
+    assert planner.output == {"trace": {"attempts": 1, "validation_errors_count": 0}}
 
 
 def test_failed_step_span_is_marked_as_an_error(fake_tracing: FakeClient) -> None:
@@ -163,10 +170,12 @@ def test_failed_step_span_is_marked_as_an_error(fake_tracing: FakeClient) -> Non
     ))
 
     assert execution.metadata["failed_step"] in {"Part Geometry: base", "Part Geometry: pad"}
-    assert any(name == "Part Geometry: pad" for name, _ in fake_tracing.error_levels)
-    pad = next(span for span in fake_tracing.spans if span.name == "Part Geometry: pad")
-    assert pad.output["trace"]["attempts"] == 2
-    assert pad.output["trace"]["validation_errors"]
+    assert any(name == "Part Geometry" for name, _ in fake_tracing.error_levels)
+    geometry = next(span for span in fake_tracing.spans if span.name == "Part Geometry")
+    assert geometry.output["trace"]["attempts"] == 2
+    assert geometry.output["trace"]["validation_errors_count"] > 0
+    assert geometry.details["status_message"] == "pipeline_step_failed"
+    assert not fake_tracing.sdk_exceptions
     assert not any(span.name == "Assembly Visual Layout Review" for span in fake_tracing.spans)
 
 
@@ -222,14 +231,14 @@ def test_visual_review_traces_preview_and_bounded_return_to_planner(
     returned = [span for span in fake_tracing.spans if span.name == "Assembly Return to Planner"]
     rounds = [span for span in fake_tracing.spans if span.name == "Assembly Round"]
     planners = [span for span in fake_tracing.spans if span.name == "Assembly Planning"]
-    assert [span.output["layout_preview"] for span in reviews] == model.images
+    assert all("layout_preview" not in span.output for span in reviews)
     with Image.open(BytesIO(base64.b64decode(model.images[0].split(",", 1)[1]))) as image:
         assert image.format == "PNG"
     assert reviews[0].output["trace"]["verdict"] == "revise"
     assert "preview_png" not in reviews[0].output["trace"]
     first_review = fake_tracing.spans.index(reviews[0])
-    assert sum(span.name.startswith("Part Material: ") for span in fake_tracing.spans[:first_review]) == 2
-    assert planners[1].inputs["repair"]["conflict"]["diagnostic"] == "Reduce the pad height"
+    assert sum(span.name == "Part Material" for span in fake_tracing.spans[:first_review]) == 2
+    assert "repair" not in planners[1].inputs
     assert all(span.inputs["target"] == "Assembly Planning" for span in returned)
     assert [span.output["remaining"] for span in returned] == ([4] if converges else [4, 3, 2, 1, 0])
     assert [span.inputs["replan_budget"]["used"] for span in rounds] == ([0, 1] if converges else list(range(6)))
@@ -243,3 +252,38 @@ def test_visual_review_traces_preview_and_bounded_return_to_planner(
         assert rounds[-1].output["route"]["action"] == "budget_exhausted"
         assert "composition" not in model.calls
         assert model.calls.count("geometry:base") == 1
+
+
+@pytest.mark.parametrize(("retention", "raw"), [("", False), ("30", False), ("7", True)])
+def test_local_opt_in_preserves_content_but_never_credentials(monkeypatch, retention, raw):
+    client = FakeClient()
+    monkeypatch.setitem(sys.modules, "langfuse", SimpleNamespace(Langfuse=lambda **_kwargs: client))
+    monkeypatch.setattr(tracing, "getproxies", dict)
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "http://127.0.0.1:3000")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test-sensitive")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test-sensitive")
+    monkeypatch.setenv("SHAPEFORGE_TRACE_CONTENT", "1")
+    monkeypatch.setenv("SHAPEFORGE_TRACE_RETENTION_DAYS", retention)
+    with pytest.raises(RuntimeError, match="private exception"):
+        with tracing.trace_pipeline("private prompt", secrets=("explicit-secret",)) as span:
+            span.update(
+                output={"status": "failed", "render": "/tmp/private/assembly_render.png",
+                        "layout_preview": "data:image/png;base64,cGl4ZWxz",
+                        "Authorization": "Basic header-token", "diagnostic": "key was explicit-secret"},
+                status_message="https://login:pw@127.0.0.1:3000 rejected sk-test-sensitive",
+            )
+            raise RuntimeError("private exception")
+    [stored] = client.spans
+    if raw:
+        assert stored.inputs == {"prompt": "private prompt"}
+        assert stored.output["layout_preview"] == "data:image/png;base64,cGl4ZWxz"
+        assert stored.output["Authorization"] == "[REDACTED]"
+    else:
+        assert stored.inputs == {}
+        assert stored.output == {"status": "failed", "render": "assembly_render.png"}
+    assert stored.details["metadata"]["trace_schema_version"] == 1
+    assert client.sdk_exceptions == []
+    assert client.flushed == 1
+    snapshot = json.dumps(stored.details)
+    for secret in ("explicit-secret", "header-token", "sk-test-sensitive", "login:pw", "private exception"):
+        assert secret not in snapshot

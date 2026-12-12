@@ -840,10 +840,10 @@ def _assembly_cache(
 
 
 def _step_evidence(
-    step: PipelineStep, params: dict[str, Any], context: ExecutionContext, result: Any,
+    step: PipelineStep, params: dict[str, Any], context: ExecutionContext, result: Any, *, include_content: bool,
 ) -> dict[str, Any]:
-    """Span output: the step result plus the validation trace that produced it."""
-    evidence: dict[str, Any] = {"result": result}
+    """Keep validation evidence in metadata; attach results only in content mode."""
+    evidence: dict[str, Any] = {"result": result} if include_content else {}
     section = None
     key = None
     if step.function == "assembly_plan":
@@ -868,7 +868,7 @@ def _step_evidence(
         else:
             trace = traces
         if isinstance(trace, dict):
-            if section == "visual_review" and (preview := trace.get("preview_png")):
+            if include_content and section == "visual_review" and (preview := trace.get("preview_png")):
                 # The Langfuse SDK uploads data URIs as media, linked to this observation.
                 evidence["layout_preview"] = f"data:image/png;base64,{preview}"
             evidence["trace"] = (
@@ -1450,7 +1450,9 @@ class Orchestrator:
                     step.result = await agent.execute(step.function, resolved_params, context)
                 finally:
                     if span is not None:
-                        span.update(output=_step_evidence(step, resolved_params, context, step.result))
+                        span.update(output=_step_evidence(
+                            step, resolved_params, context, step.result, include_content=span.include_content,
+                        ))
                 step.status = StepStatus.COMPLETED
         except Exception as e:
             if step.agent == "generative" and isinstance(e, (GenerativeError, LLMError)):
