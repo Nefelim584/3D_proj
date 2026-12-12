@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {"id": "plaque-count", "kind": "count", "count": 1},
+    {"id": "plaque-width", "kind": "size", "axis": "x", "meters": 0.4},
+    {"id": "plaque-depth", "kind": "size", "axis": "y", "meters": 0.03},
+    {"id": "plaque-height", "kind": "size", "axis": "z", "meters": 0.3},
+    {"id": "black-finish", "kind": "surface", "base_color": "#141414", "rgb_tolerance": 24}
+  ]
+}

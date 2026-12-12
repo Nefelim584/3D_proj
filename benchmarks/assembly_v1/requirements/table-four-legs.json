@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {"id": "table-width", "kind": "size", "axis": "x", "meters": 1.2},
+    {"id": "table-depth", "kind": "size", "axis": "y", "meters": 0.7},
+    {"id": "table-height", "kind": "size", "axis": "z", "meters": 0.75},
+    {"id": "four-legs", "kind": "count", "part": "leg", "count": 4},
+    {"id": "top-on-legs", "kind": "support", "part": "top", "by": "leg"},
+    {"id": "legs-on-ground", "kind": "support", "part": "leg", "by": null}
+  ]
+}

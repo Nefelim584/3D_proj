@@ -1,0 +1,221 @@
+{
+  "schema_version": 1,
+  "case_id": "column-single",
+  "kind": "known_negative",
+  "source": "authored",
+  "scene": {
+    "schema_version": 1,
+    "prompt": "A square column, 200 mm x 200 mm and 1.5 m overall, painted light grey.",
+    "plan": {
+      "name": "square_column",
+      "size_m": [
+        0.25,
+        0.2,
+        1.5
+      ],
+      "root": "column",
+      "instances": [
+        {
+          "id": "column",
+          "part": "column"
+        }
+      ],
+      "parts": [
+        {
+          "id": "column",
+          "purpose": "square column",
+          "size_m": [
+            0.25,
+            0.2,
+            1.5
+          ],
+          "up": "+z",
+          "front": "-y",
+          "anchors": []
+        }
+      ],
+      "joints": []
+    },
+    "parts": [
+      {
+        "part_id": "column",
+        "geometry": {
+          "vertices_m": [
+            [
+              0.25,
+              0.0,
+              0.0
+            ],
+            [
+              0.25,
+              0.2,
+              0.0
+            ],
+            [
+              0.0,
+              0.2,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.25,
+              0.0,
+              1.5
+            ],
+            [
+              0.25,
+              0.2,
+              1.5
+            ],
+            [
+              0.0,
+              0.2,
+              1.5
+            ],
+            [
+              0.0,
+              0.0,
+              1.5
+            ]
+          ],
+          "faces": [
+            [
+              3,
+              2,
+              1
+            ],
+            [
+              3,
+              1,
+              0
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ],
+          "method": "mesh"
+        },
+        "material": {
+          "base_color": "#9a9a9a",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      }
+    ],
+    "instances": [
+      {
+        "id": "column",
+        "part": "column",
+        "location": [
+          0.0,
+          0.0,
+          0.75
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ],
+    "bounds": {
+      "min": [
+        -0.125,
+        -0.1,
+        0.0
+      ],
+      "max": [
+        0.125,
+        0.1,
+        1.5
+      ]
+    },
+    "size_m": [
+      0.25,
+      0.2,
+      1.5
+    ],
+    "warnings": [],
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 1200,
+        "resolution_y": 800,
+        "samples": 128,
+        "denoise": true
+      },
+      "camera": {
+        "direction": [
+          0.35,
+          -0.5,
+          0.95
+        ],
+        "focal_length": 50.0
+      },
+      "lighting": {
+        "rig": "THREE_POINT",
+        "params": {}
+      }
+    }
+  },
+  "expected": {
+    "status": "failed",
+    "checks": {
+      "single-column": "ok",
+      "column-width": "failed",
+      "column-depth": "ok",
+      "column-height": "ok"
+    }
+  }
+}

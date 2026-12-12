@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {
+      "id": "panel-width",
+      "kind": "size",
+      "axis": "x",
+      "meters": 0.6
+    },
+    {
+      "id": "panel-height",
+      "kind": "size",
+      "axis": "z",
+      "meters": 1.2
+    },
+    {
+      "id": "joint-near-bottom",
+      "kind": "joint",
+      "a": "board1",
+      "b": "board2",
+      "axis": "z",
+      "meters": 0.1,
+      "tolerance_m": 0.005
+    }
+  ]
+}

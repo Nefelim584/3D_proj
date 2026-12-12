@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "plaque-single",
+      "prompt": "A single wall plaque, overall width 40 cm, overall depth 3 cm and overall height 30 cm, painted black.",
+      "requirements": "requirements/plaque-single.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/plaque-single.conforming.json",
+        "known_negative": "candidates/plaque-single.known_negative.json"
+      }
+    },
+    {
+      "id": "table-four-legs",
+      "prompt": "A dining table, overall width 1.2 m, overall depth 0.7 m and overall height 0.75 m, with four legs.",
+      "requirements": "requirements/table-four-legs.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/table-four-legs.conforming.json",
+        "known_negative": "candidates/table-four-legs.known_negative.json"
+      }
+    },
+    {
+      "id": "stool-four-legs",
+      "prompt": "A wooden stool with a 35 x 35 cm seat 3 cm thick, four 4 x 4 cm legs 42 cm tall in the corners, overall height 45 cm and an oiled oak finish.",
+      "requirements": "requirements/stool-four-legs.json",
+      "expected_verdict": "unverified",
+      "candidates": {
+        "conforming": "candidates/stool-four-legs.conforming.json",
+        "known_negative": "candidates/stool-four-legs.known_negative.json"
+      }
+    },
+    {
+      "id": "bench-asymmetry",
+      "prompt": "A bench with an asymmetric backrest 1.1 m wide shifted to the left, overall width 1.2 m, overall depth 0.45 m and overall height 0.8 m.",
+      "requirements": "requirements/bench-asymmetry.json",
+      "expected_verdict": "unverified",
+      "candidates": {
+        "conforming": "candidates/bench-asymmetry.conforming.json",
+        "known_negative": "candidates/bench-asymmetry.known_negative.json"
+      }
+    },
+    {
+      "id": "panel-joint-middle",
+      "prompt": "A wall panel of two equal 60 cm high boards with a horizontal butt joint at mid-height, overall width 60 cm and overall height 120 cm.",
+      "requirements": "requirements/panel-joint-middle.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/panel-joint-middle.conforming.json",
+        "known_negative": "candidates/panel-joint-middle.known_negative.json"
+      }
+    },
+    {
+      "id": "panel-joint-end",
+      "prompt": "A wall panel of two boards with a horizontal butt joint 10 cm from the bottom end, overall width 60 cm and overall height 120 cm.",
+      "requirements": "requirements/panel-joint-end.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/panel-joint-end.conforming.json",
+        "known_negative": "candidates/panel-joint-end.known_negative.json"
+      }
+    },
+    {
+      "id": "console-dimensions",
+      "prompt": "A console table, overall width 1.0 m, overall depth 0.35 m and overall height 0.75 m, with four legs.",
+      "requirements": "requirements/console-dimensions.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/console-dimensions.conforming.json",
+        "known_negative": "candidates/console-dimensions.known_negative.json"
+      }
+    },
+    {
+      "id": "table-glossy-white",
+      "prompt": "A low table, overall width 1.0 m, overall depth 0.5 m and overall height 0.4 m, with a glossy white top and four legs.",
+      "requirements": "requirements/table-glossy-white.json",
+      "expected_verdict": "unverified",
+      "candidates": {
+        "conforming": "candidates/table-glossy-white.conforming.json",
+        "known_negative": "candidates/table-glossy-white.known_negative.json"
+      }
+    },
+    {
+      "id": "shelves-five",
+      "prompt": "A ladder shelving unit with five identical shelves between two side rails, overall width 0.8 m, overall depth 0.3 m and overall height 1.8 m.",
+      "requirements": "requirements/shelves-five.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/shelves-five.conforming.json",
+        "known_negative": "candidates/shelves-five.known_negative.json"
+      }
+    },
+    {
+      "id": "column-single",
+      "prompt": "A square column, 200 mm x 200 mm and 1.5 m overall, painted light grey.",
+      "requirements": "requirements/column-single.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/column-single.conforming.json",
+        "known_negative": "candidates/column-single.known_negative.json"
+      }
+    },
+    {
+      "id": "panel-joint-shift",
+      "prompt": "A wall panel of two boards, overall width 60 cm and overall height 120 cm, with a horizontal butt joint 10 cm from the bottom end.",
+      "requirements": "requirements/panel-joint-shift.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/panel-joint-shift.conforming.json",
+        "known_negative": "candidates/panel-joint-shift.known_negative.json"
+      }
+    },
+    {
+      "id": "round-handle",
+      "prompt": "A round wooden handle, 6 cm diameter and 50 cm long.",
+      "requirements": "requirements/round-handle.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/round-handle.conforming.json",
+        "known_negative": "candidates/round-handle.known_negative.json"
+      }
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {
+      "id": "handle-length",
+      "kind": "size",
+      "axis": "z",
+      "meters": 0.5
+    },
+    {
+      "id": "round-section",
+      "kind": "round",
+      "part": "handle",
+      "axis": "z"
+    }
+  ]
+}

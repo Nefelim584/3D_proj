@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "case_id": "plaque-single",
+  "kind": "conforming",
+  "source": "authored",
+  "scene": {
+    "schema_version": 1,
+    "prompt": "A single wall plaque, overall width 40 cm, overall depth 3 cm and overall height 30 cm, painted black.",
+    "plan": {
+      "name": "wall_plaque",
+      "size_m": [
+        0.4,
+        0.03,
+        0.3
+      ],
+      "root": "plaque",
+      "instances": [
+        {
+          "id": "plaque",
+          "part": "plaque"
+        }
+      ],
+      "parts": [
+        {
+          "id": "plaque",
+          "purpose": "plaque",
+          "size_m": [
+            0.4,
+            0.03,
+            0.3
+          ],
+          "up": "+z",
+          "front": "-y",
+          "anchors": []
+        }
+      ],
+      "joints": []
+    },
+    "parts": [
+      {
+        "part_id": "plaque",
+        "geometry": {
+          "vertices_m": [
+            [
+              0.4,
+              0.0,
+              0.0
+            ],
+            [
+              0.4,
+              0.03,
+              0.0
+            ],
+            [
+              0.0,
+              0.03,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.4,
+              0.0,
+              0.3
+            ],
+            [
+              0.4,
+              0.03,
+              0.3
+            ],
+            [
+              0.0,
+              0.03,
+              0.3
+            ],
+            [
+              0.0,
+              0.0,
+              0.3
+            ]
+          ],
+          "faces": [
+            [
+              3,
+              2,
+              1
+            ],
+            [
+              3,
+              1,
+              0
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ],
+          "method": "mesh"
+        },
+        "material": {
+          "base_color": "#141414",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      }
+    ],
+    "instances": [
+      {
+        "id": "plaque",
+        "part": "plaque",
+        "location": [
+          0.0,
+          0.0,
+          0.15
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ],
+    "bounds": {
+      "min": [
+        -0.2,
+        -0.015,
+        0.0
+      ],
+      "max": [
+        0.2,
+        0.015,
+        0.3
+      ]
+    },
+    "size_m": [
+      0.4,
+      0.03,
+      0.3
+    ],
+    "warnings": [],
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 1200,
+        "resolution_y": 800,
+        "samples": 128,
+        "denoise": true
+      },
+      "camera": {
+        "direction": [
+          0.35,
+          -0.5,
+          0.95
+        ],
+        "focal_length": 50.0
+      },
+      "lighting": {
+        "rig": "THREE_POINT",
+        "params": {}
+      }
+    }
+  },
+  "expected": {
+    "status": "ok",
+    "checks": {
+      "plaque-count": "ok",
+      "plaque-width": "ok",
+      "plaque-depth": "ok",
+      "plaque-height": "ok",
+      "black-finish": "ok"
+    }
+  }
+}

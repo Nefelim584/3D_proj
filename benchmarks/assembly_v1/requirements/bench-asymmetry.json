@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {"id": "bench-width", "kind": "size", "axis": "x", "meters": 1.2},
+    {"id": "bench-depth", "kind": "size", "axis": "y", "meters": 0.45},
+    {"id": "bench-height", "kind": "size", "axis": "z", "meters": 0.8},
+    {"id": "backrest-width", "kind": "size", "part": "backrest", "axis": "x", "meters": 1.1},
+    {"id": "backrest-thin", "kind": "thin_axis", "part": "backrest", "axis": "y"},
+    {"id": "asymmetric-backrest", "kind": "unverified", "detail": "Compare the backrest offset and lean against the prompt by eye."}
+  ]
+}

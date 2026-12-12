@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {"id": "unit-width", "kind": "size", "axis": "x", "meters": 0.8},
+    {"id": "unit-depth", "kind": "size", "axis": "y", "meters": 0.3},
+    {"id": "unit-height", "kind": "size", "axis": "z", "meters": 1.8},
+    {"id": "five-shelves", "kind": "count", "part": "shelf", "count": 5},
+    {"id": "two-rails", "kind": "count", "part": "rail", "count": 2},
+    {"id": "shelf-thin", "kind": "thin_axis", "part": "shelf", "axis": "z"}
+  ]
+}

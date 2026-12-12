@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {"id": "low-table-width", "kind": "size", "axis": "x", "meters": 1.0},
+    {"id": "low-table-depth", "kind": "size", "axis": "y", "meters": 0.5},
+    {"id": "low-table-height", "kind": "size", "axis": "z", "meters": 0.4},
+    {"id": "white-top", "kind": "surface", "part": "top", "base_color": "#ffffff", "rgb_tolerance": 16},
+    {"id": "glossy-sheen", "kind": "unverified", "detail": "Check the glossy sheen of the top from the render."},
+    {"id": "four-legs", "kind": "count", "part": "leg", "count": 4}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {"id": "single-column", "kind": "count", "count": 1},
+    {"id": "column-width", "kind": "size", "axis": "x", "meters": 0.2},
+    {"id": "column-depth", "kind": "size", "axis": "y", "meters": 0.2},
+    {"id": "column-height", "kind": "size", "axis": "z", "meters": 1.5}
+  ]
+}

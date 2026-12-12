@@ -1,0 +1,611 @@
+{
+  "schema_version": 1,
+  "case_id": "shelves-five",
+  "kind": "conforming",
+  "source": "authored",
+  "scene": {
+    "schema_version": 1,
+    "prompt": "A ladder shelving unit with five identical shelves between two side rails, overall width 0.8 m, overall depth 0.3 m and overall height 1.8 m.",
+    "plan": {
+      "name": "ladder_shelf",
+      "size_m": [
+        0.8,
+        0.3,
+        1.8
+      ],
+      "root": "rail1",
+      "instances": [
+        {
+          "id": "rail1",
+          "part": "rail"
+        },
+        {
+          "id": "shelf1",
+          "part": "shelf"
+        },
+        {
+          "id": "shelf2",
+          "part": "shelf"
+        },
+        {
+          "id": "shelf3",
+          "part": "shelf"
+        },
+        {
+          "id": "shelf4",
+          "part": "shelf"
+        },
+        {
+          "id": "shelf5",
+          "part": "shelf"
+        },
+        {
+          "id": "rail2",
+          "part": "rail"
+        }
+      ],
+      "parts": [
+        {
+          "id": "rail",
+          "purpose": "side rail",
+          "size_m": [
+            0.02,
+            0.3,
+            1.8
+          ],
+          "up": "+z",
+          "front": "-y",
+          "anchors": [
+            {
+              "id": "s1",
+              "position": [
+                1.0,
+                0.5,
+                0.055555556
+              ],
+              "normal": "+x"
+            },
+            {
+              "id": "s2",
+              "position": [
+                1.0,
+                0.5,
+                0.277777778
+              ],
+              "normal": "+x"
+            },
+            {
+              "id": "s3",
+              "position": [
+                1.0,
+                0.5,
+                0.5
+              ],
+              "normal": "+x"
+            },
+            {
+              "id": "s4",
+              "position": [
+                1.0,
+                0.5,
+                0.722222222
+              ],
+              "normal": "+x"
+            },
+            {
+              "id": "s5",
+              "position": [
+                1.0,
+                0.5,
+                0.944444444
+              ],
+              "normal": "+x"
+            },
+            {
+              "id": "base",
+              "position": [
+                1.0,
+                0.5,
+                0.0
+              ],
+              "normal": "-z"
+            }
+          ]
+        },
+        {
+          "id": "shelf",
+          "purpose": "shelf board",
+          "size_m": [
+            0.76,
+            0.28,
+            0.02
+          ],
+          "up": "+z",
+          "front": "-y",
+          "anchors": [
+            {
+              "id": "top",
+              "position": [
+                0.5,
+                0.5,
+                1.0
+              ],
+              "normal": "+z"
+            },
+            {
+              "id": "bottom",
+              "position": [
+                0.5,
+                0.5,
+                0.0
+              ],
+              "normal": "-z"
+            },
+            {
+              "id": "left",
+              "position": [
+                0.0,
+                0.5,
+                0.5
+              ],
+              "normal": "-x"
+            },
+            {
+              "id": "right",
+              "position": [
+                1.0,
+                0.5,
+                0.5
+              ],
+              "normal": "+x"
+            }
+          ]
+        }
+      ],
+      "joints": [
+        {
+          "parent": {
+            "instance": "rail1",
+            "anchor": "s1"
+          },
+          "child": {
+            "instance": "shelf1",
+            "anchor": "left"
+          }
+        },
+        {
+          "parent": {
+            "instance": "rail1",
+            "anchor": "s2"
+          },
+          "child": {
+            "instance": "shelf2",
+            "anchor": "left"
+          }
+        },
+        {
+          "parent": {
+            "instance": "rail1",
+            "anchor": "s3"
+          },
+          "child": {
+            "instance": "shelf3",
+            "anchor": "left"
+          }
+        },
+        {
+          "parent": {
+            "instance": "rail1",
+            "anchor": "s4"
+          },
+          "child": {
+            "instance": "shelf4",
+            "anchor": "left"
+          }
+        },
+        {
+          "parent": {
+            "instance": "rail1",
+            "anchor": "s5"
+          },
+          "child": {
+            "instance": "shelf5",
+            "anchor": "left"
+          }
+        },
+        {
+          "parent": {
+            "instance": "shelf1",
+            "anchor": "right"
+          },
+          "child": {
+            "instance": "rail2",
+            "anchor": "base"
+          }
+        }
+      ]
+    },
+    "parts": [
+      {
+        "part_id": "rail",
+        "geometry": {
+          "vertices_m": [
+            [
+              0.02,
+              0.0,
+              0.0
+            ],
+            [
+              0.02,
+              0.3,
+              0.0
+            ],
+            [
+              0.0,
+              0.3,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.02,
+              0.0,
+              1.8
+            ],
+            [
+              0.02,
+              0.3,
+              1.8
+            ],
+            [
+              0.0,
+              0.3,
+              1.8
+            ],
+            [
+              0.0,
+              0.0,
+              1.8
+            ]
+          ],
+          "faces": [
+            [
+              3,
+              2,
+              1
+            ],
+            [
+              3,
+              1,
+              0
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ],
+          "method": "mesh"
+        },
+        "material": {
+          "base_color": "#a87c4f",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      },
+      {
+        "part_id": "shelf",
+        "geometry": {
+          "vertices_m": [
+            [
+              0.76,
+              0.0,
+              0.0
+            ],
+            [
+              0.76,
+              0.28,
+              0.0
+            ],
+            [
+              0.0,
+              0.28,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.76,
+              0.0,
+              0.02
+            ],
+            [
+              0.76,
+              0.28,
+              0.02
+            ],
+            [
+              0.0,
+              0.28,
+              0.02
+            ],
+            [
+              0.0,
+              0.0,
+              0.02
+            ]
+          ],
+          "faces": [
+            [
+              3,
+              2,
+              1
+            ],
+            [
+              3,
+              1,
+              0
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ],
+          "method": "mesh"
+        },
+        "material": {
+          "base_color": "#c2986a",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      }
+    ],
+    "instances": [
+      {
+        "id": "rail1",
+        "part": "rail",
+        "location": [
+          -0.39,
+          0.0,
+          0.9
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "shelf1",
+        "part": "shelf",
+        "location": [
+          0.0,
+          0.0,
+          0.11
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "shelf2",
+        "part": "shelf",
+        "location": [
+          0.0,
+          0.0,
+          0.51
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "shelf3",
+        "part": "shelf",
+        "location": [
+          0.0,
+          0.0,
+          0.91
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "shelf4",
+        "part": "shelf",
+        "location": [
+          0.0,
+          0.0,
+          1.31
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "shelf5",
+        "part": "shelf",
+        "location": [
+          0.0,
+          0.0,
+          1.71
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "id": "rail2",
+        "part": "rail",
+        "location": [
+          0.39,
+          0.0,
+          0.9
+        ],
+        "rotation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    ],
+    "bounds": {
+      "min": [
+        -0.4,
+        -0.15,
+        0.0
+      ],
+      "max": [
+        0.4,
+        0.15,
+        1.8
+      ]
+    },
+    "size_m": [
+      0.8,
+      0.3,
+      1.8
+    ],
+    "warnings": [],
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 1200,
+        "resolution_y": 800,
+        "samples": 128,
+        "denoise": true
+      },
+      "camera": {
+        "direction": [
+          0.35,
+          -0.5,
+          0.95
+        ],
+        "focal_length": 50.0
+      },
+      "lighting": {
+        "rig": "THREE_POINT",
+        "params": {}
+      }
+    }
+  },
+  "expected": {
+    "status": "ok",
+    "checks": {
+      "unit-width": "ok",
+      "unit-depth": "ok",
+      "unit-height": "ok",
+      "five-shelves": "ok",
+      "two-rails": "ok",
+      "shelf-thin": "ok"
+    }
+  }
+}
