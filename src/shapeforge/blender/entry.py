@@ -133,7 +133,7 @@ def main(argv: list[str]) -> int:
     print(f"ShapeForge: built {len(scene.objects)} structure(s), {count} mesh object(s)")
 
     if args.blend:
-        bpy.ops.wm.save_as_mainfile(filepath=str(Path(args.blend).resolve()))
+        bpy.ops.wm.save_as_mainfile(filepath=str(Path(args.blend).resolve()), compress=False)
         print(f"ShapeForge: saved {args.blend}")
     if args.glb:
         bpy.ops.export_scene.gltf(filepath=str(Path(args.glb).resolve()), export_format="GLB")

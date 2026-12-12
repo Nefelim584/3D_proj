@@ -3,6 +3,13 @@
 The daemon speaks newline-delimited JSON-RPC over stdin/stdout. This client owns
 the subprocess, queues outgoing requests, matches responses to ids, supervises
 the process, and restarts it after a crash.
+
+Besides transport, the client is the first half of the Blender trust boundary:
+every request is validated against the versioned RPC contract before it is
+serialized, and an optional *assembly profile* narrows that contract to the
+operations, paths, budgets and render settings a Text → 3D attempt needs. The
+daemon repeats the same checks for direct RPC, so a caller cannot bypass them
+by talking to Blender itself.
 """
 
 from __future__ import annotations
@@ -10,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
 import time
 from collections import deque
@@ -17,7 +25,69 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .confinement import (
+    IsolationUnavailable,
+    LaunchPlan,
+    ResourceLimits,
+    plan_launch,
+)
+from .profile import (
+    MAX_RESPONSE_BYTES,
+    AssemblyProfile,
+    ProfileError,
+    frame_limit,
+    validate_request,
+)
+
 logger = logging.getLogger("shapeforge.blender.client")
+
+# Opt-in environment switch for unattended runs: when set to 1/true/yes, an
+# assembly profile refuses to start without working OS confinement. The value
+# is recorded in ``isolation_status`` either way.
+REQUIRE_ISOLATION_ENV = "SHAPEFORGE_REQUIRE_BLENDER_ISOLATION"
+# Passed to the daemon so it can arm the same profile for direct RPC.
+ASSEMBLY_ENV_WORKSPACE = "SHAPEFORGE_ASSEMBLY_WORKSPACE"
+ASSEMBLY_ENV_STRICT = "SHAPEFORGE_ASSEMBLY_STRICT"
+ASSEMBLY_ENV_CONFINEMENT = "SHAPEFORGE_ASSEMBLY_CONFINEMENT"
+
+
+def _env_flag(name: str, *, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _blender_daemon_command(executable: str) -> list[str]:
+    """Default worker argv: factory startup, disabled Python autoexec."""
+    return [
+        executable,
+        "--background",
+        "--factory-startup",
+        "--disable-autoexec",
+        "--python",
+        str(Path(__file__).resolve().with_name("daemon.py")),
+    ]
+
+
+def _hardened_blender_command(command: list[str]) -> list[str]:
+    """Add safety flags an external Blender ``command=`` may omit.
+
+    Only an actual Blender executable is touched: a caller passing a wrapper or
+    a test double keeps its argv intact, and an unrelated program never
+    receives Blender flags. Existing flags are never duplicated.
+    """
+    if not command:
+        return list(command)
+    name = Path(command[0]).name.lower()
+    if not name.startswith("blender"):
+        return list(command)
+    hardened = list(command)
+    if "--factory-startup" not in hardened:
+        hardened.insert(1, "--factory-startup")
+    if "--disable-autoexec" not in hardened:
+        hardened.insert(1, "--disable-autoexec")
+    return hardened
 
 DEFAULT_CALL_TIMEOUT = 60.0
 DEFAULT_METHOD_TIMEOUTS: dict[str, float] = {
@@ -96,6 +166,10 @@ class BlenderSceneLost(BlenderDaemonError):
         self.generation = generation
 
 
+class BlenderIsolationError(BlenderDaemonError):
+    """Strict isolation was requested but no supported mechanism is usable."""
+
+
 class BlenderDaemonClient:
     """Client for the Blender JSON-RPC daemon with a bounded request queue."""
 
@@ -112,6 +186,7 @@ class BlenderDaemonClient:
         default_timeout: float = DEFAULT_CALL_TIMEOUT,
         method_timeouts: Mapping[str, float] | None = None,
         restart_window: float = 60.0,
+        resource_limits: ResourceLimits | None = None,
     ) -> None:
         self.process: asyncio.subprocess.Process | None = None
         self._request_id = 0
@@ -146,6 +221,122 @@ class BlenderDaemonClient:
         self._lifecycle_lock = asyncio.Lock()
         self.scene_lost = False
         self.scene_generation = 0
+        self._resource_limits = resource_limits or ResourceLimits()
+        self._assembly_profile: AssemblyProfile | None = None
+        self._assembly_root: Path | None = None
+        self._launch_plan: LaunchPlan | None = None
+        self._isolation_status: dict[str, object] = {
+            "mode": "default",
+            "confinement": "disabled",
+            "enforced": False,
+            "partial": False,
+            "strict": False,
+            "detail": "no assembly workspace; requests use the full validated RPC contract",
+            "root": None,
+            "limits": self._resource_limits.to_dict(),
+        }
+
+    @property
+    def is_assembly(self) -> bool:
+        """Whether the restricted assembly profile is active."""
+        return self._assembly_profile is not None
+
+    @property
+    def assembly_root(self) -> Path | None:
+        """The private writable root when the assembly profile is active."""
+        return self._assembly_root
+
+    @property
+    def isolation_status(self) -> dict[str, object]:
+        """Last known confinement status; retained after ``stop_daemon``."""
+        return dict(self._isolation_status)
+
+    def enter_assembly_profile(
+        self,
+        workspace: str | Path,
+        *,
+        require_isolation: bool | None = None,
+    ) -> dict[str, object]:
+        """Activate the restricted assembly profile before the daemon starts.
+
+        ``workspace`` is the private per-attempt root. It is created with mode
+        ``0700`` when missing; a symlinked root is rejected so artifact paths
+        cannot be redirected after validation. Restart is disabled because a
+        validated scene cannot be restored mid-export. ``require_isolation``
+        defaults to :data:`REQUIRE_ISOLATION_ENV`.
+        """
+        if self.is_running:
+            raise BlenderDaemonError("cannot change the assembly profile while the daemon is running")
+        root = Path(workspace)
+        try:
+            resolved = root.resolve(strict=False)
+        except OSError as exc:
+            raise ProfileError(f"assembly workspace is not usable: {exc}") from None
+        if root.is_symlink():
+            # Only the final component matters: validation, confinement and the
+            # OS must agree on one root. Ancestor symlinks such as ``/tmp`` are
+            # normalized by ``resolve`` and are not a redirection of the root.
+            raise ProfileError("assembly workspace must not be a symlink")
+        resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not resolved.is_dir():
+            raise ProfileError(f"assembly workspace is not a directory: {resolved}")
+        (resolved / "home").mkdir(mode=0o700, exist_ok=True)
+        (resolved / "tmp").mkdir(mode=0o700, exist_ok=True)
+        if require_isolation is None:
+            require_isolation = _env_flag(REQUIRE_ISOLATION_ENV, default=False)
+        self._assembly_root = resolved
+        self._assembly_profile = AssemblyProfile(root=resolved, strict=bool(require_isolation))
+        self._auto_restart = False
+        self._isolation_status = {
+            "mode": "assembly",
+            "confinement": "pending",
+            "enforced": False,
+            "partial": False,
+            "strict": bool(require_isolation),
+            "detail": "assembly profile armed; the worker has not started yet",
+            "root": str(resolved),
+            "limits": self._resource_limits.to_dict(),
+        }
+        return dict(self._isolation_status)
+
+    def _build_launch_plan(self, command: list[str]) -> LaunchPlan:
+        """Derive the confined launch plan, recording the honest status."""
+        if not self.is_assembly:
+            plan = LaunchPlan(
+                command=list(command), env={}, limits=self._resource_limits,
+                mode="default", confinement="disabled", confined=False, partial=False,
+                detail=str(self._isolation_status["detail"]),
+            )
+            self._launch_plan = plan
+            return plan
+        profile = self._assembly_profile
+        assert profile is not None
+        try:
+            plan = plan_launch(
+                command,
+                root=profile.root,
+                require_isolation=profile.strict,
+                limits=self._resource_limits,
+            )
+        except IsolationUnavailable as exc:
+            self._isolation_status = {
+                **self._isolation_status,
+                "confinement": "unavailable",
+                "enforced": False,
+                "detail": str(exc),
+            }
+            raise BlenderIsolationError(f"strict Blender isolation is unavailable: {exc}") from None
+        plan.env[ASSEMBLY_ENV_WORKSPACE] = str(profile.root)
+        plan.env[ASSEMBLY_ENV_CONFINEMENT] = plan.confinement
+        if profile.strict:
+            plan.env[ASSEMBLY_ENV_STRICT] = "1"
+        self._launch_plan = plan
+        self._isolation_status = plan.status(strict=profile.strict)
+        if not plan.confined:
+            logger.warning(
+                "Blender worker is NOT isolated (%s): %s", plan.confinement, plan.detail
+            )
+        return plan
 
     @property
     def restarts_in_window(self) -> int:
@@ -174,6 +365,8 @@ class BlenderDaemonClient:
         command: list[str] | None = None,
         startup_timeout: float = 30.0,
         auto_restart: bool | None = None,
+        assembly_workspace: str | Path | None = None,
+        require_isolation: bool | None = None,
     ) -> None:
         """Start Blender with the daemon script and wait for its ready message.
 
@@ -181,8 +374,18 @@ class BlenderDaemonClient:
         so a direct start cannot race a watchdog restart into a second
         process. An explicit start also clears the stopped latch armed by
         ``stop_daemon``; it is the only way to run a stopped daemon again.
+
+        ``assembly_workspace`` activates the restricted assembly profile before
+        spawning (see :meth:`enter_assembly_profile`). ``require_isolation``
+        overrides :data:`REQUIRE_ISOLATION_ENV`; when isolation is required and
+        unavailable, or an assembly workspace is given with ``auto_restart``
+        explicitly enabled, the start fails.
         """
         async with self._lifecycle_lock:
+            if assembly_workspace is not None:
+                self.enter_assembly_profile(
+                    assembly_workspace, require_isolation=require_isolation
+                )
             self._stopped = False
             await self._start_locked(
                 blender_executable,
@@ -201,6 +404,11 @@ class BlenderDaemonClient:
     ) -> None:
         """Spawn the daemon and wait for its ready message (lock held)."""
         if auto_restart is not None:
+            if self.is_assembly and auto_restart:
+                raise BlenderDaemonError(
+                    "the assembly profile requires auto_restart=False: a replaced daemon "
+                    "cannot restore the validated scene mid-export"
+                )
             self._auto_restart = auto_restart
         if self.is_running:
             return
@@ -209,26 +417,30 @@ class BlenderDaemonClient:
 
         if command is None:
             executable = shutil.which(blender_executable) or blender_executable
-            daemon_script = Path(__file__).resolve().with_name("daemon.py")
-            command = [
-                executable,
-                "--background",
-                "--factory-startup",
-                "--python",
-                str(daemon_script),
-            ]
+            command = _blender_daemon_command(executable)
+        elif self.is_assembly:
+            command = _hardened_blender_command(command)
+
+        plan = self._build_launch_plan(command)
         self._command = list(command)
         self._startup_timeout = startup_timeout
         self._stopping = False
         self._starting = True
 
+        spawn_kwargs: dict[str, Any] = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if self.is_assembly:
+            # Limits travel as env values and are applied by the worker before
+            # it reads any request; ``preexec_fn`` is unsafe in a threaded host.
+            spawn_kwargs["env"] = {**plan.env, **plan.limits.to_env()}
+            # Bound a single response line so a runaway readback cannot grow
+            # the reader buffer without limit.
+            spawn_kwargs["limit"] = MAX_RESPONSE_BYTES
         try:
-            self.process = await asyncio.create_subprocess_exec(
-                *command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            self.process = await asyncio.create_subprocess_exec(*plan.command, **spawn_kwargs)
         except (OSError, ValueError) as exc:
             self._starting = False
             self.process = None
@@ -298,17 +510,36 @@ class BlenderDaemonClient:
         errors. Retrying a scene-mutating method is rejected: the daemon may
         still execute the abandoned or delivered request. ``retry_on_timeout``
         is likewise opt-in for idempotent reads only.
+
+        In the assembly profile every request is validated against the
+        versioned contract before it is serialized, and the daemon validates
+        every request again before dispatch. A disallowed method, path,
+        argument or budget raises
+        :class:`~shapeforge.blender.profile.ProfileError` (a ``ValueError``)
+        and nothing is sent to Blender.
         """
         if method in MUTATING_METHODS and (retries > 0 or retry_on_timeout):
             raise ValueError(
                 f"Blender RPC {method!r} mutates the scene; retries are not allowed"
             )
+        profile = self._assembly_profile
+        # The assembly profile is the narrowed, strict contract: reject before
+        # serialization. The default contract is enforced by the daemon, which
+        # validates every request (including direct ones) before dispatch.
+        triangles = (
+            validate_request(method, {} if params is None else params, assembly=profile)
+            if profile is not None
+            else 0
+        )
         effective_timeout = self._resolve_timeout(method, timeout)
         attempts = max(0, int(retries)) + 1
         last_error: Exception | None = None
         for attempt in range(attempts):
             try:
-                return await self._call_once(method, params, effective_timeout)
+                result = await self._call_once(method, params, effective_timeout)
+                if profile is not None:
+                    profile.record(method, triangles)
+                return result
             except BlenderSceneLost:
                 raise
             except BlenderDaemonError as exc:
@@ -368,9 +599,14 @@ class BlenderDaemonClient:
                         loop = asyncio.get_running_loop()
                         future: asyncio.Future[Any] = loop.create_future()
                         self._pending[request_id] = future
-                        await self._write_queue.put(
-                            (request_id, (json.dumps(request) + "\n").encode("utf-8"))
-                        )
+                        payload = (json.dumps(request, allow_nan=False) + "\n").encode("utf-8")
+                        frame_cap = frame_limit(self._assembly_profile is not None)
+                        if len(payload) > frame_cap:
+                            raise ProfileError(
+                                f"RPC {method!r} serializes to {len(payload)} bytes; "
+                                f"limit is {frame_cap}"
+                            )
+                        await self._write_queue.put((request_id, payload))
                         result = await future
                         if method == "clear_scene" and self.process is process:
                             self.scene_lost = False
@@ -677,7 +913,11 @@ class BlenderDaemonClient:
             return
 
         while True:
-            line = await process.stdout.readline()
+            try:
+                line = await process.stdout.readline()
+            except ValueError:
+                logger.error("Blender daemon response exceeded the %s-byte limit", MAX_RESPONSE_BYTES)
+                break
             if not line:
                 break
             text = line.decode("utf-8", errors="replace").strip()

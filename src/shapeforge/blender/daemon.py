@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import resource
 import sys
 import traceback
 import uuid
@@ -22,6 +24,21 @@ PROJECT_SRC = Path(__file__).resolve().parents[2]
 if str(PROJECT_SRC) not in sys.path:
     sys.path.insert(0, str(PROJECT_SRC))
 
+# The daemon repeats the client's contract checks so a direct RPC cannot get a
+# wider surface than the pipeline grants. Imported after the sys.path fix.
+from shapeforge.assembly_limits import check_artifact_size  # noqa: E402
+from shapeforge.blender.profile import (  # noqa: E402
+    MAX_FRAME_BYTES,
+    AssemblyProfile,
+    ProfileError,
+    frame_limit,
+    validate_request,
+)
+from shapeforge.wire_json import decode_json_object  # noqa: E402
+
+ASSEMBLY_ENV_WORKSPACE = "SHAPEFORGE_ASSEMBLY_WORKSPACE"
+ASSEMBLY_ENV_STRICT = "SHAPEFORGE_ASSEMBLY_STRICT"
+
 # Configure logging to stderr so it doesn't interfere with JSON-RPC on stdout
 logging.basicConfig(
     level=logging.INFO,
@@ -29,6 +46,9 @@ logging.basicConfig(
     stream=sys.stderr,
 )
 logger = logging.getLogger("shapeforge.blender.daemon")
+
+# Armed by :func:`main` when the client launched a restricted assembly worker.
+_assembly_profile: AssemblyProfile | None = None
 
 # ─── JSON-RPC Protocol ──────────────────────────────────────────────────────
 
@@ -977,6 +997,50 @@ def set_lighting(params: dict[str, Any]) -> dict[str, Any]:
     return {"lights": lights}
 
 
+def _check_written_artifact(path: Path, label: str) -> None:
+    """Reject a missing, empty, oversized or non-regular produced artifact."""
+    try:
+        check_artifact_size(path, label)
+    except ValueError as exc:
+        raise JsonRpcError(EXECUTION_FAILED, str(exc)) from None
+
+
+_ENGINE_CANDIDATES = {
+    "EEVEE": ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"),
+    "BLENDER_EEVEE_NEXT": ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"),
+    "BLENDER_EEVEE": ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"),
+    "WORKBENCH": ("BLENDER_WORKBENCH",),
+    "BLENDER_WORKBENCH": ("BLENDER_WORKBENCH",),
+    "CYCLES": ("CYCLES",),
+}
+
+
+def _apply_render_engine(scene: Any, value: object) -> str:
+    """Assign a bounded, validated render engine to the scene.
+
+    ``enum_items`` is not a reliable capability probe in every Blender build,
+    so the assignment itself decides: the first candidate the build accepts
+    wins, and an unknown engine is rejected instead of being passed through.
+    """
+    text = str(value or "CYCLES").upper()
+    candidates = _ENGINE_CANDIDATES.get(text, ())
+    if not candidates:
+        raise JsonRpcError(
+            INVALID_PARAMETER,
+            f"render engine {text!r} is not supported; choose CYCLES, EEVEE or WORKBENCH",
+        )
+    for candidate in candidates:
+        try:
+            scene.render.engine = candidate
+        except TypeError:
+            continue
+        return candidate
+    raise JsonRpcError(
+        INVALID_PARAMETER,
+        f"render engine {text!r} is not available in this Blender build",
+    )
+
+
 @register_method("render")
 def render_op(params: dict[str, Any]) -> dict[str, Any]:
     """Render current scene."""
@@ -995,8 +1059,7 @@ def render_op(params: dict[str, Any]) -> dict[str, Any]:
     scene.render.resolution_y = settings.get("resolution_y", 1000)
     scene.render.resolution_percentage = 100
 
-    engine = settings.get("engine", "CYCLES")
-    scene.render.engine = engine
+    engine = _apply_render_engine(scene, settings.get("engine", "CYCLES"))
 
     if engine == "CYCLES":
         scene.cycles.samples = settings.get("samples", 256)
@@ -1005,6 +1068,7 @@ def render_op(params: dict[str, Any]) -> dict[str, Any]:
 
     bpy.ops.render.render(write_still=True)
 
+    _check_written_artifact(Path(output_path), "render")
     return {"output_path": output_path, "success": True}
 
 
@@ -1019,6 +1083,7 @@ def export_op(params: dict[str, Any]) -> dict[str, Any]:
 
     if fmt.upper() == "GLB":
         bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", export_lights=False, export_cameras=False)
+        _check_written_artifact(Path(path), "GLB")
         return {
             "path": path,
             "format": fmt,
@@ -1045,10 +1110,15 @@ def export_op(params: dict[str, Any]) -> dict[str, Any]:
                 raise JsonRpcError(EXECUTION_FAILED, f"Could not pack image {image.filepath!r}: {exc}") from exc
             if image.packed_file is None:
                 raise JsonRpcError(EXECUTION_FAILED, f"Could not pack image {image.filepath!r}")
-        bpy.ops.wm.save_as_mainfile(filepath=path)
+        if _assembly_profile is not None:
+            # A4 checks the canonical BLEND header without decompressing untrusted data.
+            bpy.ops.wm.save_as_mainfile(filepath=path, compress=False)
+        else:
+            bpy.ops.wm.save_as_mainfile(filepath=path)
     else:
         raise JsonRpcError(INVALID_PARAMETER, f"Unsupported format: {fmt}")
 
+    _check_written_artifact(Path(path), fmt.upper())
     return {"path": path, "format": fmt}
 
 
@@ -1088,14 +1158,23 @@ def export_part_materials_glb_op(params: dict[str, Any]) -> dict[str, Any]:
 
 @register_method("health_check")
 def health_check(params: dict[str, Any]) -> dict[str, Any]:
-    """Health check endpoint."""
-    return {
+    """Health check endpoint, including the enforced profile when armed."""
+    result: dict[str, Any] = {
         "status": "healthy",
         "blender_version": bpy.app.version_string,
         "objects_count": len(bpy.data.objects),
         "meshes_count": len(bpy.data.meshes),
         "materials_count": len(bpy.data.materials),
     }
+    if _assembly_profile is not None:
+        result["profile"] = {
+            "mode": "assembly",
+            "root": str(_assembly_profile.root),
+            "strict": _assembly_profile.strict,
+            "scene_triangles": _assembly_profile.state.triangles,
+            "confinement": os.environ.get("SHAPEFORGE_ASSEMBLY_CONFINEMENT", "unknown"),
+        }
+    return result
 
 
 @register_method("clear_scene")
@@ -1119,7 +1198,14 @@ def clear_scene_op(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _process_request(request: JsonRpcRequest) -> JsonRpcResponse:
-    """Process a single JSON-RPC request."""
+    """Process a single JSON-RPC request.
+
+    The request is validated before dispatch against the same versioned
+    contract the client uses. In the assembly profile this is the second half
+    of the boundary: a direct RPC that skipped the client is still rejected for
+    a disallowed method, an argument outside the budget, or a path outside the
+    attempt root.
+    """
     method_name = request.method
     handler = get_method(method_name)
 
@@ -1130,8 +1216,17 @@ def _process_request(request: JsonRpcRequest) -> JsonRpcResponse:
         )
 
     try:
+        triangles = validate_request(
+            method_name, request.params, assembly=_assembly_profile
+        )
+    except ProfileError as exc:
+        return JsonRpcResponse(
+            id=request.id,
+            error=JsonRpcError(INVALID_PARAMS, str(exc)).to_dict(),
+        )
+
+    try:
         result = handler(request.params)
-        return JsonRpcResponse(id=request.id, result=result)
     except JsonRpcError as e:
         return JsonRpcResponse(id=request.id, error=e.to_dict())
     except Exception as e:
@@ -1140,15 +1235,52 @@ def _process_request(request: JsonRpcRequest) -> JsonRpcResponse:
             id=request.id,
             error=JsonRpcError(INTERNAL_ERROR, f"Internal error: {e}", data=traceback.format_exc()).to_dict(),
         )
+    if _assembly_profile is not None:
+        try:
+            _assembly_profile.record(method_name, triangles)
+        except Exception:  # pragma: no cover - accounting must not fail a call
+            logger.exception("Could not update the assembly budget")
+    return JsonRpcResponse(id=request.id, result=result)
 
 
-def _read_stdin() -> str | None:
-    """Read a line from stdin."""
+def _read_stdin(max_bytes: int = MAX_FRAME_BYTES) -> str | None:
+    """Read one bounded line from stdin.
+
+    ``sys.stdin.readline`` would buffer an unbounded line before any check.
+    Reading a bounded chunk first caps the memory a hostile or buggy peer can
+    make the daemon allocate; an oversized frame is reported and discarded up
+    to its newline so the stream stays aligned.
+    """
     try:
-        line = sys.stdin.readline()
-        if not line:
+        buffer = getattr(sys.stdin, "buffer", None)
+        if buffer is None:  # a text-only stream (tests, wrappers)
+            line = sys.stdin.readline()
+            if not line:
+                return None
+            if len(line) > max_bytes:
+                _write_stdout(JsonRpcResponse(
+                    id=None,
+                    error=JsonRpcError(
+                        INVALID_REQUEST, f"Request exceeds {max_bytes} bytes"
+                    ).to_dict(),
+                ))
+                return ""
+            return line.strip()
+        chunk: bytes = buffer.readline(max_bytes + 1)
+        if not chunk:
             return None
-        return line.strip()
+        if len(chunk) > max_bytes and not chunk.endswith(b"\n"):
+            logger.error("Discarding an oversized JSON-RPC frame (> %s bytes)", max_bytes)
+            while True:
+                rest = buffer.readline(max_bytes + 1)
+                if not rest or rest.endswith(b"\n"):
+                    break
+            _write_stdout(JsonRpcResponse(
+                id=None,
+                error=JsonRpcError(INVALID_REQUEST, f"Request exceeds {max_bytes} bytes").to_dict(),
+            ))
+            return ""
+        return chunk.decode("utf-8", errors="replace").strip()
     except Exception:
         return None
 
@@ -1159,16 +1291,82 @@ def _write_stdout(response: JsonRpcResponse) -> None:
     sys.stdout.flush()
 
 
+def _arm_assembly_profile() -> AssemblyProfile | None:
+    """Arm the restricted profile when the worker was launched for an attempt."""
+    value = os.environ.get(ASSEMBLY_ENV_WORKSPACE)
+    if not value:
+        return None
+    root = Path(value)
+    if not root.is_absolute() or not root.is_dir():
+        raise SystemExit(f"assembly workspace is not an absolute existing directory: {root}")
+    strict = os.environ.get(ASSEMBLY_ENV_STRICT, "").strip().lower() in {"1", "true", "yes", "on"}
+    profile = AssemblyProfile(root=root.resolve(), strict=strict)
+    logger.info("Assembly profile armed; writable root: %s (strict=%s)", profile.root, strict)
+    return profile
+
+
+WORKER_LIMIT_ENV = {
+    "RLIMIT_CPU": "SHAPEFORGE_WORKER_CPU_SECONDS",
+    "RLIMIT_FSIZE": "SHAPEFORGE_WORKER_FILE_BYTES",
+    "RLIMIT_AS": "SHAPEFORGE_WORKER_ADDRESS_BYTES",
+    "RLIMIT_CORE": "SHAPEFORGE_WORKER_CORE_BYTES",
+}
+DEFAULT_WORKER_LIMITS = {"RLIMIT_CPU": 900, "RLIMIT_FSIZE": 512 * 1024 * 1024}
+
+
+def _apply_worker_limits(*, assembly: bool) -> None:
+    """Apply POSIX resource limits inside the worker before the request loop.
+
+    The client passes the caps as environment values (a ``preexec_fn`` is
+    unsafe in a threaded host). A worker launched directly with only
+    ``SHAPEFORGE_ASSEMBLY_WORKSPACE`` gets the assembly defaults here. Limits
+    only ever lower the inherited values, so a stricter launcher keeps its
+    bound; a default (non-assembly) daemon only disables core dumps.
+    """
+    targets: dict[str, int] = {"RLIMIT_CORE": 0}
+    if assembly:
+        targets.update(DEFAULT_WORKER_LIMITS)
+    for name, env_name in WORKER_LIMIT_ENV.items():
+        raw = os.environ.get(env_name)
+        if raw is not None:
+            try:
+                targets[name] = int(raw)
+            except ValueError:
+                logger.warning("Ignoring non-integer %s=%r", env_name, raw)
+    for name, value in targets.items():
+        resource_id = getattr(resource, name, None)
+        if resource_id is None or value < 0:
+            continue
+        try:
+            soft, hard = resource.getrlimit(resource_id)
+            target = value if hard == resource.RLIM_INFINITY else min(value, hard)
+            if soft == resource.RLIM_INFINITY or soft > target:
+                resource.setrlimit(resource_id, (target, hard))
+        except (ValueError, OSError):
+            logger.warning("Could not set %s=%s in the Blender worker", name, value)
+
+
 def main() -> int:
     """Main daemon entry point."""
+    global _assembly_profile
     logger.info("ShapeForge Blender Daemon starting...")
     logger.info(f"Registered methods: {list(_method_registry.keys())}")
+    _assembly_profile = _arm_assembly_profile()
+    _apply_worker_limits(assembly=_assembly_profile is not None)
 
+    ready: dict[str, Any] = {"status": "ready", "methods": list(_method_registry.keys())}
+    if _assembly_profile is not None:
+        ready["profile"] = {
+            "mode": "assembly",
+            "root": str(_assembly_profile.root),
+            "strict": _assembly_profile.strict,
+        }
     # Signal ready
-    _write_stdout(JsonRpcResponse(id=0, result={"status": "ready", "methods": list(_method_registry.keys())}))
+    _write_stdout(JsonRpcResponse(id=0, result=ready))
 
+    frame_cap = frame_limit(_assembly_profile is not None)
     while True:
-        line = _read_stdin()
+        line = _read_stdin(frame_cap)
         if line is None:
             logger.info("EOF received, shutting down")
             break
@@ -1177,10 +1375,10 @@ def main() -> int:
             continue
 
         try:
-            request_data = json.loads(line)
+            request_data = decode_json_object(line, max_bytes=frame_cap)
             request = JsonRpcRequest.from_dict(request_data)
-        except json.JSONDecodeError as e:
-            logger.error(f"Parse error: {e}")
+        except ValueError as e:
+            logger.error("Parse error: %s", e)
             _write_stdout(JsonRpcResponse(
                 id=None,
                 error=JsonRpcError(PARSE_ERROR, "Parse error").to_dict(),

@@ -201,12 +201,14 @@ def test_daemon_replaces_timed_out_render_and_recovers_next_request(tmp_path: Pa
             assert client.process is first_process
             assert client.scene_generation == first_generation
 
+            # The budget cap is 512 samples; any real render still exceeds this
+            # 50 ms deadline, which is what the replacement path is testing.
             with pytest.raises(BlenderDaemonTimeout):
                 await client.call("render", {
                     "output_path": str(tmp_path / "interrupted.png"),
                     "settings": {
                         "engine": "CYCLES", "resolution_x": 512, "resolution_y": 512,
-                        "samples": 4096, "denoise": False,
+                        "samples": 512, "denoise": False,
                     },
                 }, timeout=0.05)
 
