@@ -9,6 +9,8 @@ dependencies = [
     "pillow>=10.0",
     "httpx>=0.27.0",
     "numpy>=1.24",
+    "manifold3d>=4,<5",
+    "ipykernel>=7.4.0",
 ]
 
 [project.optional-dependencies]
