@@ -1,4 +1,4 @@
-"""Run Text → 3D, the A1 assembly plan, or A2 part geometry with the local llm launcher."""
+"""Run Text → 3D or the assembly stages with the local llm launcher."""
 
 import json
 import os
@@ -11,6 +11,9 @@ from pathlib import Path
 from tempfile import mkdtemp
 from urllib.error import URLError
 from urllib.request import urlopen
+
+ASSEMBLY_COMMANDS = {"a1": "assembly-plan", "a2": "assembly-geometry", "a3": "assembly-materials",
+                     "a4": "assembly-compose"}
 
 
 def wait_for_model(server: subprocess.Popen[bytes], base_url: str, log: Path) -> str:
@@ -36,13 +39,15 @@ def on_terminate(signum: int, _frame: object) -> None:
 def run_command(
     mode: str, prompt: str, output: Path, base_url: str, model: str,
 ) -> subprocess.CompletedProcess[bytes]:
-    if mode in {"a1", "a2"}:
+    if mode in ASSEMBLY_COMMANDS:
         command = [
             sys.executable, "-m", "shapeforge.cli",
-            "assembly-plan" if mode == "a1" else "assembly-geometry",
+            ASSEMBLY_COMMANDS[mode],
             "--provider", "llamacpp", "--base-url", base_url, "--model", model,
             "--output", str(output),
         ]
+        if mode == "a4" and os.environ.get("ASSEMBLY_VISUAL_REVIEW") == "1":
+            command.append("--visual-review")
     else:
         headboard = os.environ.get("HEADBOARD")
         detail_args = ["--headboard", headboard] if headboard else []
@@ -55,7 +60,7 @@ def run_command(
 
 
 def print_output(mode: str, output: Path) -> None:
-    if mode in {"a1", "a2"}:
+    if mode in ASSEMBLY_COMMANDS:
         report_path = output / "assembly_report.json"
         if not report_path.is_file():
             print(f"Директория плана: {output}")
@@ -64,15 +69,14 @@ def print_output(mode: str, output: Path) -> None:
         outputs = report.get("outputs") or {}
         plan_path = outputs.get("plan")
         print(f"Директория плана: {Path(plan_path).resolve().parent if plan_path else output}")
-        if mode == "a2":
-            geometry_path = outputs.get("geometry")
-            if geometry_path:
-                print(f"Геометрия: {Path(geometry_path).resolve()}")
-            blend_path = outputs.get("blend")
-            if blend_path:
-                print(f"Blender: {Path(blend_path).resolve()}")
-            else:
-                print("Blender: не экспортирован")
+        if mode != "a1":
+            for label, key in (("Геометрия", "geometry"), ("Материалы", "materials"),
+                               ("Сцена", "scene"), ("Превью", "render"),
+                               ("Blender", "blend"), ("GLB", "glb")):
+                if path := outputs.get(key):
+                    print(f"{label}: {Path(path).resolve()}")
+                elif key == "blend" and mode == "a2":
+                    print("Blender: не экспортирован")
         if report.get("status") != "ok":
             print(f"Ошибка: {report.get('error')}", file=sys.stderr)
         return
@@ -83,8 +87,8 @@ def print_output(mode: str, output: Path) -> None:
 def main() -> int:
     signal.signal(signal.SIGTERM, on_terminate)
     mode = sys.argv[1] if len(sys.argv) > 1 else "generative"
-    if mode not in {"generative", "a1", "a2"}:
-        raise SystemExit("Использование: scripts/t3d.py [generative|a1|a2]")
+    if mode != "generative" and mode not in ASSEMBLY_COMMANDS:
+        raise SystemExit("Использование: scripts/t3d.py [generative|a1|a2|a3|a4]")
     root = Path("out/t3d").resolve()
     root.mkdir(parents=True, exist_ok=True)
     output = Path(mkdtemp(prefix="run-", dir=root))
@@ -111,7 +115,7 @@ def main() -> int:
         if not prompt:
             raise SystemExit("Промпт не введён.")
         result = run_command(mode, prompt, output, base_url, model)
-        if mode in {"a1", "a2"}:
+        if mode in ASSEMBLY_COMMANDS:
             print_output(mode, output)
             return result.returncode
         if result.returncode:

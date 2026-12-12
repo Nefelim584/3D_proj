@@ -312,14 +312,191 @@ same provider and model flags as `assembly-plan`. The planner runs once, then
 the model chooses a mesh or a procedural operation list for each design.
 Only invalid parts are retried; successful parts are not regenerated.
 Revolution profiles specify ratios and are fitted to the planned part's
-dimensions. Direct mesh coordinates must already fill the normalized box.
-For a closed orientable mesh, ShapeForge aligns the face winding without
-moving any vertices. Open meshes and self-intersections still fail validation.
+dimensions. Direct mesh coordinates and extrusion outlines may use any
+consistent local unit and origin: ShapeForge fits each part's geometry to its
+own planned `size_m` box, so a model never has to place a part inside the whole
+object. For a closed orientable mesh, ShapeForge aligns the face winding without
+moving any vertices. Open meshes, flat axes and self-intersections still fail
+validation.
+The geometry model receives named local extents (`extent_m.x`, `.y`, `.z`)
+alongside the shape brief, original prompt and contact interfaces.
 
 `assembly_geometry.json` stores the validated triangles in local meters,
 including the operation list for procedural parts. `parts.blend` lays out
 one mesh per unique design for inspection; it is **not** the assembled object.
 Use `--no-blender` with `assembly-geometry` to write the JSON without a preview.
+
+### Design surfaces for each part (A3)
+
+Run `make a3-traced` (or `make a3` without Langfuse), or use
+`shapeforge assembly-materials` with the same provider flags as A2. Each
+successful geometry step unlocks a separate material request for that unique
+part. The model specifies sRGB colors, roughness, metallic, and optionally
+noise, directional bands or weave with real-world lengths in local meters.
+Invalid materials are retried without regenerating valid geometry.
+
+`assembly_materials.json` records those recipes. `parts.blend` keeps the
+editable procedural nodes; `parts.glb` embeds baked color, roughness and normal
+maps for applicable textures. Uniform materials export as constant PBR values.
+The files show separated parts, not the assembled object. Use `--no-blender`
+to save just the plan, geometry, material recipes and report.
+
+### Compose and export the assembled object (A4)
+
+Run `make a4-traced` (or `make a4` without Langfuse), or use
+`shapeforge assembly-compose` with the same provider flags as A2. After every
+part has geometry and a material, one additional model call chooses a signed
+roll about the joint normal for every non-root instance. Fractional angles
+are allowed; positive rolls follow the right-hand rule around the outward
+child anchor normal (toward the parent). Silhouette asymmetry is part geometry,
+not a joint rotation. ShapeForge checks that anchors meet with opposing
+normals and rejects positive-volume mesh intersections, not mere contact
+or overlapping bounding boxes. It grounds the assembled meshes and reports
+differences from the planner's estimated envelope as warnings.
+
+`assembly_scene.json` is the offline contract: the validated plan, each part's
+mesh and material, and the solved instance transforms. Rebuild it with no model
+calls:
+
+```bash
+shapeforge assembly-rebuild out/desk/assembly_scene.json --output out/desk/rebuilt
+```
+
+`assembly.blend`, `assembly.glb` and `assembly_render.png` show the assembled
+object: parts keep their own materials, and the GLB still carries baked maps.
+
+### Repair conflicted assemblies (A8)
+
+Each geometry request receives the original prompt and that design's local
+requirements. Outline validation names the offending source edges. Material
+requests use the planner's optional per-design `surface` intent; if a visible
+pattern is requested there but the recipe is uniform, the CLI reports a warning.
+The planner specifies a joint endpoint as an outward face normal and two
+coordinates on that face, so it cannot contradict the face with a third
+coordinate. Saved assembly plans still store three-dimensional anchors.
+
+If allowed roll retries cannot resolve a verified collision or failed joint,
+`assembly-compose` sends the planner the current plan and conflicting
+instances. It allows up to five plan repairs in the same run. Unchanged meshes
+are reused when they still satisfy revised anchors; unchanged material inputs
+reuse the recipes. `assembly_report.json` records per-round calls, diagnostics
+and reuse under `repair`. The retry budget is not a guarantee of matching a
+free-text prompt; use independent requirements to check the resulting scene.
+
+For a vision-capable OpenAI-compatible endpoint, add `--visual-review` to
+`assembly-compose`. The reviewer derives expected shapes and spatial
+relationships from the request without seeing the plan, then compares them to
+front, side, top and three-quarter renders of the generated meshes at zero
+joint roll. It runs after meshes and materials are ready, immediately before
+composition. No Blender render is needed for this check.
+A known parallel or perpendicular relation on a direct joint is also checked
+against the solver: approval cannot bypass an impossible roll axis.
+A rejection returns to `Assembly Planning` without composing or exporting that
+round. If only a mesh is wrong, the planner can keep the same plan and its
+affected designs are regenerated with the review feedback. Unaffected
+compatible meshes and materials can be reused.
+Visual rejection and composition conflicts share **five replans per pipeline
+run**. After that budget is spent, a further rejection stops the run. A model
+call correcting an invalid reply is not a separate pipeline replan. Invalid
+review replies are corrected locally before they can affect assembly.
+The verdict is `approve` or `revise`, with visual evidence for either decision
+and a concrete reason for a revision. An unavailable reviewer fails the
+requested check rather than silently skipping it.
+See `layout_review_*.png` and `repair.rounds[].visual_review` in the output.
+
+For the local launcher, use a matching llama.cpp vision projector:
+
+```bash
+LLAMA_ARG_MMPROJ=/path/to/mmproj.gguf ASSEMBLY_VISUAL_REVIEW=1 make a4
+```
+
+Use the same variables with `make a4-traced` to see the PNG under
+`Assembly Visual Layout Review` and in the vision model's input in Langfuse.
+`Assembly Round` shows the budget and outcome; `Assembly Return to Planner`
+shows the reason, affected instances, and target round. The JSON report
+records the same decisions under `repair.rounds[].route`.
+
+The preview shows actual silhouettes in a provisional pose. Its colors label
+instances, not final materials; composition still checks collisions.
+
+### Detail any assembly part (A9)
+
+The model may author up to **128 vertices / 252 triangles** per direct mesh.
+Procedural recipes are tessellated locally to at most **512 vertices / 1,020
+triangles** per design. A placed assembly may use at most **8,192 triangles**
+including repeated instances. Offline rebuild enforces the same limits.
+
+Use `curve_extrude` for a closed cubic Bézier silhouette and `round` for
+multi-segment rounding on a convex extrusion's caps. `revolve` supports up to
+64 segments; `loft` joins elliptical or rounded rectangular sections and can
+add radial folds with `wave`. Flat regions don't need a higher polygon count.
+The mesh is fitted to the planned dimensions and checked against its anchors
+before composition. BLEND and GLB both contain the tessellated triangles.
+
+### Pipeline checks and request acceptance (A5–A6)
+
+`shapeforge assembly-compose` reports assembly, export, and request
+conformance separately. The `acceptance` field in `assembly_report.json`
+records structural pipeline checks only.
+These checks confirm that
+the planner produced the decomposition, every part got its own geometry and
+material call, the model chose each construction method without a family
+fallback, the composition came from the model's joint decisions, the stored
+bounds agree with the solved final size, and attempts plus validation errors
+are recorded for each part. A final size that differs from the planned
+envelope is reported as a warning in `assembly_scene.json`, not treated as a
+failure: warning text is trace evidence, while bounds inconsistency is a bug.
+
+Pass `--requirements requirements.json` to check independently specified
+requirements against the placed meshes and assigned PBR recipes. Without
+requirements, conformance is `unverified`; a readable GLB does not imply
+that the prompt was satisfied. For example:
+
+```json
+{
+  "schema_version": 1,
+  "checks": [
+    {"id": "width", "kind": "size", "axis": "x", "meters": 0.6, "tolerance_m": 0.005},
+    {"id": "pad-count", "kind": "count", "part": "pad", "count": 1},
+    {"id": "red-pad", "kind": "surface", "part": "pad", "base_color": "#cc0000", "rgb_tolerance": 20}
+  ]
+}
+```
+
+`part` matches an exact design ID in `assembly_plan.json`. `size` measures a
+world-axis span of every instance of that design, or the whole assembly if
+`part` is omitted. `thin_axis` checks the smallest world-axis span of a panel.
+`support` checks that the specified `by` parts are joined below the supported
+parts at touching bounds, or checks ground contact if `by` is `null`. It does
+not certify stability. `surface` checks the assigned base color and/or pattern
+(`uniform`, `noise`, `bands`, `weave`), not lighting or rendered appearance.
+Use `unverified` with a `detail` for requirements needing visual review.
+Requirements apply only when supplied; they do not select a family, supply
+geometry, or change the model's plan.
+
+Add `--strict-acceptance` to exit nonzero unless export, structural checks,
+and every supplied requirement pass. Failed or unverified requirements do
+not delete the exported artifacts. With `--no-blender`, conformance can still
+be evaluated on the saved scene, but strict acceptance cannot pass.
+
+To re-verify a past run without another model call:
+
+```bash
+uv run --locked --python 3.12 python -c "
+import json
+from pathlib import Path
+from shapeforge.assembly_acceptance import acceptance_summary
+
+report = json.loads(Path('out/t3d/run-axclphb0/assembly_report.json').read_text())
+print(acceptance_summary(report))
+"
+```
+
+Offline reproduction uses the saved scene, never the model:
+
+```bash
+shapeforge assembly-rebuild out/t3d/run-axclphb0/assembly_scene.json -o out/a5-rebuild
+```
 
 ### Run the parametric pipeline directly
 
