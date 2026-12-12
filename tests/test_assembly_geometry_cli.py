@@ -58,6 +58,7 @@ class FakeDaemon:
         self.stopped = False
         self.calls: list[str] = []
         self.meshes: list[dict[str, Any]] = []
+        self.isolation_status = {"mode": "assembly", "enforced": True}
 
     async def start_daemon(self, blender_executable: str = "blender", **kwargs: Any) -> None:
         self.started.append(blender_executable)
@@ -246,7 +247,7 @@ def test_geometry_cli_exports_isolated_meshes_in_a_row(
     assert blend.is_file()
     report = json.loads((output / "assembly_report.json").read_text(encoding="utf-8"))
     assert report["outputs"]["blend"] == str(blend)
-    assert report["export"] == {"status": "ok", "path": str(blend)}
+    assert report["export"] == {"status": "ok", "path": str(blend), "isolation": daemon.isolation_status}
     document = json.loads((output / "assembly_geometry.json").read_text(encoding="utf-8"))
     assert document["parts"][0]["geometry"]["vertices_m"] == TOP["geometry"]["vertices_m"]
 

@@ -13,11 +13,13 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from contextlib import nullcontext
 from dataclasses import MISSING
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from .assembly_acceptance import verify_assembly_acceptance
 from .assembly_export import (
@@ -27,15 +29,26 @@ from .assembly_export import (
     export_scene,
     parse_scene_document,
 )
+from .assembly_inputs import read_requirements, requirements_from_prompt
+from .assembly_limits import MAX_SCENE_BYTES, check_artifact_size, check_prompt_budget
+from .assembly_measurements import REPLAY_NAME, MeasuredAssemblyClient, ReplayAssemblyClient, assembly_configuration
+from .assembly_publication import AssemblyAttempt, stage_assembly_attempt
 from .assembly_quality import AssemblyRequirements, evaluate_requirements
 from .assets import AssetDatabase, AssetError
 from .core import REGISTRY, StructureError
-from .llm_clients import LLMClient, LLMError, OpenAICompatibleClient, create_llm_client
+from .llm_clients import (
+    LOCAL_LLAMA_REPLY_TOKENS,
+    LLMClient,
+    LLMError,
+    OpenAICompatibleClient,
+    create_llm_client,
+)
 from .orchestrator import Orchestrator
 from .scene import Scene
-from .tracing import observation, trace_pipeline
+from .tracing import observation, redact_content, trace_pipeline
 from .types import ExecutionContext, PipelineBranch
 from .units import UnitError, format_length, parse_length
+from .wire_json import read_json_object
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 ENTRY = PACKAGE_DIR / "blender" / "entry.py"
@@ -441,6 +454,8 @@ async def _execute_pipeline(
 def _write_report(output_dir: Path, filename: str, report: dict[str, Any]) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / filename
+    if filename.endswith("_report.json"):
+        report = redact_content(report)
     path.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
     return path
 
@@ -809,9 +824,15 @@ def cmd_rebuild(args: argparse.Namespace) -> int:
 ASSEMBLY_COMPLETION_OPTIONS: dict[str, Any] = {
     "response_format": {"type": "json_object"},
     "temperature": 0.0,
-    "max_tokens": 3600,
+    "max_tokens": LOCAL_LLAMA_REPLY_TOKENS,
+    "seed": 42,
+    # Every call is independent: never reuse a previous prompt's KV cache.
+    "cache_prompt": False,
     "chat_template_kwargs": {"enable_thinking": False},
 }
+# A full 15,000-token reply takes about 8 minutes at 31 tokens/s. The default
+# 120 s timeout covered the old 3,600-token cap only by a few seconds.
+ASSEMBLY_TIMEOUT_SECONDS = 1200.0
 ASSEMBLY_GEOMETRY_FILENAME = "assembly_geometry.json"
 ASSEMBLY_BLEND_FILENAME = "parts.blend"
 ASSEMBLY_MATERIALS_FILENAME = "assembly_materials.json"
@@ -824,17 +845,40 @@ def _assembly_output_dir(path: str | None) -> Path:
     return Path(path) if path else Path("out/assembly") / datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
+def _assembly_seed(value: str) -> int:
+    seed = int(value)
+    if not 0 <= seed <= 2**31 - 1:
+        raise argparse.ArgumentTypeError("seed must be between 0 and 2147483647")
+    return seed
+
+
+def _assembly_decoding(args: argparse.Namespace) -> dict[str, Any]:
+    return {**ASSEMBLY_COMPLETION_OPTIONS, "seed": getattr(args, "seed", ASSEMBLY_COMPLETION_OPTIONS["seed"])}
+
+
 def _build_assembly_orchestrator(args: argparse.Namespace) -> Orchestrator:
     provider = (args.provider or "llamacpp").lower().strip()
     client: LLMClient
+    if replay := getattr(args, "replay", None):
+        return Orchestrator(llm_client=MeasuredAssemblyClient(ReplayAssemblyClient(Path(replay))))
     if getattr(args, "visual_review", False) and provider == "gemini":
         raise ValueError("--visual-review requires an OpenAI-compatible endpoint accepting images")
     if provider in {"llamacpp", "llama.cpp"}:
+        base_url = args.base_url or "http://localhost:8080/v1"
+        endpoint = urlsplit(base_url)
+        if (
+            endpoint.scheme not in {"http", "https"} or endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or endpoint.username is not None or endpoint.query or endpoint.fragment
+        ):
+            raise ValueError("assembly llama.cpp uses an exclusive slot on a loopback endpoint")
         client = OpenAICompatibleClient(
-            base_url=args.base_url or "http://localhost:8080/v1",
-            api_key=args.api_key or "local",
+            base_url=base_url,
+            api_key=args.api_key or os.environ.get("SHAPEFORGE_LLAMA_API_KEY") or "local",
             model=args.model or "qwen2.5-coder:7b",
-            completion_options=dict(ASSEMBLY_COMPLETION_OPTIONS),
+            timeout=ASSEMBLY_TIMEOUT_SECONDS,
+            completion_options=_assembly_decoding(args),
+            reset_context=True,
+            supports_json_schema=True,
         )
     else:
         client = create_llm_client(
@@ -843,6 +887,8 @@ def _build_assembly_orchestrator(args: argparse.Namespace) -> Orchestrator:
             api_key=args.api_key,
             model=args.model or "qwen2.5-coder:7b",
         )
+    if getattr(args, "measure_assembly", False):
+        client = MeasuredAssemblyClient(client, capture=args.record_replay, secrets=_assembly_report_secrets(args))
     return Orchestrator(llm_client=client)
 
 
@@ -914,12 +960,16 @@ def _build_assembly_report(
 async def _run_assembly(
     args: argparse.Namespace, output_dir: Path, orchestrator: Orchestrator, *, stage: _AssemblyStage,
     requirements: AssemblyRequirements | None,
+    attempt: AssemblyAttempt | None = None,
 ) -> int:
     prompt = args.prompt
     geometry = stage != "plan"
     execution: ExecutionContext | None = None
     setup_error: str | None = None
-    with trace_pipeline(prompt) as span:
+    secrets = _assembly_report_secrets(args)
+    measured = getattr(orchestrator, "llm_client", None)
+    replay = measured.client if isinstance(measured, MeasuredAssemblyClient) else None
+    with trace_pipeline(prompt, secrets=secrets) as span:
         try:
             if geometry:
                 context: dict[str, Any] = {"assembly_stage": stage}
@@ -930,6 +980,8 @@ async def _run_assembly(
                 )
             else:
                 execution = await orchestrator.run(prompt, branch=PipelineBranch.ASSEMBLY)
+            if isinstance(replay, ReplayAssemblyClient) and not execution.metadata.get("error"):
+                replay.require_complete()
         except Exception as exc:
             setup_error = str(exc)
         finally:
@@ -966,18 +1018,40 @@ async def _run_assembly(
                 scene = await _export_assembly_composition(args, report, output_dir, orchestrator)
             else:
                 await _preview_assembly_parts(args, report, output_dir, orchestrator)
-        if stage == "compose":
+        if attempt is not None:
             report["acceptance"] = verify_assembly_acceptance(report)
-            report["conformance"] = evaluate_requirements(scene, requirements)
-            if args.strict_acceptance and report["status"] == "ok":
-                incomplete = [
-                    f"{key}={report[key]['status']}"
-                    for key in ("export", "acceptance", "conformance") if report[key]["status"] != "ok"
-                ]
-                if incomplete:
-                    report.update(status="failed", failed_step="Assembly acceptance", error=", ".join(incomplete))
+            inferred = requirements_from_prompt(prompt) if requirements is None else None
+            report["conformance"] = evaluate_requirements(scene, requirements or inferred)
+            report["conformance"]["source"] = "file" if requirements is not None else "prompt" if inferred else "none"
+            if inferred is not None and report["conformance"]["status"] == "ok":
+                report["conformance"].update(
+                    status="unverified", reason="inferred checks passed; no independent requirements file",
+                )
+            if isinstance(measured, MeasuredAssemblyClient):
+                provider = args.provider or "llamacpp"
+                replay_sha256 = replay.replay_sha256 if isinstance(replay, ReplayAssemblyClient) else None
+                report["configuration"] = assembly_configuration(
+                    provider, measured.model,
+                    _assembly_decoding(args) if provider == "llamacpp" and not replay_sha256 else None,
+                    visual_review=args.visual_review, replay_sha256=replay_sha256,
+                )
+                report["configuration"]["blender_version"] = report["export"].get("blender_version")
+                report["metrics"] = measured.metrics()
+                if measured.capture:
+                    try:
+                        measured.save_replay(output_dir / REPLAY_NAME)
+                    except (OSError, ValueError) as exc:
+                        report.update(status="failed", failed_step="Assembly replay capture", error=str(exc))
+                    else:
+                        report["outputs"]["replay"] = str(output_dir / REPLAY_NAME)
         if span is not None:
             report["langfuse_trace_id"] = span.trace_id
+        if attempt is None:
+            report = redact_content(report, secrets=secrets)
+            report_path = _write_report(output_dir, "assembly_report.json", report)
+        else:
+            report, report_path = attempt.publish(report, strict=args.strict_acceptance, secrets=secrets)
+        if span is not None:
             span.update(output={
                 "status": report["status"],
                 "session_id": report["session_id"],
@@ -992,7 +1066,6 @@ async def _run_assembly(
                 span.update(level="ERROR", status_message=report["error"])
     specs = (("Plan", "plan"), ("Geometry", "geometry"), ("Materials", "materials"))
     artifacts = (("Scene", "scene"), ("Render", "render"), ("Blend", "blend"), ("GLB", "glb"))
-    report_path = _write_report(output_dir, "assembly_report.json", report)
     for part_id, trace in report.get("materials", {}).items():
         for warning in trace.get("warnings", []):
             print(f"Material warning ({part_id}): {warning}", file=sys.stderr)
@@ -1006,6 +1079,7 @@ async def _run_assembly(
         print(f"Export: {export['status']}{export_reason}")
         print(f"Pipeline checks: {report['acceptance']['status']}")
         print(f"Requirements: {conformance['status']}" + (f" ({reason})" if reason else ""))
+        print(f"Publication: {report['publication']['status']}")
         if "repair" in report:
             repair = report["repair"]
             print(
@@ -1051,22 +1125,47 @@ async def _run_assembly(
     return 0
 
 
+def _assembly_report_secrets(args: argparse.Namespace) -> tuple[str, ...]:
+    return tuple(value for value in (args.api_key, os.environ.get("SHAPEFORGE_LLAMA_API_KEY")) if value)
+
+
 def _cmd_assembly(args: argparse.Namespace, *, stage: _AssemblyStage) -> int:
     output_dir = _assembly_output_dir(args.output)
+    try:
+        check_prompt_budget(args.prompt)
+        context = stage_assembly_attempt(output_dir) if stage == "compose" else nullcontext()
+        with context as attempt:
+            return _start_assembly(args, attempt.staging if attempt else output_dir, stage, attempt)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _start_assembly(
+    args: argparse.Namespace, output_dir: Path, stage: _AssemblyStage, attempt: AssemblyAttempt | None,
+) -> int:
     requirements = None
     try:
-        if stage == "compose" and args.requirements is not None:
-            requirements = AssemblyRequirements.model_validate(_load_json_object(args.requirements, "requirements"))
+        if attempt is not None:
+            requirements = read_requirements(
+                Path(args.requirements) if args.requirements is not None else None, strict=args.strict_acceptance,
+            )
         orchestrator = _build_assembly_orchestrator(args)
-    except (ValueError, LLMError) as exc:
+    except (OSError, ValueError, LLMError) as exc:
         report = _build_assembly_report(args.prompt, None, output_dir, setup_error=str(exc), stage=stage)
-        if stage == "compose":
+        secrets = _assembly_report_secrets(args)
+        if attempt is not None:
             report["acceptance"] = verify_assembly_acceptance(report)
             report["conformance"] = evaluate_requirements(None, requirements)
-        report_path = _write_report(output_dir, "assembly_report.json", report)
-        print(f"Error: {exc}\nReport: {report_path}", file=sys.stderr)
+            report, report_path = attempt.publish(report, strict=args.strict_acceptance, secrets=secrets)
+        else:
+            report = redact_content(report, secrets=secrets)
+            report_path = _write_report(output_dir, "assembly_report.json", report)
+        print(f"Error: {report['error']}\nReport: {report_path}", file=sys.stderr)
         return 2
-    return asyncio.run(_run_assembly(args, output_dir, orchestrator, stage=stage, requirements=requirements))
+    return asyncio.run(
+        _run_assembly(args, output_dir, orchestrator, stage=stage, requirements=requirements, attempt=attempt),
+    )
 
 
 def cmd_assembly_plan(args: argparse.Namespace) -> int:
@@ -1118,6 +1217,7 @@ async def _export_assembly_composition(
         except Exception as exc:
             report.update(status="failed", failed_step="Assembly export", error=f"Assembly export failed: {exc}")
             report["export"] = {"status": "failed", "error": str(exc)}
+            report["export"]["isolation"] = orchestrator.daemon_client.isolation_status
         else:
             document["render_settings"] = {
                 **document["render_settings"],
@@ -1130,6 +1230,9 @@ async def _export_assembly_composition(
             report["export"] = {
                 "status": "ok", "render": result["render"],
                 "blend": result["blend"], "glb": result["glb"],
+                "blender_version": result["blender_version"],
+                "isolation": result["isolation"],
+                "exported_glb": result["exported_glb"],
             }
         if span is not None:
             span.update(output=report["export"])
@@ -1145,7 +1248,7 @@ def cmd_assembly_compose(args: argparse.Namespace) -> int:
 def cmd_assembly_rebuild(args: argparse.Namespace) -> int:
     output_dir = _assembly_output_dir(args.output)
     try:
-        document = _load_json_object(args.scene, "assembly scene")
+        document = read_json_object(Path(args.scene), max_bytes=MAX_SCENE_BYTES)
         scene = parse_scene_document(document)
         blender = args.blender or find_blender()
     except (AssemblySceneError, OSError, ValueError, SystemExit) as exc:
@@ -1198,13 +1301,13 @@ async def _export_parts_preview(
     daemon = orchestrator.daemon_client
     if daemon.is_running:
         raise RuntimeError("refusing to clear an already-running Blender scene")
-    path = (output_dir / ASSEMBLY_BLEND_FILENAME).resolve()
+    path = output_dir.resolve() / ASSEMBLY_BLEND_FILENAME
     glb = path.with_name(ASSEMBLY_GLB_FILENAME) if materials is not None else None
     with TemporaryDirectory(dir=path.parent, prefix=".parts-") as directory:
         candidate = Path(directory) / path.name
         glb_candidate = Path(directory) / glb.name if glb is not None else None
         try:
-            await daemon.start_daemon(blender_executable=blender_executable)
+            await daemon.start_daemon(blender_executable=blender_executable, assembly_workspace=Path(directory))
             await daemon.call("clear_scene")
             cursor = 0.0
             objects = []
@@ -1224,14 +1327,12 @@ async def _export_parts_preview(
                     objects.append(result["object_id"])
                 cursor += width + max(width * 0.1, 0.001)
             await daemon.call("export", {"path": str(candidate), "format": "BLEND"})
-            if not candidate.is_file() or candidate.stat().st_size == 0:
-                raise RuntimeError("Blender reported success but did not write the preview")
+            check_artifact_size(candidate, "BLEND preview")
             if glb_candidate is not None:
                 await daemon.call(
                     "export_part_materials_glb", {"path": str(glb_candidate), "objects": objects},
                 )
-                if not glb_candidate.is_file() or glb_candidate.stat().st_size == 0:
-                    raise RuntimeError("Blender reported success but did not write the GLB preview")
+                check_artifact_size(glb_candidate, "GLB preview")
         finally:
             await daemon.stop_daemon()
         candidate.replace(path)
@@ -1278,6 +1379,7 @@ async def _preview_assembly_parts(
             if glb is not None:
                 report["outputs"]["glb"] = str(glb)
                 report["export"]["glb"] = str(glb)
+        report["export"]["isolation"] = orchestrator.daemon_client.isolation_status
         if span is not None:
             span.update(output=report["export"])
             if report["status"] != "ok":
@@ -1744,6 +1846,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--model", help="LLM model name (default: qwen2.5-coder:7b)")
         p.add_argument("--base-url", help="Custom API base URL for --provider")
         p.add_argument("--api-key", help="API key for cloud providers")
+        p.add_argument("--seed", type=_assembly_seed, default=ASSEMBLY_COMPLETION_OPTIONS["seed"],
+                       help="llama.cpp decoding seed (default: %(default)s)")
         blender = p.add_mutually_exclusive_group()
         blender.add_argument("--blender", help="Blender executable for preview exports (default: autodetect)")
         blender.add_argument("--no-blender", action="store_true", help="Write JSON only, without preview exports")
@@ -1757,8 +1861,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             p.add_argument(
                 "--strict-acceptance", action="store_true",
-                help="Require a successful export and passing pipeline and requirements checks",
+                help="Require a valid requirements file, completed export and passing independent checks",
             )
+            replay = p.add_mutually_exclusive_group()
+            replay.add_argument("--replay", metavar="JSON", help="Replay matching recorded replies without a provider")
+            replay.add_argument("--record-replay", action="store_true",
+                                help="Save reply content in the private attempt")
+            p.set_defaults(measure_assembly=True)
         p.set_defaults(func=handler)
     p = sub.add_parser(
         "assembly-rebuild",

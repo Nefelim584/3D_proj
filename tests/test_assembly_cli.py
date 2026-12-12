@@ -193,21 +193,29 @@ def test_assembly_cli_writes_report_for_client_setup_errors(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    secret = "sensitive-custom-provider-credential"
+
     def fail_build(args: Any) -> Any:
-        raise LLMError("server rejected the API key")
+        raise LLMError(f"server rejected the API key: {secret}")
 
     monkeypatch.setattr(cli, "_build_assembly_orchestrator", fail_build)
 
     output = tmp_path / "bad_client"
-    code = cli.main(["assembly-plan", "writing desk", "-o", str(output), "--provider", "openai"])
+    code = cli.main([
+        "assembly-plan", "writing desk", "-o", str(output), "--provider", "openai", "--api-key", secret,
+    ])
 
     assert code == 2
     assert not (output / "assembly_plan.json").exists()
-    report = json.loads((output / "assembly_report.json").read_text(encoding="utf-8"))
+    stored = (output / "assembly_report.json").read_text(encoding="utf-8")
+    assert secret not in stored
+    report = json.loads(stored)
     assert report["status"] == "failed"
     assert report["failed_step"] == "Setup"
-    assert report["error"] == "server rejected the API key"
-    assert "server rejected the API key" in capsys.readouterr().err
+    assert report["error"].startswith("server rejected the API key")
+    stderr = capsys.readouterr().err
+    assert "server rejected the API key" in stderr
+    assert secret not in stderr
 
 
 def test_assembly_cli_builds_llamacpp_client_with_bounded_options(
@@ -231,12 +239,30 @@ def test_assembly_cli_builds_llamacpp_client_with_bounded_options(
     assert captured["base_url"] == "http://localhost:8080/v1"
     assert captured["api_key"] == "local"
     assert captured["model"] == "qwen2.5-coder:7b"
+    assert captured["timeout"] == 1200.0
+    assert captured["reset_context"] is True
     assert captured["completion_options"] == {
         "response_format": {"type": "json_object"},
         "temperature": 0.0,
-        "max_tokens": 3600,
+        "max_tokens": 15_000,
+        "seed": 42,
+        "cache_prompt": False,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+
+
+def test_assembly_llamacpp_rejects_non_loopback_endpoint(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "OpenAICompatibleClient", lambda **kwargs: pytest.fail("untrusted endpoint was used"))
+    assert cli.main([
+        "assembly-plan", "desk", "--base-url", "http://example.test/v1", "-o", str(tmp_path),
+    ]) == 2
+    assert "loopback endpoint" in capsys.readouterr().err
+
+
+def test_assembly_rejects_oversize_prompt_before_client_setup(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: pytest.fail("oversize prompt reached setup"))
+    assert cli.main(["assembly-plan", "ю" * 8193, "-o", str(tmp_path)]) == 2
+    assert "prompt exceeds" in capsys.readouterr().err
 
 
 def test_assembly_cli_uses_the_factory_for_other_providers(

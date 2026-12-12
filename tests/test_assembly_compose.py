@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
+import struct
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
+from threading import Barrier, Event
 from typing import Any
 
 import pytest
@@ -17,13 +21,15 @@ import shapeforge.assembly_export as assembly_export
 import shapeforge.cli as cli
 from shapeforge.assembly import AssemblyDraft, AssemblyPlan
 from shapeforge.assembly_acceptance import verify_assembly_acceptance
-from shapeforge.assembly_agent import _validate_geometry
+from shapeforge.assembly_agent import _validate_geometry, plan_assembly
 from shapeforge.assembly_export import (
     AssemblySceneError,
     build_scene_document,
     parse_scene_document,
 )
 from shapeforge.composition import CompositionError, JointPlacement, compose
+from shapeforge.core import Transform
+from shapeforge.generative import GenerativeError
 from shapeforge.llm_clients import LLMClient
 from shapeforge.orchestrator import Orchestrator
 from shapeforge.part_operations import build_part_operations
@@ -351,7 +357,7 @@ def test_visual_review_gates_composition_after_preparing_parts(tmp_path, monkeyp
     monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: Orchestrator(llm_client=model))
     out = tmp_path / "out"
     code = cli.main(["assembly-compose", "Low plaque", "-o", str(out), "--no-blender", "--visual-review"])
-    report = json.loads((out / "assembly_report.json").read_text())
+    report = _published_report(out, "diagnostics")
     rounds = report["repair"]["rounds"]
     assert rounds[0]["visual_review"]["verdict"] == "revise"
     assert report["repair"]["model_calls"] == len(model.calls)
@@ -536,6 +542,37 @@ def test_scene_document_round_trip_keeps_materials_and_transforms() -> None:
     assert scene.to_document() == document
 
 
+def test_geometry_names_the_key_mismatch_instead_of_a_generic_shape_error() -> None:
+    part = PLAN["parts"][1]
+    misplaced = {
+        "part": "panel", "method": "procedural",
+        "base": {"op": "revolve", "axis": "z", "profile": [[1, 0], [1, 1]]},
+        "segments": 64,
+    }
+    with pytest.raises(ValueError, match="unexpected top-level key\\(s\\) 'segments'"):
+        _validate_geometry(misplaced, part)
+
+    without_base = {"part": "panel", "method": "procedural"}
+    with pytest.raises(ValueError, match="base is missing"):
+        _validate_geometry(without_base, part)
+
+    unknown_method = {"part": "panel", "method": "solid"}
+    with pytest.raises(ValueError, match="method must be 'mesh' or 'procedural'"):
+        _validate_geometry(unknown_method, part)
+
+
+def test_dense_revolve_survives_geometry_validation_and_offline_rebuild() -> None:
+    document = _document()
+    dense = _validate_geometry({
+        "part": "panel", "method": "procedural",
+        "base": {"op": "revolve", "axis": "z", "segments": 8, "profile": [[1, i / 127] for i in range(128)]},
+    }, PLAN["parts"][1])
+    document["parts"][1]["geometry"] = dense
+    scene = parse_scene_document(document)
+    assert len(scene.parts["panel"].geometry["faces"]) == 2048
+    assert len({vertex[2] for vertex in scene.parts["panel"].geometry["vertices_m"]}) == 128
+
+
 def test_model_authored_mesh_can_exceed_legacy_limit_but_not_use_procedural_budget() -> None:
     for segments in (24, 48):
         vertices, faces = build_part_operations([{
@@ -575,8 +612,8 @@ def test_triangle_limit_counts_repeated_instances_in_compose_and_rebuild() -> No
     ("mutate", "message"),
     [
         (lambda doc: doc.update(extra=True), "unexpected field"),
-        (lambda doc: doc["instances"].pop(), "missing placement"),
-        (lambda doc: doc["instances"][1].update(rotation=[float("nan"), 0.0, 0.0]), "must be finite"),
+        (lambda doc: doc["instances"].pop(), "one entry per planned instance"),
+        (lambda doc: doc["instances"][1].update(rotation=[float("nan"), 0.0, 0.0]), "must contain finite values"),
         (lambda doc: doc["render_settings"]["camera"].update(tilt=5.0), "unexpected field"),
         (lambda doc: doc["instances"][1].update(id="ghost"), "not declared by the plan"),
         (lambda doc: doc["parts"][0]["geometry"].update(
@@ -600,6 +637,7 @@ class FakeDaemon:
         self.stopped = False
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.meshes: list[dict[str, Any]] = []
+        self.isolation_status = {"mode": "assembly", "enforced": True}
 
     async def start_daemon(self, blender_executable: str = "blender", **kwargs: Any) -> None:
         self.started.append(blender_executable)
@@ -612,16 +650,63 @@ class FakeDaemon:
     async def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
         params = dict(params or {})
         self.calls.append((method, params))
+        if method == "health_check":
+            return {"blender_version": "test-version"}
         if method == "add_custom_mesh":
             self.meshes.append(params)
             return {"object_id": params["name"]}
         if method == "render":
-            Path(params["output_path"]).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+            Image.new("RGB", (2, 2), "white").save(params["output_path"])
         if method == "export":
             Path(params["path"]).write_bytes(b"BLENDER" + b"0" * 16)
         if method == "export_part_materials_glb":
-            Path(params["path"]).write_bytes(b"glTF" + b"0" * 16)
+            Path(params["path"]).write_bytes(_fake_glb(self.meshes))
         return {"success": True}
+
+
+def _fake_glb(meshes: list[dict[str, Any]]) -> bytes:
+    """A faithful GLB: world-space positions per exported object, glTF Y-up.
+
+    The publication path measures the real file, so a placeholder that carries
+    no geometry would model the exporter incorrectly.
+    """
+    positions: list[list[float]] = []
+    nodes: list[dict[str, Any]] = []
+    accessors: list[dict[str, Any]] = []
+    views: list[dict[str, Any]] = []
+    binary = bytearray()
+    for index, mesh in enumerate(meshes):
+        transform = mesh["transform"]
+        pose = Transform(tuple(transform["location"]), tuple(transform["rotation"]))
+        for vertex in mesh["vertices"]:
+            x, y, z = pose.apply(tuple(vertex))
+            positions.append([x, z, -y])
+        start = len(binary)
+        for point in positions:
+            binary += struct.pack("<3f", *point)
+        views.append({"buffer": 0, "byteOffset": start, "byteLength": 12 * len(positions)})
+        accessors.append({
+            "bufferView": index, "componentType": 5126, "count": len(positions),
+            "type": "VEC3", "min": [min(p[axis] for p in positions) for axis in range(3)],
+            "max": [max(p[axis] for p in positions) for axis in range(3)],
+        })
+        nodes.append({"name": mesh["name"], "mesh": index})
+        positions = []
+    document = {
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}],
+        "nodes": nodes, "buffers": [{"byteLength": len(binary)}],
+        "bufferViews": views, "accessors": accessors,
+        "meshes": [{"primitives": [{"attributes": {"POSITION": index}, "mode": 4}]}
+                   for index in range(len(nodes))],
+    }
+    payload = json.dumps(document).encode()
+    payload += b" " * (-len(payload) % 4)
+    binary.extend(b"\x00" * (-len(binary) % 4))
+    return (
+        struct.pack("<4sII", b"glTF", 2, 12 + 8 + len(payload) + 8 + len(binary))
+        + struct.pack("<I4s", len(payload), b"JSON") + payload
+        + struct.pack("<I4s", len(binary), b"BIN\x00") + bytes(binary)
+    )
 
 
 class FakeOrchestrator:
@@ -679,6 +764,21 @@ def install(monkeypatch: pytest.MonkeyPatch, orchestrator: Any) -> None:
     monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: orchestrator)
 
 
+def _published_report(root: Path, bucket: str) -> dict[str, Any]:
+    [report] = (root / bucket).glob("*/assembly_report.json")
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert Path(data["outputs"]["report"]) == report
+    return data
+
+
+def _size_requirements(path: Path, width: float = 0.6) -> Path:
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "checks": [{"id": "overall-width", "kind": "size", "axis": "x", "meters": width}],
+    }), encoding="utf-8")
+    return path
+
+
 def test_compose_cli_writes_the_offline_scene_without_blender(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -696,28 +796,30 @@ def test_compose_cli_writes_the_offline_scene_without_blender(
         ("plaque", PipelineBranch.ASSEMBLY, {"assembly_stage": "compose"}),
     ]
     assert not daemon.started
-    scene = json.loads((output / "assembly_scene.json").read_text(encoding="utf-8"))
+    report = _published_report(output, "diagnostics")
+    scene_path = Path(report["outputs"]["scene"])
+    scene = json.loads(scene_path.read_text(encoding="utf-8"))
     assert scene["size_m"] == [0.6, 0.4, 0.15]
     assert [part["part_id"] for part in scene["parts"]] == ["base", "panel"]
-    report = json.loads((output / "assembly_report.json").read_text(encoding="utf-8"))
+    assert report["publication"]["status"] == "unverified"
     assert report["status"] == "ok"
-    assert report["outputs"]["scene"] == str(output / "assembly_scene.json")
+    assert not (output / "accepted").exists()
     assert report["export"] == {"status": "skipped", "reason": "--no-blender"}
     assert report["assembly"]["status"] == "ok"
     assert report["acceptance"]["status"] == "ok"
     assert report["conformance"]["status"] == "unverified"
 
 
-@pytest.mark.parametrize(("width", "export", "strict", "status", "code"), [
-    (0.6, True, True, "ok", 0),
-    (0.7, True, True, "failed", 1),
-    (0.7, True, False, "failed", 0),
-    (None, True, True, "unverified", 1),
-    (0.6, False, True, "ok", 1),
+@pytest.mark.parametrize(("width", "export", "strict", "status", "publication", "code"), [
+    (0.6, True, True, "ok", "accepted", 0),
+    (0.7, True, True, "failed", "rejected", 1),
+    (0.7, True, False, "failed", "rejected", 0),
+    (None, True, False, "unverified", "unverified", 0),
+    (0.6, False, True, "ok", "unverified", 1),
 ])
 def test_compose_cli_distinguishes_export_from_strict_conformance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    width: float | None, export: bool, strict: bool, status: str, code: int,
+    width: float | None, export: bool, strict: bool, status: str, publication: str, code: int,
 ) -> None:
     daemon = FakeDaemon()
     install(monkeypatch, FakeOrchestrator(_execution(), daemon))
@@ -726,20 +828,29 @@ def test_compose_cli_distinguishes_export_from_strict_conformance(
     if strict:
         args.append("--strict-acceptance")
     if width is not None:
-        path = tmp_path / "requirements.json"
-        path.write_text(json.dumps({
-            "schema_version": 1,
-            "checks": [{"id": "overall-width", "kind": "size", "axis": "x", "meters": width}],
-        }), encoding="utf-8")
-        args += ["--requirements", str(path)]
+        args += ["--requirements", str(_size_requirements(tmp_path / "requirements.json", width))]
 
     assert cli.main(args) == code
-    report = json.loads((tmp_path / "out" / "assembly_report.json").read_text(encoding="utf-8"))
+    output = tmp_path / "out"
+    bucket = "accepted" if publication == "accepted" else "diagnostics"
+    report = _published_report(output, bucket)
+    assert report["publication"]["status"] == publication
+    assert (output / "accepted").exists() is (publication == "accepted")
     assert report["assembly"]["status"] == report["acceptance"]["status"] == "ok"
     assert report["export"]["status"] == ("ok" if export else "skipped")
     assert report["conformance"]["status"] == status
     assert report["status"] == ("ok" if code == 0 else "failed")
-    assert (tmp_path / "out" / "assembly.glb").exists() is export
+    manifest_path = Path(report["publication"]["manifest"])
+    manifest = json.loads(manifest_path.read_text())
+    paths = {item["path"]: item for item in manifest["files"]}
+    assert ("assembly.glb" in paths) is export
+    if publication == "accepted":
+        assert set(paths) == {Path(value).name for value in report["outputs"].values()}
+        for name, item in paths.items():
+            contents = (manifest_path.parent / name).read_bytes()
+            assert item["sha256"] == hashlib.sha256(contents).hexdigest()
+            assert item["bytes"] == len(contents)
+    assert not list(output.glob(".attempt-*"))
     assert f"Requirements: {status}" in capsys.readouterr().out
 
 
@@ -763,27 +874,98 @@ def test_compose_cli_reports_export_failure_without_losing_scene_verdict(
     assert cli.main([
         "assembly-compose", "plaque", "-o", str(output), "--blender", "/fake/blender", "--requirements", str(path),
     ]) == 1
-    report = json.loads((output / "assembly_report.json").read_text(encoding="utf-8"))
+    report = _published_report(output, "diagnostics")
+    assert report["publication"]["status"] == "failed"
     assert report["assembly"]["status"] == report["conformance"]["status"] == "ok"
     assert report["export"]["status"] == "failed"
-    assert (output / "assembly_scene.json").is_file()
-    assert not (output / "assembly.glb").exists()
+    assert Path(report["outputs"]["scene"]).is_file()
+    assert report["outputs"]["glb"] is None
 
 
+@pytest.mark.parametrize("with_file", [True, False])
 def test_compose_cli_rejects_bad_requirements_before_model_setup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_file: bool,
 ) -> None:
-    path = tmp_path / "requirements.json"
-    path.write_text('{"schema_version": 1, "checks": []}', encoding="utf-8")
+    args = ["assembly-compose", "plaque", "-o", str(tmp_path / "out"), "--strict-acceptance"]
+    if with_file:
+        path = tmp_path / "requirements.json"
+        path.write_text('{"schema_version": 1, "checks": []}', encoding="utf-8")
+        args += ["--requirements", str(path)]
     monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: pytest.fail("invalid inputs reached model"))
-    code = cli.main(["assembly-compose", "plaque", "-o", str(tmp_path / "out"), "--requirements", str(path)])
+    code = cli.main(args)
     assert code == 2
-    report = json.loads((tmp_path / "out" / "assembly_report.json").read_text(encoding="utf-8"))
+    report = _published_report(tmp_path / "out", "diagnostics")
     assert report["failed_step"] == "Setup"
     assert report["assembly"]["status"] == "failed"
     assert report["export"]["status"] == "skipped"
     assert report["conformance"]["status"] == "unverified"
 
+
+def test_corrupt_or_interrupted_attempt_never_reuses_previous_exports(tmp_path, monkeypatch):
+    class BrokenDaemon(FakeDaemon):
+        async def call(self, method, params=None, **kwargs):
+            if method == "export_part_materials_glb":
+                Path(params["path"]).write_bytes(b"glTF truncated")
+                return {"success": True}
+            return await super().call(method, params, **kwargs)
+
+    class InterruptedDaemon(FakeDaemon):
+        async def call(self, method, params=None, **kwargs):
+            if method == "export_part_materials_glb":
+                raise KeyboardInterrupt
+            return await super().call(method, params, **kwargs)
+
+    output = tmp_path / "out"
+    args = ["assembly-compose", "plaque", "-o", str(output), "--blender", "/fake/blender",
+            "--strict-acceptance", "--requirements", str(_size_requirements(tmp_path / "requirements.json"))]
+    install(monkeypatch, FakeOrchestrator(_execution(), FakeDaemon()))
+    assert cli.main(args) == 0
+    first = _published_report(output, "accepted")
+    install(monkeypatch, FakeOrchestrator(_execution(), BrokenDaemon()))
+    assert cli.main(args) == 1
+    rejected = _published_report(output, "diagnostics")
+    # The exporter now measures the file it just wrote, so a corrupt GLB fails
+    # at export instead of reaching publication validation.
+    assert rejected["failed_step"] == "Assembly export"
+    assert rejected["outputs"]["glb"] != first["outputs"]["glb"]
+    install(monkeypatch, FakeOrchestrator(_execution(), InterruptedDaemon()))
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(args)
+    assert _published_report(output, "accepted") == first
+    assert _published_report(output, "diagnostics") == rejected
+    assert not list(output.glob(".attempt-*"))
+
+
+def test_concurrent_compose_commits_each_complete_attempt(tmp_path, monkeypatch):
+    barrier = Barrier(3)
+    release = Event()
+
+    class BlockingDaemon(FakeDaemon):
+        async def call(self, method, params=None, **kwargs):
+            if method == "export_part_materials_glb":
+                barrier.wait(timeout=5)
+                assert release.wait(timeout=5)
+            return await super().call(method, params, **kwargs)
+
+    monkeypatch.setattr(cli, "_build_assembly_orchestrator",
+                        lambda args: FakeOrchestrator(_execution(), BlockingDaemon()))
+    output = tmp_path / "out"
+    args = ["assembly-compose", "plaque", "-o", str(output), "--blender", "/fake/blender",
+            "--strict-acceptance", "--requirements", str(_size_requirements(tmp_path / "requirements.json"))]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (pool.submit(cli.main, args) for _ in range(2))
+        try:
+            barrier.wait(timeout=5)
+            assert not (output / "accepted").exists()
+        finally:
+            release.set()
+        assert first.result(timeout=5) == second.result(timeout=5) == 0
+    reports = sorted((output / "accepted").glob("*/assembly_report.json"))
+    assert len(reports) == 2
+    for path in reports:
+        report = json.loads(path.read_text())
+        assert all(Path(file).is_file() and Path(file).parent == path.parent for file in report["outputs"].values())
+        assert (path.parent / "assembly_manifest.json").is_file()
 
 def test_rebuild_places_parts_and_exports_without_an_llm(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -804,7 +986,7 @@ def test_rebuild_places_parts_and_exports_without_an_llm(
     assert daemon.stopped is True
     calls = [method for method, _ in daemon.calls]
     assert calls == [
-        "clear_scene", "add_custom_mesh", "add_custom_mesh", "add_primitive",
+        "health_check", "clear_scene", "add_custom_mesh", "add_custom_mesh", "add_primitive",
         "set_camera", "set_lighting", "render", "export", "export_part_materials_glb",
     ]
     base, panel = daemon.meshes
@@ -847,6 +1029,37 @@ def test_rebuild_rejects_a_partial_camera_override(tmp_path: Path) -> None:
         parse_scene_document(document)
 
 
+@pytest.mark.parametrize(("settings", "error"), [
+    ({"render": {"resolution_x": 4096, "resolution_y": 4096}}, "pixels"),
+    ({"render": {"samples": 513}}, "samples"),
+    ({"lighting": {"rig": "HDRI", "params": {"hdri_path": "/not-an-assembly-input"}}}, "external assets"),
+])
+def test_rebuild_rejects_unbounded_or_external_render_settings(settings, error):
+    document = _document()
+    document["render_settings"].update(settings)
+    with pytest.raises(AssemblySceneError, match=error):
+        parse_scene_document(document)
+
+
+def test_rebuild_rejects_unknown_saved_recipe():
+    document = _document()
+    geometry = document["parts"][0]["geometry"]
+    geometry.update(method="procedural", operations=[{"op": "not-a-supported-operation"}])
+    with pytest.raises(AssemblySceneError, match="operations.*invalid"):
+        parse_scene_document(document)
+
+
+def test_rebuild_rejects_oversize_file_before_blender(tmp_path, monkeypatch, capsys):
+    from shapeforge.assembly_limits import MAX_SCENE_BYTES
+
+    source = tmp_path / "oversize.json"
+    with source.open("wb") as stream:
+        stream.truncate(MAX_SCENE_BYTES + 1)
+    monkeypatch.setattr(cli, "find_blender", lambda: pytest.fail("unvalidated scene reached Blender"))
+    assert cli.main(["assembly-rebuild", str(source), "-o", str(tmp_path / "out")]) == 2
+    assert "JSON exceeds" in capsys.readouterr().err
+
+
 def test_rebuild_rejects_a_malformed_scene(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     source = tmp_path / "scene.json"
     source.write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
@@ -855,3 +1068,68 @@ def test_rebuild_rejects_a_malformed_scene(tmp_path: Path, capsys: pytest.Captur
 
     assert code == 2
     assert "scene.prompt" in capsys.readouterr().err
+
+
+class _RepairModel(LLMClient):
+    """Planner that answers a repair request with one scripted draft."""
+
+    def __init__(self, draft: dict[str, Any]) -> None:
+        self.draft = draft
+        self.calls = 0
+
+    async def chat_with_functions(
+        self, messages: list[dict[str, Any]], functions: list[dict[str, Any]],
+        function_call: str | dict[str, Any] | None = "auto",
+    ) -> dict[str, Any]:
+        self.calls += 1
+        return {"choices": [{"message": {"content": json.dumps(self.draft)}}]}
+
+
+def _repair_draft(plan: dict[str, Any]) -> dict[str, Any]:
+    """The saved plan in the planner's draft format, with inline joint anchors."""
+    anchors = {part["id"]: {a["id"]: a for a in part["anchors"]} for part in plan["parts"]}
+    instance_parts = {i["id"]: i["part"] for i in plan["instances"]}
+
+    def endpoint(end: dict[str, Any]) -> dict[str, Any]:
+        anchor = anchors[instance_parts[end["instance"]]][end["anchor"]]
+        axis = "xyz".index(anchor["normal"][1])
+        position = anchor["position"]
+        return {"instance": end["instance"], "uv": position[:axis] + position[axis + 1:],
+                "normal": anchor["normal"]}
+
+    return {
+        **plan,
+        "parts": [{k: v for k, v in part.items() if k != "anchors"} for part in plan["parts"]],
+        "joints": [{"a": endpoint(j["parent"]), "b": endpoint(j["child"])} for j in plan["joints"]],
+    }
+
+
+_CONFLICT = {"source": "visual_review", "instances": ["base", "panel"],
+             "diagnostic": "the long axes cannot be perpendicular", "geometry_only": False}
+
+
+def test_a_repair_that_only_reworks_prose_is_rejected_before_another_round() -> None:
+    plan = deepcopy(PLAN)
+    draft = _repair_draft(plan)
+    draft["name"] = "reworded plaque"
+    draft["parts"][0]["purpose"] = "supporting plank, restated for clarity"
+    model = _RepairModel(draft)
+    trace: dict[str, Any] = {}
+
+    with pytest.raises(GenerativeError, match="left the conflicting geometry unchanged"):
+        asyncio.run(plan_assembly(model, "plaque", trace, repair={"plan": plan, "conflict": _CONFLICT}))
+    assert trace["attempts"] == 3 == model.calls
+
+
+def test_a_repair_that_moves_an_axis_is_accepted() -> None:
+    plan = deepcopy(PLAN)
+    draft = _repair_draft(plan)
+    draft["parts"][1]["size_m"] = [0.5, 0.12, 0.1]
+    draft["parts"][0]["purpose"] = "reworded prose is allowed alongside a real fix"
+    model = _RepairModel(draft)
+
+    repaired = asyncio.run(plan_assembly(
+        model, "plaque", {}, repair={"plan": plan, "conflict": _CONFLICT},
+    ))
+    assert repaired["parts"][1]["size_m"] == [0.5, 0.12, 0.1]
+    assert model.calls == 1
