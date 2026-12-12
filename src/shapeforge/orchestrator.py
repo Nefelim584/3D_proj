@@ -15,10 +15,20 @@ import re
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
-from shapeforge.assembly_agent import design_assembly_part, generate_assembly_part, plan_assembly
+from shapeforge.assembly_agent import (
+    compose_assembly,
+    design_assembly_part,
+    generate_assembly_material,
+    generate_assembly_part,
+    geometry_still_fits,
+    material_inputs,
+    plan_assembly,
+    review_assembly_layout,
+)
 from shapeforge.assets import AssetDatabase, default_asset_database
 from shapeforge.blender.client import BlenderDaemonClient
 from shapeforge.function_schemas import get_schemas_by_category
@@ -45,6 +55,7 @@ from shapeforge.types import (
 )
 
 logger = logging.getLogger("shapeforge.orchestrator")
+_MAX_ASSEMBLY_REPLANS = 5
 
 
 
@@ -373,8 +384,11 @@ class GenerativeAgent(ToolAgent):
         self.renderer = GenerativeRenderer(daemon_client)
         self.register_function("planner_plan", self._planner_plan)
         self.register_function("assembly_plan", self._assembly_plan)
+        self.register_function("assembly_visual_review", self._assembly_visual_review)
         self.register_function("assembly_part_design", self._assembly_part_design)
         self.register_function("assembly_part_geometry", self._assembly_part_geometry)
+        self.register_function("assembly_part_material", self._assembly_part_material)
+        self.register_function("assembly_compose", self._assembly_compose)
         self.register_function("headboard_detail", self._headboard_detail)
         self.register_function("parametric_modeler_instantiate", self._parametric_modeler_instantiate)
         self.register_function("materials_select", self._materials_select)
@@ -399,7 +413,40 @@ class GenerativeAgent(ToolAgent):
         prompt = context.user_prompt.strip()
         if not prompt:
             raise GenerativeError("prompt is required")
-        return {"assembly_plan": await plan_assembly(self.llm_client, prompt)}
+        trace: dict[str, Any] = {}
+        context.metadata["assembly_planning"] = trace
+        try:
+            plan = await plan_assembly(self.llm_client, prompt, trace, repair=params.get("repair"))
+        except (GenerativeError, LLMError) as exc:
+            trace["error"] = str(exc)
+            raise
+        return {"assembly_plan": plan}
+
+    async def _assembly_visual_review(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        planner = context.get_artifact(params["planner"])
+        trace: dict[str, Any] = {}
+        context.metadata["visual_review"] = trace
+        if intent := context.variables.get("_visual_layout_intent"):
+            trace["layout_intent"] = intent
+        try:
+            result = await review_assembly_layout(
+                self.llm_client, context.user_prompt, planner["assembly_plan"], _assembly_geometries(context), trace,
+            )
+            if result["verdict"] == "revise":
+                trace["plan_conflict"] = {
+                    "source": "visual_review",
+                    "instances": result["instances"],
+                    "diagnostic": result["diagnostic"],
+                    "zero_roll_size_m": trace["zero_roll_size_m"],
+                    "expected_layout": trace["layout_intent"]["expected_layout"],
+                    "observed_layout": trace["observed_layout"],
+                    "geometry_only": result["geometry_only"],
+                }
+                raise GenerativeError(f"layout review requires revision: {result['diagnostic']}")
+        except (GenerativeError, LLMError) as exc:
+            trace["error"] = str(exc)
+            raise
+        return {"layout_review": result}
 
     async def _assembly_part_design(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         planner = context.get_artifact(params["planner"])
@@ -412,12 +459,59 @@ class GenerativeAgent(ToolAgent):
         part_id = params["part"]
         trace: dict[str, Any] = {}
         context.metadata.setdefault("geometry", {})[part_id] = trace
+        plan = planner["assembly_plan"]
+        cache = context.variables.get("_assembly_cache")
+        feedback = cache["geometry_feedback"].get(part_id) if cache else None
+        if feedback is None and cache is not None and (previous := cache["geometry"].get(part_id)) is not None:
+            part = next(p for p in plan["parts"] if p["id"] == part_id)
+            if geometry_still_fits(part, cache["parts"][part_id], previous["geometry"]):
+                _record_assembly_reuse(trace, cache, "geometry", part_id)
+                return previous
         try:
-            mesh = await generate_assembly_part(self.llm_client, planner["assembly_plan"], part_id, trace)
+            mesh = await generate_assembly_part(
+                self.llm_client, plan, part_id, trace, prompt=context.user_prompt, review_feedback=feedback,
+            )
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
             raise
         return {"part_id": part_id, "geometry": mesh}
+
+    async def _assembly_part_material(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        planner = context.get_artifact(params["planner"])
+        part = context.get_artifact(params["geometry"])
+        part_id = part["part_id"]
+        trace: dict[str, Any] = {}
+        context.metadata.setdefault("materials", {})[part_id] = trace
+        plan = planner["assembly_plan"]
+        cache = context.variables.get("_assembly_cache")
+        if cache is not None and (previous := cache["materials"].get(part_id)) is not None:
+            current_part = next(p for p in plan["parts"] if p["id"] == part_id)
+            original = material_inputs(cache["parts"][part_id], cache["geometry"][part_id]["geometry"])
+            if original == material_inputs(current_part, part["geometry"]):
+                _record_assembly_reuse(trace, cache, "materials", part_id)
+                return previous
+        try:
+            material = await generate_assembly_material(
+                self.llm_client, context.user_prompt, plan, part_id, part["geometry"], trace,
+            )
+        except (GenerativeError, LLMError) as exc:
+            trace["error"] = str(exc)
+            raise
+        return {"part_id": part_id, "material": material}
+
+    async def _assembly_compose(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        planner = context.get_artifact(params["planner"])
+        geometries = _assembly_geometries(context)
+        trace: dict[str, Any] = {}
+        context.metadata["composition"] = trace
+        try:
+            result = await compose_assembly(
+                self.llm_client, planner["assembly_plan"], geometries, trace, prompt=context.user_prompt,
+            )
+        except (GenerativeError, LLMError) as exc:
+            trace["error"] = str(exc)
+            raise
+        return result
 
     async def _headboard_detail(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         trace: dict[str, Any] = {}
@@ -687,6 +781,101 @@ class ArbitraryGeometryAgent(ToolAgent):
 
 
 # ─── Orchestrator ───────────────────────────────────────────────────────────
+
+
+def _record_assembly_reuse(
+    trace: dict[str, Any], cache: dict[str, Any], stage: str, part_id: str,
+) -> None:
+    previous = cache["traces"][stage][part_id]
+    trace.update({key: previous[key] for key in ("method", "pattern", "warnings") if key in previous})
+    trace.update(attempts=0, validation_errors=[], reused_from_round=previous.get("reused_from_round", cache["round"]))
+
+
+def _assembly_round(context: ExecutionContext, round_number: int, plan: dict[str, Any] | None) -> dict[str, Any]:
+    metadata = context.metadata
+
+    def summary(trace: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in trace.items() if key != "rejected_payloads"}
+
+    planning = summary(metadata["assembly_planning"])
+    visual_review = metadata.get("visual_review")
+    composition = summary(metadata.get("composition", {}))
+    parts = {
+        stage: {part_id: summary(trace) for part_id, trace in metadata.get(stage, {}).items()}
+        for stage in ("geometry", "materials")
+    }
+    traces = (planning, visual_review or {}, composition, *parts["geometry"].values(), *parts["materials"].values())
+    return {
+        "round": round_number,
+        "model_calls": sum(trace.get("model_calls", trace.get("attempts", 0)) for trace in traces),
+        "retries_within_round": sum(max(0, trace.get("attempts", 0) - 1) for trace in traces),
+        "planning": planning, "composition": composition, **parts,
+        **({"visual_review": visual_review} if visual_review is not None else {}),
+        **({"plan": plan} if plan is not None else {}),
+    }
+
+
+def _assembly_geometries(context: ExecutionContext) -> dict[str, dict[str, Any]]:
+    return {
+        artifact["part_id"]: artifact["geometry"]
+        for artifact in context.artifacts.values()
+        if "geometry" in artifact and "part_id" in artifact
+    }
+
+
+def _assembly_cache(
+    previous: ExecutionContext, plan: dict[str, Any], round_number: int, conflict: dict[str, Any],
+) -> dict[str, Any]:
+    affected = set(conflict["instances"]) if conflict.get("geometry_only") else set()
+    return {
+        "round": round_number,
+        "parts": {part["id"]: part for part in plan["parts"]},
+        "geometry": {a["part_id"]: a for a in previous.artifacts.values() if "geometry" in a},
+        "geometry_feedback": {
+            instance["part"]: conflict["diagnostic"] for instance in plan["instances"] if instance["id"] in affected
+        },
+        "materials": {a["part_id"]: a for a in previous.artifacts.values() if "material" in a},
+        "traces": previous.metadata,
+    }
+
+
+def _step_evidence(
+    step: PipelineStep, params: dict[str, Any], context: ExecutionContext, result: Any,
+) -> dict[str, Any]:
+    """Span output: the step result plus the validation trace that produced it."""
+    evidence: dict[str, Any] = {"result": result}
+    section = None
+    key = None
+    if step.function == "assembly_plan":
+        section = "assembly_planning"
+    elif step.function == "assembly_visual_review":
+        section = "visual_review"
+    elif step.function == "assembly_part_geometry":
+        section, key = "geometry", params.get("part")
+    elif step.function == "assembly_part_material":
+        section = "materials"
+        geometry = context.get_artifact(params["geometry"]) if "geometry" in params else None
+        if geometry is not None:
+            key = geometry["part_id"]
+        elif isinstance(result, dict):
+            key = result.get("part_id")
+    elif step.function == "assembly_compose":
+        section = "composition"
+    if section is not None:
+        traces = context.metadata.get(section)
+        if isinstance(traces, dict):
+            trace = traces.get(key) if key is not None else traces
+        else:
+            trace = traces
+        if isinstance(trace, dict):
+            if section == "visual_review" and (preview := trace.get("preview_png")):
+                # The Langfuse SDK uploads data URIs as media, linked to this observation.
+                evidence["layout_preview"] = f"data:image/png;base64,{preview}"
+            evidence["trace"] = (
+                {key: value for key, value in trace.items() if key != "preview_png"}
+                if section == "visual_review" else trace
+            )
+    return evidence
 
 
 class Orchestrator:
@@ -1055,22 +1244,105 @@ class Orchestrator:
 
     async def execute_plan(self, plan: ExecutionPlan) -> ExecutionContext:
         """Execute an execution plan."""
-        context = ExecutionContext(
+        compose_stage = plan.branch == PipelineBranch.ASSEMBLY and plan.metadata.get("assembly_stage") == "compose"
+        if not compose_stage:
+            context = self._execution_context(plan)
+            await self._execute_steps(plan, context)
+            return self._finish_plan(plan, context)
+
+        rounds = []
+        # Each repair starts with just the planner; the final DAG contains only the latest round's steps.
+        planner = plan.steps[0]
+        context = self._execution_context(plan)
+        for round_number in range(1, _MAX_ASSEMBLY_REPLANS + 2):
+            budget = {
+                "used": round_number - 1,
+                "remaining": _MAX_ASSEMBLY_REPLANS - (round_number - 1),
+                "limit": _MAX_ASSEMBLY_REPLANS,
+            }
+            with observation("Assembly Round", {"round": round_number, "replan_budget": budget}) as span:
+                await self._execute_steps(plan, context)
+                previous = context.artifacts.get(planner.id, {}).get("assembly_plan")
+                current = _assembly_round(context, round_number, previous)
+                review = context.metadata.get("visual_review", {})
+                conflict = review.get("plan_conflict")
+                source = "visual_review"
+                if conflict is None:
+                    conflict = context.metadata.get("composition", {}).get("plan_conflict")
+                    source = "composition"
+                route: dict[str, Any]
+                if previous is not None and conflict is not None:
+                    route = {"source": source, "instances": conflict["instances"], "reason": conflict["diagnostic"]}
+                    if conflict.get("geometry_only"):
+                        route["geometry_only"] = True
+                    if budget["remaining"]:
+                        route.update(action="replan", target=planner.name, next_round=round_number + 1)
+                    else:
+                        route["action"] = "budget_exhausted"
+                elif error := context.metadata.get("error"):
+                    route = {"action": "failed", "source": context.metadata.get("failed_step"), "reason": error}
+                else:
+                    route = {"action": "complete"}
+                current["replan_budget"] = budget
+                current["route"] = route
+                rounds.append(current)
+                if span is not None:
+                    span.update(output={
+                        "route": route,
+                        "model_calls": current["model_calls"],
+                        **({"visual_verdict": review["verdict"]} if "verdict" in review else {}),
+                    })
+                if route["action"] == "replan":
+                    with observation("Assembly Return to Planner", route) as handoff:
+                        if handoff is not None:
+                            handoff.update(output={"remaining": budget["remaining"] - 1})
+            if route["action"] != "replan":
+                break
+            repaired = replace(
+                planner, params={**planner.params, "repair": {"plan": previous, "conflict": conflict}},
+                status=StepStatus.PENDING, result=None, error=None, started_at=None, completed_at=None,
+            )
+            plan.steps[:] = [repaired]
+            cache = _assembly_cache(context, previous, round_number, conflict)
+            context = self._execution_context(plan)
+            context.variables["_assembly_cache"] = cache
+            if intent := review.get("layout_intent"):
+                context.variables["_visual_layout_intent"] = intent
+        context.variables.pop("_assembly_cache", None)
+        context.variables.pop("_visual_layout_intent", None)
+        context.metadata["assembly_repair"] = {
+            "replans": len(rounds) - 1,
+            "max_replans": _MAX_ASSEMBLY_REPLANS,
+            "model_calls": sum(item["model_calls"] for item in rounds),
+            "retry_calls": rounds[0]["retries_within_round"] + sum(item["model_calls"] for item in rounds[1:]),
+            "rounds": rounds,
+        }
+        return self._finish_plan(plan, context)
+
+    @staticmethod
+    def _execution_context(plan: ExecutionPlan) -> ExecutionContext:
+        return ExecutionContext(
             session_id=plan.session_id,
             user_prompt=plan.user_prompt,
             branch=plan.branch,
             variables=dict(plan.metadata),
         )
 
+    async def _execute_steps(self, plan: ExecutionPlan, context: ExecutionContext) -> None:
         completed: set[str] = set()
         settled = 0
-        assembly_geometry = (
-            plan.branch == PipelineBranch.ASSEMBLY and context.variables.get("assembly_stage") == "geometry"
-        )
+        assembly_stage = context.variables.get("assembly_stage") if plan.branch == PipelineBranch.ASSEMBLY else None
+        assembly_geometry = assembly_stage in ("geometry", "materials", "compose")
 
         while settled < len(plan.steps):
             ready_steps = plan.get_ready_steps(completed)
             if not ready_steps:
+                if assembly_geometry:
+                    # Descendants of failed stages cannot run.
+                    for pending in plan.steps:
+                        if pending.status == StepStatus.PENDING:
+                            pending.status = StepStatus.SKIPPED
+                    break
                 # Check for failed steps
                 failed = [s for s in plan.steps if s.status == StepStatus.FAILED]
                 if failed:
@@ -1085,28 +1357,69 @@ class Orchestrator:
                     completed.add(step.id)
                     context.set_artifact(step.id, step.result)
                     if plan.branch == PipelineBranch.ASSEMBLY and step.function == "assembly_plan":
-                        plan.steps.extend(
-                            PipelineStep(
-                                id=f"{plan.session_id}_part_{part['id']}",
-                                name=f"Part {'Geometry' if assembly_geometry else 'Design'}: {part['id']}",
-                                agent="generative",
-                                function="assembly_part_geometry" if assembly_geometry else "assembly_part_design",
-                                params={"planner": step.id, "part": part["id"]},
-                                depends_on=[step.id],
-                            )
-                            for part in step.result["assembly_plan"]["parts"]
+                        self._add_assembly_steps(
+                            plan, step, assembly_geometry,
+                            assembly_stage in ("materials", "compose"), assembly_stage == "compose",
                         )
                 elif step.status == StepStatus.FAILED:
                     context.metadata.setdefault("failed_step", step.name)
                     context.metadata.setdefault("error", step.error)
-                    if assembly_geometry and step.function == "assembly_part_geometry":
+                    if assembly_geometry and step.function in ("assembly_part_geometry", "assembly_part_material"):
                         continue
                     for pending in plan.steps:
                         if pending.status == StepStatus.PENDING:
                             pending.status = StepStatus.SKIPPED
-                    return self._finish_plan(plan, context)
+                    return
 
-        return self._finish_plan(plan, context)
+    @staticmethod
+    def _add_assembly_steps(
+        plan: ExecutionPlan, planner: PipelineStep, geometry: bool, materials: bool,
+        composition: bool = False,
+    ) -> None:
+        material_steps: list[str] = []
+        for part in planner.result["assembly_plan"]["parts"]:
+            part_id = part["id"]
+            mesh_step_id = f"{plan.session_id}_part_{part_id}"
+            plan.steps.append(PipelineStep(
+                id=mesh_step_id,
+                name=f"Part {'Geometry' if geometry else 'Design'}: {part_id}",
+                agent="generative",
+                function="assembly_part_geometry" if geometry else "assembly_part_design",
+                params={"planner": planner.id, "part": part_id},
+                depends_on=[planner.id],
+            ))
+            if materials:
+                material_step_id = f"{plan.session_id}_material_{part_id}"
+                material_steps.append(material_step_id)
+                plan.steps.append(PipelineStep(
+                    id=material_step_id,
+                    name=f"Part Material: {part_id}",
+                    agent="generative",
+                    function="assembly_part_material",
+                    params={"planner": planner.id, "geometry": mesh_step_id},
+                    depends_on=[mesh_step_id],
+                ))
+        if composition:
+            dependencies = material_steps
+            if plan.metadata.get("visual_review"):
+                review_id = f"{plan.session_id}_layout_review"
+                plan.steps.append(PipelineStep(
+                    id=review_id,
+                    name="Assembly Visual Layout Review",
+                    agent="generative",
+                    function="assembly_visual_review",
+                    params={"planner": planner.id},
+                    depends_on=material_steps,
+                ))
+                dependencies = [review_id]
+            plan.steps.append(PipelineStep(
+                id=f"{plan.session_id}_compose",
+                name="Assembly Composition",
+                agent="generative",
+                function="assembly_compose",
+                params={"planner": planner.id},
+                depends_on=dependencies,
+            ))
 
     def _finish_plan(self, plan: ExecutionPlan, context: ExecutionContext) -> ExecutionContext:
         if plan.branch == PipelineBranch.ASSEMBLY:
@@ -1133,9 +1446,11 @@ class Orchestrator:
             # Resolve parameter references from context
             resolved_params = self._resolve_params(step.params, context)
             with observation(step.name, resolved_params) as span:
-                step.result = await agent.execute(step.function, resolved_params, context)
-                if span is not None:
-                    span.update(output=step.result)
+                try:
+                    step.result = await agent.execute(step.function, resolved_params, context)
+                finally:
+                    if span is not None:
+                        span.update(output=_step_evidence(step, resolved_params, context, step.result))
                 step.status = StepStatus.COMPLETED
         except Exception as e:
             if step.agent == "generative" and isinstance(e, (GenerativeError, LLMError)):

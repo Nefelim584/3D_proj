@@ -1,0 +1,245 @@
+"""A5 tracing: per-part spans carry the validation evidence, not only results."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from copy import deepcopy
+from io import BytesIO
+from typing import Any
+
+import pytest
+from PIL import Image
+
+import shapeforge.tracing as tracing
+from shapeforge.llm_clients import LLMClient
+from shapeforge.orchestrator import Orchestrator
+from shapeforge.types import PipelineBranch
+
+
+class FakeSpan:
+    def __init__(self, name: str, inputs: Any, client: Any) -> None:
+        self.name = name
+        self.inputs = inputs
+        self.output: Any = None
+        self.client = client
+
+    def update(self, **kwargs: Any) -> None:
+        if "output" in kwargs:
+            self.output = kwargs["output"]
+        if "level" in kwargs:
+            self.client.error_levels.append((self.name, kwargs["level"]))
+
+
+class FakeClient:
+    def __init__(self) -> None:
+        self.spans: list[FakeSpan] = []
+        self.error_levels: list[tuple[str, Any]] = []
+        self.flushed = 0
+
+    def start_as_current_observation(self, name: str, input: Any, **kwargs: Any):
+        span = FakeSpan(name, input, self)
+        self.spans.append(span)
+        return _Context(span)
+
+    def flush(self) -> None:
+        self.flushed += 1
+
+
+class _Context:
+    def __init__(self, span: FakeSpan) -> None:
+        self.span = span
+
+    def __enter__(self) -> FakeSpan:
+        return self.span
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
+
+
+_PLAN = {
+    "name": "plaque", "size_m": [0.2, 0.1, 0.05], "root": "base",
+    "parts": [
+        {"id": "base", "purpose": "plank", "size_m": [0.2, 0.1, 0.03], "up": "+z", "front": "-y"},
+        {"id": "pad", "purpose": "pad", "size_m": [0.14, 0.06, 0.02], "up": "+z", "front": "-y"},
+    ],
+    "instances": [{"id": "base", "part": "base"}, {"id": "pad", "part": "pad"}],
+    "joints": [{
+        "a": {"instance": "base", "uv": [0.5, 0.5], "normal": "+z"},
+        "b": {"instance": "pad", "uv": [0.5, 0.5], "normal": "-z"},
+    }],
+}
+_MATERIALS = {
+    "base": {"base_color": "#8b4513", "roughness": 0.6, "metallic": 0.0},
+    "pad": {"base_color": "#cc0000", "roughness": 0.7, "metallic": 0.0},
+}
+_UNIT_BOX = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+             [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]
+_FACES = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+          [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+          [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]]
+
+
+class PipelineModel(LLMClient):
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def chat_with_functions(
+        self, messages: list[dict[str, Any]], functions: list[dict[str, Any]],
+        function_call: str | dict[str, Any] | None = "auto",
+    ) -> dict[str, Any]:
+        system = messages[0]["content"]
+        request = json.loads(messages[1]["content"])
+        if system.startswith("Decompose the requested physical object"):
+            self.calls.append("planner")
+            payload: dict[str, Any] = _PLAN
+        elif system.startswith("Generate geometry"):
+            part_id = request["part"]["id"]
+            self.calls.append(f"geometry:{part_id}")
+            payload = {"part": part_id, "method": "mesh", "vertices": _UNIT_BOX, "faces": _FACES}
+        elif system.startswith("Place the already designed parts"):
+            self.calls.append("composition")
+            payload = {"joints": [{"child": "pad", "roll_deg": 0}]}
+        else:
+            part_id = request["part"]["id"]
+            self.calls.append(f"material:{part_id}")
+            payload = {"part": part_id, "material": _MATERIALS[part_id]}
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+
+@pytest.fixture
+def fake_tracing(monkeypatch: pytest.MonkeyPatch) -> FakeClient:
+    client = FakeClient()
+    monkeypatch.setattr(tracing, "_client", tracing.ContextVar("langfuse_client", default=None))
+    token = tracing._client.set(client)
+    yield client
+    tracing._client.reset(token)
+
+
+def test_each_assembly_step_span_contains_its_validation_trace(fake_tracing: FakeClient) -> None:
+    execution = asyncio.run(Orchestrator(llm_client=PipelineModel()).run(
+        "plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose"},
+    ))
+
+    assert "error" not in execution.metadata
+    spans = {span.name: span for span in fake_tracing.spans}
+    for part_id in ("base", "pad"):
+        geometry = spans[f"Part Geometry: {part_id}"].output
+        assert geometry["result"]["part_id"] == part_id
+        assert geometry["trace"]["attempts"] == 1
+        assert geometry["trace"]["validation_errors"] == []
+        assert geometry["trace"]["method"] == "mesh"
+        material = spans[f"Part Material: {part_id}"].output
+        assert material["trace"]["attempts"] == 1
+        assert material["trace"]["pattern"] == "uniform"
+    composition = spans["Assembly Composition"].output
+    assert composition["trace"]["attempts"] == 1
+    assert composition["trace"]["instances"] == 2
+
+
+def test_planner_span_contains_result_and_attempt_evidence(fake_tracing: FakeClient) -> None:
+    asyncio.run(Orchestrator(llm_client=PipelineModel()).run(
+        "plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose"},
+    ))
+
+    planner = next(span for span in fake_tracing.spans if span.name == "Assembly Planning")
+    assert planner.output["result"]["assembly_plan"]["root"] == "base"
+    assert planner.output["trace"] == {"attempts": 1, "validation_errors": []}
+
+
+def test_failed_step_span_is_marked_as_an_error(fake_tracing: FakeClient) -> None:
+    class Broken(PipelineModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            if messages[0]["content"].startswith("Generate geometry"):
+                part_id = json.loads(messages[1]["content"])["part"]["id"]
+                return {"choices": [{"message": {"content": json.dumps({
+                    "part": part_id, "method": "mesh", "vertices": [[0, 0, 0]], "faces": [],
+                })}}]}
+            return await super().chat_with_functions(messages, functions, function_call)
+
+    execution = asyncio.run(Orchestrator(llm_client=Broken()).run(
+        "plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose", "visual_review": True},
+    ))
+
+    assert execution.metadata["failed_step"] in {"Part Geometry: base", "Part Geometry: pad"}
+    assert any(name == "Part Geometry: pad" for name, _ in fake_tracing.error_levels)
+    pad = next(span for span in fake_tracing.spans if span.name == "Part Geometry: pad")
+    assert pad.output["trace"]["attempts"] == 2
+    assert pad.output["trace"]["validation_errors"]
+    assert not any(span.name == "Assembly Visual Layout Review" for span in fake_tracing.spans)
+
+
+def test_trace_pipeline_publishes_the_run_root(fake_tracing: FakeClient) -> None:
+    with tracing.observation("Text → 3D", {"prompt": "plaque"}) as span:
+        assert span is not None
+        span.update(output={"status": "ok"})
+    assert fake_tracing.spans[-1].name == "Text → 3D"
+    assert fake_tracing.spans[-1].output == {"status": "ok"}
+
+
+@pytest.mark.parametrize("converges", [True, False])
+def test_visual_review_traces_preview_and_bounded_return_to_planner(
+    fake_tracing: FakeClient, tmp_path, monkeypatch: pytest.MonkeyPatch, converges: bool,
+) -> None:
+    class ReviewingModel(PipelineModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.draft = deepcopy(_PLAN)
+            self.draft["parts"][1]["size_m"][2] = .09
+            self.images = []
+
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            user = messages[1]["content"]
+            if system.startswith("Describe the expected spatial arrangement"):
+                payload = {"expected_layout": "Total height below 0.06m"}
+            elif system.startswith("Review a proposed part layout"):
+                too_tall = json.loads(user[0]["text"])["zero_roll_size_m"][2] > .06
+                self.images.append(user[1]["image_url"]["url"])
+                payload = {
+                    "verdict": "revise" if too_tall else "approve",
+                    "observed_layout": "Too tall" if too_tall else "Height fits",
+                    "instances": ["pad"] if too_tall else [],
+                    "diagnostic": "Reduce the pad height" if too_tall else None,
+                }
+            elif system.startswith("Decompose the requested physical object"):
+                if repair := json.loads(user).get("repair"):
+                    self.draft = deepcopy(repair["previous_plan"])
+                    height = self.draft["parts"][1]["size_m"]
+                    height[2] = .02 if converges else height[2] - .01
+                payload = self.draft
+            else:
+                return await super().chat_with_functions(messages, functions, function_call)
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    monkeypatch.chdir(tmp_path)
+    model = ReviewingModel()
+    result = asyncio.run(Orchestrator(llm_client=model).run(
+        "Low plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose", "visual_review": True},
+    ))
+    reviews = [span for span in fake_tracing.spans if span.name == "Assembly Visual Layout Review"]
+    returned = [span for span in fake_tracing.spans if span.name == "Assembly Return to Planner"]
+    rounds = [span for span in fake_tracing.spans if span.name == "Assembly Round"]
+    planners = [span for span in fake_tracing.spans if span.name == "Assembly Planning"]
+    assert [span.output["layout_preview"] for span in reviews] == model.images
+    with Image.open(BytesIO(base64.b64decode(model.images[0].split(",", 1)[1]))) as image:
+        assert image.format == "PNG"
+    assert reviews[0].output["trace"]["verdict"] == "revise"
+    assert "preview_png" not in reviews[0].output["trace"]
+    first_review = fake_tracing.spans.index(reviews[0])
+    assert sum(span.name.startswith("Part Material: ") for span in fake_tracing.spans[:first_review]) == 2
+    assert planners[1].inputs["repair"]["conflict"]["diagnostic"] == "Reduce the pad height"
+    assert all(span.inputs["target"] == "Assembly Planning" for span in returned)
+    assert [span.output["remaining"] for span in returned] == ([4] if converges else [4, 3, 2, 1, 0])
+    assert [span.inputs["replan_budget"]["used"] for span in rounds] == ([0, 1] if converges else list(range(6)))
+    if converges:
+        assert "error" not in result.metadata
+        assert rounds[-1].output["route"]["action"] == "complete"
+        assert reviews[-1].output["trace"]["verdict"] == "approve"
+        assert reviews[-1].output["trace"]["attempts"] == 1
+    else:
+        assert result.metadata["failed_step"] == "Assembly Visual Layout Review"
+        assert rounds[-1].output["route"]["action"] == "budget_exhausted"
+        assert "composition" not in model.calls
+        assert model.calls.count("geometry:base") == 1

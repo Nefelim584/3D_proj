@@ -20,17 +20,23 @@ def _plan() -> dict[str, Any]:
             "up": "+z", "front": "-y",
         }
 
+    # Crank and knob stack on the body's top; the two pads sit on its sides,
+    # so no two pieces share a contact point or overlap.
     return {
-        "name": "hand coffee grinder", "size_m": [0.2, 0.17, 0.21], "root": "body",
+        "name": "hand coffee grinder", "size_m": [0.3, 0.17, 0.21], "root": "body",
         "parts": [part(p) for p in ("body", "crank", "knob", "pad")],
         "instances": [{"id": x, "part": p} for x, p in (
             ("body", "body"), ("crank", "crank"), ("knob", "knob"), ("left-pad", "pad"), ("right-pad", "pad"),
         )],
         "joints": [
-            {"a": {"instance": child, "position": [0.5, 0.5, 0], "normal": "-z"},
-             "b": {"instance": parent, "position": [x, 0.5, 1], "normal": "+z"}}
-            for parent, child, x in (("body", "crank", 0.5), ("crank", "knob", 0.5),
-                                     ("body", "left-pad", 0.25), ("body", "right-pad", 0.75))
+            {"a": {"instance": "crank", "uv": [0.5, 0.5], "normal": "-z"},
+             "b": {"instance": "body", "uv": [0.5, 0.5], "normal": "+z"}},
+            {"a": {"instance": "knob", "uv": [0.5, 0.5], "normal": "-z"},
+             "b": {"instance": "crank", "uv": [0.5, 0.5], "normal": "+z"}},
+            {"a": {"instance": "left-pad", "uv": [0.5, 0.5], "normal": "+x"},
+             "b": {"instance": "body", "uv": [0.5, 0.5], "normal": "-x"}},
+            {"a": {"instance": "right-pad", "uv": [0.5, 0.5], "normal": "-x"},
+             "b": {"instance": "body", "uv": [0.5, 0.5], "normal": "+x"}},
         ],
     }
 
@@ -45,7 +51,7 @@ class DesignModel(LLMClient):
         self, messages: list[dict[str, Any]], functions: list[dict[str, Any]],
         function_call: str | dict[str, Any] | None = "auto",
     ) -> dict[str, Any]:
-        request = json.loads(messages[-1]["content"])
+        request = json.loads(messages[1]["content"])
         self.requests.append(request)
         if "part" not in request:
             if self.wrong == "length":
@@ -80,8 +86,8 @@ def test_assembly_fans_out_once_per_design_with_only_neighbor_interfaces(monkeyp
     assert len(model.requests) == 5
     requests = {ask["part"]["id"]: ask for ask in model.requests[1:]}
     assert requests["pad"]["instances"] == ["left-pad", "right-pad"]
-    assert {mate["neighbor"]["anchor"]["position"][0] for mate in requests["pad"]["interfaces"]} == {0.25, 0.75}
-    assert len(requests["pad"]["part"]["anchors"]) == 1
+    assert {mate["neighbor"]["anchor"]["position"][0] for mate in requests["pad"]["interfaces"]} == {0.0, 1.0}
+    assert len(requests["pad"]["part"]["anchors"]) == 2
     assert {mate["neighbor"]["part"] for mate in requests["knob"]["interfaces"]} == {"crank"}
     assert "pad" not in json.dumps(requests["knob"])
     persisted = orch.session_store.load_plan(result.session_id)
@@ -98,7 +104,8 @@ def test_invalid_assembly_plan_cannot_dispatch_part_calls(monkeypatch, tmp_path)
     result = asyncio.run(orch.run("Design a hand coffee grinder", branch=PipelineBranch.ASSEMBLY))
     assert result.metadata["failed_step"] == "Assembly Planning"
     assert "does-not-exist" in result.metadata["error"]
-    assert len(model.requests) == 1 and not result.artifacts
+    # The planner retries with a correction, then stops before any part call.
+    assert len(model.requests) == 3 and not result.artifacts
 
 
 @pytest.mark.parametrize("wrong", ["part", "anchor"])

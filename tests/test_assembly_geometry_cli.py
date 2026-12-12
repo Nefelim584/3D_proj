@@ -50,9 +50,10 @@ LEG: dict[str, Any] = {
 class FakeDaemon:
     """Minimal daemon surface used by the parts preview export."""
 
-    def __init__(self, *, fail_export: bool = False) -> None:
+    def __init__(self, *, fail_export: bool = False, fail_bake: bool = False) -> None:
         self.is_running = False
         self.fail_export = fail_export
+        self.fail_bake = fail_bake
         self.started: list[str] = []
         self.stopped = False
         self.calls: list[str] = []
@@ -77,6 +78,11 @@ class FakeDaemon:
                 raise RuntimeError("BLEND export failed")
             Path(params["path"]).write_bytes(b"blend" * 20)
             return {"path": params["path"], "format": params.get("format")}
+        if method == "export_part_materials_glb":
+            if self.fail_bake:
+                raise RuntimeError("normal bake failed")
+            Path(params["path"]).write_bytes(b"glTF" * 20)
+            return {"path": params["path"]}
         return {"success": True}
 
 
@@ -324,3 +330,72 @@ def test_geometry_cli_does_not_mutate_mesh_payloads(
 
     document = json.loads((output / "assembly_geometry.json").read_text(encoding="utf-8"))
     assert document["parts"] == original
+
+
+@pytest.mark.parametrize("fail_bake", [False, True])
+def test_material_cli_publishes_the_preview_pair_only_when_baking_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_bake: bool,
+) -> None:
+    execution = execution_with(TOP, LEG)
+    surfaces = [
+        {"part_id": "leg", "material": {"base_color": "#9d1727", "roughness": 0.7, "metallic": 0.0, "texture": None}},
+        {"part_id": "top", "material": {"base_color": "#713921", "roughness": 0.4, "metallic": 0.0, "texture": None}},
+    ]
+    for surface in surfaces:
+        execution.artifacts[f"material_{surface['part_id']}"] = surface
+    daemon = FakeDaemon(fail_bake=fail_bake)
+    install(monkeypatch, FakeOrchestrator(execution, daemon=daemon))
+    result = cli.main(["assembly-materials", "red leg and brown top", "-o", str(tmp_path), "--blender", "fake"])
+    assert result == int(fail_bake)
+    document = json.loads((tmp_path / "assembly_materials.json").read_text())
+    assert document["parts"] == surfaces
+    assert [mesh["part_material"] for mesh in daemon.meshes] == [s["material"] for s in reversed(surfaces)]
+    report = json.loads((tmp_path / "assembly_report.json").read_text())
+    assert (tmp_path / "parts.glb").is_file() is not fail_bake
+    assert (tmp_path / "parts.blend").is_file() is not fail_bake
+    if fail_bake:
+        assert report["outputs"]["glb"] is None and report["outputs"]["blend"] is None
+        assert "normal bake failed" in report["error"]
+    else:
+        assert report["outputs"]["glb"] == str(tmp_path / "parts.glb")
+        assert report["outputs"]["blend"] == str(tmp_path / "parts.blend")
+
+
+def test_material_cli_saves_partial_spec_without_a_preview_on_material_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    execution = execution_with(TOP, LEG, error="leg metallic exceeds the valid range")
+    execution.metadata["failed_step"] = "Part Material: leg"
+    surface = {"part_id": "top", "material": {"base_color": "#789abc", "roughness": 0.5, "metallic": 0.2}}
+    execution.artifacts["material_top"] = surface
+    orchestrator = FakeOrchestrator(execution)
+    install(monkeypatch, orchestrator)
+    result = cli.main(["assembly-materials", "desk", "-o", str(tmp_path)])
+    assert result == 1
+    report = json.loads((tmp_path / "assembly_report.json").read_text())
+    assert report["failed_step"] == "Part Material: leg"
+    material_spec = json.loads((tmp_path / "assembly_materials.json").read_text())
+    assert material_spec["status"] == "failed"
+    assert material_spec["parts"] == [surface]
+    assert not orchestrator.daemon_client.started
+
+
+def test_material_cli_supports_json_only_when_blender_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    execution = execution_with(TOP, LEG)
+    execution.artifacts["material_top"] = {
+        "part_id": "top", "material": {"base_color": "#735121", "roughness": 0.6, "metallic": 0.0},
+    }
+    execution.artifacts["material_leg"] = {
+        "part_id": "leg", "material": {"base_color": "#bb1929", "roughness": 0.3, "metallic": 0.0},
+    }
+    orchestrator = FakeOrchestrator(execution)
+    install(monkeypatch, orchestrator)
+    result = cli.main(["assembly-materials", "desk", "-o", str(tmp_path), "--no-blender"])
+    assert result == 0
+    report = json.loads((tmp_path / "assembly_report.json").read_text())
+    assert report["outputs"]["materials"] == str(tmp_path / "assembly_materials.json")
+    assert report["export"] == {"status": "skipped", "reason": "--no-blender"}
+    assert report["outputs"]["blend"] is None and report["outputs"]["glb"] is None
+    assert not orchestrator.daemon_client.started

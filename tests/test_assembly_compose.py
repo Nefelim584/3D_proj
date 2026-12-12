@@ -1,0 +1,857 @@
+"""Composition pipeline, scene document and offline rebuild tests."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from copy import deepcopy
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image
+
+import shapeforge.assembly_export as assembly_export
+import shapeforge.cli as cli
+from shapeforge.assembly import AssemblyDraft, AssemblyPlan
+from shapeforge.assembly_acceptance import verify_assembly_acceptance
+from shapeforge.assembly_agent import _validate_geometry
+from shapeforge.assembly_export import (
+    AssemblySceneError,
+    build_scene_document,
+    parse_scene_document,
+)
+from shapeforge.composition import CompositionError, JointPlacement, compose
+from shapeforge.llm_clients import LLMClient
+from shapeforge.orchestrator import Orchestrator
+from shapeforge.part_operations import build_part_operations
+from shapeforge.types import ExecutionContext, PipelineBranch
+
+# Model-facing draft: joints declare their own anchors inline.
+DRAFT: dict[str, Any] = {
+    "name": "plaque",
+    "size_m": [0.6, 0.4, 0.15],
+    "root": "base",
+    "parts": [
+        {"id": "base", "purpose": "supporting plank", "size_m": [0.6, 0.4, 0.05],
+         "up": "+z", "front": "-y"},
+        {"id": "panel", "purpose": "panel on top", "size_m": [0.5, 0.1, 0.1],
+         "up": "+z", "front": "-y"},
+    ],
+    "instances": [{"id": "base", "part": "base"}, {"id": "panel", "part": "panel"}],
+    "joints": [{
+        "a": {"instance": "base", "uv": [0.5, 0.5], "normal": "+z"},
+        "b": {"instance": "panel", "uv": [0.5, 0.5], "normal": "-z"},
+    }],
+}
+PLAN: dict[str, Any] = AssemblyDraft.model_validate(DRAFT).to_plan().model_dump(mode="json")
+MATERIALS = {
+    "base": {"base_color": "#8a6a44", "roughness": 0.6, "metallic": 0.0},
+    "panel": {"base_color": "#b02030", "roughness": 0.7, "metallic": 0.0},
+}
+
+
+_BOX_FACES = [
+    [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+    [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+    [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+]
+_UNIT_BOX = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+             [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]
+
+
+def _unit_box() -> dict[str, Any]:
+    """Model-facing geometry payload: normalized vertices and matching faces."""
+    return {"method": "mesh", "vertices": _UNIT_BOX, "faces": _BOX_FACES}
+
+
+def _box(size: list[float]) -> dict[str, Any]:
+    sx, sy, sz = size
+    return {
+        "method": "mesh",
+        "vertices_m": [
+            [0, 0, 0], [sx, 0, 0], [sx, sy, 0], [0, sy, 0],
+            [0, 0, sz], [sx, 0, sz], [sx, sy, sz], [0, sy, sz],
+        ],
+        "faces": _BOX_FACES,
+    }
+
+
+GEOMETRIES = {
+    "base": {"part_id": "base", "geometry": _box([0.6, 0.4, 0.05])},
+    "panel": {"part_id": "panel", "geometry": _box([0.5, 0.1, 0.1])},
+}
+
+
+def _composition() -> dict[str, Any]:
+    plan = AssemblyPlan.model_validate(PLAN)
+    return compose(plan, (JointPlacement("panel", 0),), {
+        part: artifact["geometry"] for part, artifact in GEOMETRIES.items()
+    }).to_dict()
+
+
+def _document() -> dict[str, Any]:
+    return build_scene_document(
+        "plaque",
+        PLAN,
+        [GEOMETRIES["base"], GEOMETRIES["panel"]],
+        [
+            {"part_id": "base", "material": MATERIALS["base"]},
+            {"part_id": "panel", "material": MATERIALS["panel"]},
+        ],
+        _composition(),
+    )
+
+
+class ComposeModel(LLMClient):
+    """Return a whole pipeline: draft plan, boxes, materials and joint rolls."""
+
+    def __init__(
+        self, *, invalid_first: bool = False, always_invalid: bool = False,
+        draft: dict[str, Any] | None = None, rolls: dict[str, float] | None = None,
+    ) -> None:
+        self.invalid_first = invalid_first
+        self.always_invalid = always_invalid
+        self.draft = DRAFT if draft is None else draft
+        self.rolls = {"panel": 0.0} if rolls is None else rolls
+        self.composition_attempts = 0
+        self.calls: list[str] = []
+
+    async def chat_with_functions(
+        self, messages: list[dict[str, Any]], functions: list[dict[str, Any]],
+        function_call: str | dict[str, Any] | None = "auto",
+    ) -> dict[str, Any]:
+        system = messages[0]["content"]
+        request = json.loads(messages[1]["content"])
+        if system.startswith("Place the already designed parts"):
+            self.calls.append("composition")
+            self.composition_attempts += 1
+            if self.always_invalid or (self.invalid_first and self.composition_attempts == 1):
+                payload: dict[str, Any] = {"joints": [{"child": "ghost", "roll_deg": 0}]}
+            else:
+                payload = {"joints": [{"child": child, "roll_deg": roll} for child, roll in self.rolls.items()]}
+        elif system.startswith("Decompose the requested physical object"):
+            self.calls.append("planner")
+            payload = self.draft
+        elif system.startswith("Generate geometry"):
+            part_id = request["part"]["id"]
+            self.calls.append(f"geometry:{part_id}")
+            payload = {"part": part_id, **_unit_box()}
+        else:
+            part_id = request["part"]["id"]
+            self.calls.append(f"material:{part_id}")
+            payload = {"part": part_id, "material": MATERIALS[part_id]}
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+
+def _run(model: ComposeModel) -> ExecutionContext:
+    return asyncio.run(Orchestrator(llm_client=model).run(
+        "plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose"},
+    ))
+
+
+def test_pipeline_adds_a_composition_step_after_every_material() -> None:
+    model = ComposeModel()
+    execution = _run(model)
+
+    assert "error" not in execution.metadata, execution.metadata
+    assert model.calls == [
+        "planner", "geometry:base", "geometry:panel",
+        "material:base", "material:panel", "composition",
+    ]
+    steps = {step["name"]: step for step in execution.metadata["steps"]}
+    composition_step = steps["Assembly Composition"]
+    assert len(composition_step["depends_on"]) == 2
+    assert all(dep.endswith(("_material_base", "_material_panel")) for dep in composition_step["depends_on"])
+    assert all(dep.startswith(execution.session_id) for dep in composition_step["depends_on"])
+    artifact = next(value for value in execution.artifacts.values() if "composition" in value)
+    assert artifact["settings"] == {"joints": [{"child": "panel", "roll_deg": 0}]}
+    assert [item["id"] for item in artifact["composition"]["instances"]] == ["base", "panel"]
+    assert execution.metadata["composition"]["attempts"] == 1
+
+
+def test_invalid_placement_is_retried_without_regenerating_parts() -> None:
+    model = ComposeModel(invalid_first=True)
+    execution = _run(model)
+
+    assert "error" not in execution.metadata, execution.metadata
+    assert model.calls.count("composition") == 2
+    assert model.calls.count("geometry:base") == 1
+    assert model.calls.count("material:base") == 1
+    trace = execution.metadata["composition"]
+    assert trace["attempts"] == 2
+    assert "unknown child instance" in trace["validation_errors"][0]
+
+
+def test_exhausted_placements_fail_the_composition_step() -> None:
+    model = ComposeModel(always_invalid=True)
+    execution = _run(model)
+
+    assert execution.metadata["failed_step"] == "Assembly Composition"
+    assert "composition of 'plaque' repeated the same rejected placement verbatim" in execution.metadata["error"]
+    assert not any("composition" in value for value in execution.artifacts.values())
+    assert execution.metadata["assembly_repair"]["replans"] == 0
+
+
+def test_pipeline_allows_a_plan_that_only_fits_after_rolling() -> None:
+    draft = deepcopy(DRAFT)
+    draft["instances"].append({"id": "second", "part": "panel"})
+    draft["joints"][0]["b"]["uv"] = [0, 0]
+    second_joint = deepcopy(draft["joints"][0])
+    second_joint["b"]["instance"] = "second"
+    draft["joints"].append(second_joint)
+
+    good = _run(ComposeModel(draft=draft, rolls={"panel": 0, "second": 180}))
+    assert "error" not in good.metadata
+    solved = next(item["composition"] for item in good.artifacts.values() if "composition" in item)
+    positions = {item["id"]: item["location"] for item in solved["instances"]}
+    assert positions["second"][0] < positions["base"][0] < positions["panel"][0]
+
+
+class RepairModel(ComposeModel):
+    def __init__(self, mode: str) -> None:
+        draft = deepcopy(DRAFT)
+        draft["parts"][1]["size_m"][0] = 0.19
+        draft["instances"].append({"id": "second", "part": "panel"})
+        draft["joints"][0]["a"]["uv"][0] = 0.35
+        second = deepcopy(draft["joints"][0])
+        second["a"]["uv"][0] = 0.65
+        second["b"]["instance"] = "second"
+        draft["joints"].append(second)
+        super().__init__(draft=draft, rolls={"panel": 0, "second": 0})
+        self.mode = mode
+        self.repairs: list[dict[str, Any]] = []
+
+    async def chat_with_functions(self, messages, functions, function_call="auto"):
+        if messages[0]["content"].startswith("Decompose the requested physical object"):
+            request = json.loads(messages[1]["content"])
+            if repair := request.get("repair"):
+                self.repairs.append(repair)
+                self.draft = deepcopy(repair["previous_plan"])
+                if self.mode == "mixed" and repair["conflict"].get("source") == "visual_review":
+                    self.draft["parts"][1]["size_m"][2] = .04
+                elif self.mode == "move":
+                    self.draft["joints"][0]["a"]["uv"][0] = .25
+                    self.draft["joints"][1]["a"]["uv"][0] = .75
+                elif self.mode == "resize":
+                    self.draft["parts"][1]["size_m"][0] = .12
+                else:
+                    self.draft["size_m"][2] += .01  # Modified plan, unchanged collision.
+        return await super().chat_with_functions(messages, functions, function_call)
+
+
+@pytest.mark.parametrize(("mode", "panel_calls"), [("move", 1), ("resize", 2)])
+def test_persistent_collision_replans_and_only_regenerates_affected_parts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, panel_calls: int,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    model = RepairModel(mode)
+    result = _run(model)
+    assert "error" not in result.metadata
+    assert model.calls.count("planner") == 2
+    repair = model.repairs[0]
+    assert set(repair["conflict"]["instances"]) == {"panel", "second"}
+    assert "interpenetrate" in repair["conflict"]["diagnostic"]
+    assert repair["previous_plan"]["joints"][0]["a"]["uv"] == [.35, .5]
+    assert model.calls.count("geometry:base") == model.calls.count("material:base") == 1
+    assert model.calls.count("geometry:panel") == model.calls.count("material:panel") == panel_calls
+    assert result.metadata["geometry"]["base"]["reused_from_round"] == 1
+    assert result.metadata["materials"]["base"]["attempts"] == 0
+    report = cli._build_assembly_report("plaque", result, tmp_path, stage="compose")
+    assert report["repair"]["replans"] == 1
+    assert report["repair"]["model_calls"] == len(model.calls)
+    assert len(report["repair"]["rounds"][0]["plan"]["instances"]) == 3
+    assert report["repair"]["retry_calls"] == len(model.calls) - 6
+    assert verify_assembly_acceptance(report)["status"] == "ok"
+
+
+def test_persistent_collisions_stop_after_five_plan_repairs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    model = RepairModel("unresolved")
+    result = _run(model)
+    assert result.metadata["failed_step"] == "Assembly Composition"
+    assert len(model.repairs) == result.metadata["assembly_repair"]["replans"] == 5
+    assert model.calls.count("geometry:panel") == model.calls.count("material:panel") == 1
+    assert not any("composition" in artifact for artifact in result.artifacts.values())
+
+
+def test_visual_review_and_composition_share_the_five_replan_budget(tmp_path, monkeypatch) -> None:
+    class MixedModel(RepairModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            user = messages[1]["content"]
+            if system.startswith("Describe the expected spatial arrangement"):
+                payload = {"expected_layout": "Total height below 0.12m"}
+            elif system.startswith("Review a proposed part layout"):
+                too_tall = json.loads(user[0]["text"])["zero_roll_size_m"][2] > .12
+                payload = {
+                    "verdict": "revise" if too_tall else "approve",
+                    "instances": ["panel"] if too_tall else [],
+                    "observed_layout": "Panel is tall" if too_tall else "Height fits",
+                    "diagnostic": "Reduce the panel height" if too_tall else "No change needed",
+                }
+            else:
+                return await super().chat_with_functions(messages, functions, function_call)
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    monkeypatch.chdir(tmp_path)
+    model = MixedModel("mixed")
+    result = asyncio.run(Orchestrator(llm_client=model).run(
+        "Low plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose", "visual_review": True},
+    ))
+    repair = result.metadata["assembly_repair"]
+    assert repair["replans"] == repair["max_replans"] == 5
+    assert [(item["route"]["source"], item["route"]["action"]) for item in repair["rounds"]] == [
+        ("visual_review", "replan"),
+        *[("composition", "replan")] * 4,
+        ("composition", "budget_exhausted"),
+    ]
+    assert model.calls.count("planner") == 6
+    assert model.calls.count("geometry:panel") == 2
+    assert result.metadata["failed_step"] == "Assembly Composition"
+
+
+@pytest.mark.parametrize("converges", [True, False])
+def test_visual_review_gates_composition_after_preparing_parts(tmp_path, monkeypatch, capsys, converges) -> None:
+    class ReviewModel(ComposeModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            user = messages[1]["content"]
+            if system.startswith("Describe the expected spatial arrangement"):
+                self.calls.append("intent")
+                assert json.loads(user) == {"prompt": "Low plaque"}
+                return {"choices": [{"message": {"content": '{"expected_layout":"Low plaque within target height"}'}}]}
+            if system.startswith("Review a proposed part layout"):
+                self.calls.append("review")
+                request = json.loads(user[0]["text"])
+                too_tall = request["zero_roll_size_m"][2] > .16
+                verdict = {
+                    "observed_layout": "Panel makes the layout too tall" if too_tall else "Panel is within height",
+                    "verdict": "revise" if too_tall else "approve",
+                    "instances": ["panel"] if too_tall else [],
+                }
+                if too_tall:
+                    verdict["diagnostic"] = "Lower the panel to fit the target height. " * 11
+                return {"choices": [{"message": {"content": json.dumps(verdict)}}]}
+            if system.startswith("Decompose the requested physical object"):
+                request = json.loads(user)
+                if repair := request.get("repair"):
+                    assert repair["conflict"]["source"] == "visual_review"
+                    self.draft = deepcopy(repair["previous_plan"])
+                    height = self.draft["parts"][1]["size_m"]
+                    height[2] = .1 if converges else height[2] - .02
+            return await super().chat_with_functions(messages, functions, function_call)
+
+    draft = deepcopy(DRAFT)
+    draft["parts"][1]["size_m"][2] = .22
+    model = ReviewModel(draft=draft)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: Orchestrator(llm_client=model))
+    out = tmp_path / "out"
+    code = cli.main(["assembly-compose", "Low plaque", "-o", str(out), "--no-blender", "--visual-review"])
+    report = json.loads((out / "assembly_report.json").read_text())
+    rounds = report["repair"]["rounds"]
+    assert rounds[0]["visual_review"]["verdict"] == "revise"
+    assert report["repair"]["model_calls"] == len(model.calls)
+    assert model.calls.count("intent") == 1
+    assert model.calls[:7] == [
+        "planner", "geometry:base", "geometry:panel", "material:base", "material:panel", "intent", "review",
+    ]
+    with Image.open(rounds[0]["visual_review"]["preview"]) as preview:
+        assert preview.format == "PNG"
+        assert len(preview.getcolors(maxcolors=65536)) > 2
+    if converges:
+        assert code == 0
+        assert "Visual layout review: approve" in capsys.readouterr().out.splitlines()
+        assert model.calls[7:] == ["planner", "geometry:panel", "material:panel", "review", "composition"]
+        assert report["composition"]["composition"]["size_m"][2] == .15
+    else:
+        assert code == 1
+        assert report["failed_step"] == "Assembly Visual Layout Review"
+        assert len(rounds) == 6 and "composition" not in model.calls
+        assert report["outputs"]["scene"] is None
+
+
+@pytest.mark.parametrize(("review", "error"), [
+    ({"verdict": "revise"}, "diagnostic: layout revision must explain the discrepancy"),
+    ({"verdict": "revise", "diagnostic": None}, "diagnostic: layout revision must explain the discrepancy"),
+    ({"verdict": "uncertain"}, "verdict: Input should be 'approve' or 'revise'"),
+], ids=["omitted-diagnostic", "null-diagnostic", "non-binary-verdict"])
+def test_invalid_visual_review_cannot_replan_or_compose(tmp_path, monkeypatch, review, error) -> None:
+    class IncompleteReviewModel(ComposeModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            if system.startswith("Describe the expected spatial arrangement"):
+                payload = {"expected_layout": "Low plaque within target height"}
+            elif system.startswith("Review a proposed part layout"):
+                payload = {
+                    "observed_layout": "Panel is tall", "instances": ["panel"], **review,
+                }
+            else:
+                return await super().chat_with_functions(messages, functions, function_call)
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    monkeypatch.chdir(tmp_path)
+    model = IncompleteReviewModel()
+    result = asyncio.run(Orchestrator(llm_client=model).run(
+        "Low plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose", "visual_review": True},
+    ))
+    assert result.metadata["failed_step"] == "Assembly Visual Layout Review"
+    assert error in result.metadata["error"]
+    assert result.metadata["assembly_repair"]["replans"] == 0
+    assert "composition" not in model.calls
+
+
+def test_visual_review_uses_mesh_silhouettes_and_repairs_only_rejected_geometry(tmp_path, monkeypatch) -> None:
+    reason = "The panel's top silhouette has square corners instead of clipped corners"
+    outline = [[0, .25], [.25, 0], [.75, 0], [1, .25], [1, .75], [.75, 1], [.25, 1], [0, .75]]
+
+    class SilhouetteModel(ComposeModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            user = messages[1]["content"]
+            if system.startswith("Describe the expected spatial arrangement"):
+                payload = {"expected_layout": "A panel with clipped corners sits on a square base"}
+            elif system.startswith("Review a proposed part layout"):
+                self.calls.append("review")
+                request = json.loads(user[0]["text"])
+                assert request["prompt"] == "Panel with clipped corners on a square base"
+                png = base64.b64decode(user[1]["image_url"]["url"].split(",", 1)[1])
+                with Image.open(BytesIO(png)) as image:
+                    # Near the top-view corner, the square panel (blue) hides the base.
+                    # After the cut, the same ray reaches the base (orange).
+                    red, _, blue = image.getpixel((32, 332))
+                payload = (
+                    {"verdict": "revise", "observed_layout": "The top outline is square", "instances": ["panel"],
+                     "geometry_only": True, "diagnostic": reason}
+                    if blue > red else
+                    {"verdict": "approve", "observed_layout": "The exposed base confirms the panel corners are cut",
+                     "instances": []}
+                )
+            elif system.startswith("Generate geometry") and (request := json.loads(user)).get("review_feedback"):
+                assert request["part"]["id"] == "panel" and request["review_feedback"] == reason
+                self.calls.append("geometry:panel")
+                payload = {"part": "panel", "method": "procedural",
+                           "base": {"op": "extrude", "axis": "z", "outline": outline}}
+            else:
+                # The planner returns the exact same draft, even when asked to repair the mesh.
+                return await super().chat_with_functions(messages, functions, function_call)
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    draft = deepcopy(DRAFT)
+    for part in draft["parts"]:
+        part["size_m"][:2] = [.5, .5]
+    draft["parts"][1]["purpose"] = "Panel with clipped corners"
+    draft["instances"].reverse()  # Depth, not plan order, decides which surface is visible.
+    model = SilhouetteModel(draft=draft)
+    monkeypatch.chdir(tmp_path)
+    context = asyncio.run(Orchestrator(llm_client=model).run(
+        "Panel with clipped corners on a square base", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "visual_review": True},
+    ))
+    first, second = context.metadata["assembly_repair"]["rounds"]
+    assert first["route"] == {
+        "source": "visual_review", "action": "replan", "target": "Assembly Planning", "next_round": 2,
+        "geometry_only": True, "instances": ["panel"], "reason": reason,
+    }
+    assert first["plan"] == second["plan"]
+    assert first["visual_review"]["zero_roll_size_m"] == second["visual_review"]["zero_roll_size_m"]
+    assert second["visual_review"]["verdict"] == "approve"
+    assert second["route"]["action"] == "complete"
+    assert model.calls.count("geometry:base") == 1
+    assert model.calls.count("geometry:panel") == 2
+    assert model.calls.count("composition") == 1
+
+
+@pytest.mark.parametrize(("relation", "initial", "repaired"), [
+    ("perpendicular", [.06, .04, .22], [.22, .04, .06]),
+    ("parallel", [.22, .04, .06], [.06, .04, .22]),
+])
+@pytest.mark.parametrize("invalid_relation", [False, True])
+def test_visual_approval_cannot_override_a_locked_joint_axis(
+    tmp_path, monkeypatch, relation, initial, repaired, invalid_relation,
+):
+    class ApprovingModel(ComposeModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            user = messages[1]["content"]
+            if system.startswith("Describe the expected spatial arrangement"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "expected_layout": f"Long axes should be {relation}",
+                    "axis_relations": [{"first": "panel", "second": "base", "relation": relation}],
+                })}}]}
+            if system.startswith("Review a proposed part layout"):
+                mapped_relation = relation
+                if invalid_relation and self.draft["parts"][1]["size_m"] == initial:
+                    if len(messages) == 2:
+                        self.preview = user[1]["image_url"]["url"]
+                        mapped_relation = "parallel" if relation == "perpendicular" else "perpendicular"
+                    else:
+                        assert "axis_pairs[0].relation must copy" in messages[-1]["content"]
+                        assert user[1]["image_url"]["url"] == self.preview
+                return {"choices": [{"message": {"content": json.dumps({
+                    "verdict": "approve", "instances": [], "observed_layout": "Two pieces touching",
+                    "diagnostic": None,
+                    "axis_pairs": [{"first": "panel", "second": "base", "relation": mapped_relation}],
+                })}}]}
+            if system.startswith("Decompose the requested physical object"):
+                request = json.loads(user)
+                if repair := request.get("repair"):
+                    self.draft = deepcopy(repair["previous_plan"])
+                    self.draft["parts"][1]["size_m"] = repaired
+            return await super().chat_with_functions(messages, functions, function_call)
+
+    draft = deepcopy(DRAFT)
+    draft["parts"][0]["size_m"] = [.12, .08, .35]
+    draft["parts"][1]["size_m"] = initial
+    model = ApprovingModel(draft=draft)
+    monkeypatch.chdir(tmp_path)
+    execution = asyncio.run(Orchestrator(llm_client=model).run(
+        f"Two pieces with {relation} long axes", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "visual_review": True},
+    ))
+    assert "error" not in execution.metadata
+    first, second = execution.metadata["assembly_repair"]["rounds"]
+    assert first["visual_review"]["model_verdict"] == "approve"
+    assert f"cannot be {relation} at any roll" in first["visual_review"]["diagnostic"]
+    assert first["visual_review"]["attempts"] == (2 if invalid_relation else 1)
+    assert first["visual_review"]["model_calls"] == (3 if invalid_relation else 2)
+    assert first["retries_within_round"] == int(invalid_relation)
+    assert first["composition"] == {}
+    assert second["visual_review"]["verdict"] == "approve"
+    assert model.calls.count("geometry:panel") == 2
+    assert model.calls.count("geometry:base") == 1
+    assert model.calls.count("composition") == 1
+
+
+def test_scene_document_round_trip_keeps_materials_and_transforms() -> None:
+    document = _document()
+    scene = parse_scene_document(document)
+
+    assert [part.id for part in scene.plan.parts] == ["base", "panel"]
+    assert scene.parts["panel"].material["base_color"] == "#b02030"
+    assert [instance.id for instance in scene.instances] == ["base", "panel"]
+    assert scene.to_document() == document
+
+
+def test_model_authored_mesh_can_exceed_legacy_limit_but_not_use_procedural_budget() -> None:
+    for segments in (24, 48):
+        vertices, faces = build_part_operations([{
+            "op": "revolve", "axis": "z", "segments": segments, "profile": [[1, 0], [1, .5], [1, 1]],
+        }])
+        payload = {"part": "base", "method": "mesh", "vertices": vertices, "faces": faces}
+        if segments == 24:
+            assert len(_validate_geometry(payload, PLAN["parts"][0])["faces"]) == 144
+        else:
+            with pytest.raises(ValueError, match="128"):
+                _validate_geometry(payload, PLAN["parts"][0])
+
+
+def test_triangle_limit_counts_repeated_instances_in_compose_and_rebuild() -> None:
+    document = _document()
+    draft = deepcopy(DRAFT)
+    repeat = deepcopy(draft["joints"][0])
+    for index in range(8):
+        instance = f"extra{index}"
+        draft["instances"].append({"id": instance, "part": "panel"})
+        draft["joints"].append({**repeat, "b": {**repeat["b"], "instance": instance}})
+    plan = AssemblyDraft.model_validate(draft).to_plan()
+    panel = _validate_geometry({
+        "part": "panel", "method": "procedural",
+        "base": {"op": "revolve", "axis": "z", "segments": 32, "profile": [[1, i / 14] for i in range(15)]},
+    }, plan.parts[1].model_dump(mode="json"))
+    meshes = {"base": GEOMETRIES["base"]["geometry"], "panel": panel}
+    with pytest.raises(CompositionError, match="8652 triangles; limit is 8192"):
+        compose(plan, (), meshes)
+    document["plan"] = plan.model_dump(mode="json")
+    document["parts"][1]["geometry"] = panel
+    with pytest.raises(AssemblySceneError, match="8652 triangles; limit is 8192"):
+        parse_scene_document(document)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda doc: doc.update(extra=True), "unexpected field"),
+        (lambda doc: doc["instances"].pop(), "missing placement"),
+        (lambda doc: doc["instances"][1].update(rotation=[float("nan"), 0.0, 0.0]), "must be finite"),
+        (lambda doc: doc["render_settings"]["camera"].update(tilt=5.0), "unexpected field"),
+        (lambda doc: doc["instances"][1].update(id="ghost"), "not declared by the plan"),
+        (lambda doc: doc["parts"][0]["geometry"].update(
+            vertices_m=[[x * 0.5, y, z] for x, y, z in doc["parts"][0]["geometry"]["vertices_m"]],
+        ), "spans"),
+        (lambda doc: doc["parts"][1].update(part_id="base"), "two entries"),
+    ],
+)
+def test_scene_document_rejects_tampered_input(mutate: Any, message: str) -> None:
+    document = _document()
+    mutate(document)
+
+    with pytest.raises(AssemblySceneError, match=message):
+        parse_scene_document(document)
+
+
+class FakeDaemon:
+    def __init__(self) -> None:
+        self.is_running = False
+        self.started: list[str] = []
+        self.stopped = False
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.meshes: list[dict[str, Any]] = []
+
+    async def start_daemon(self, blender_executable: str = "blender", **kwargs: Any) -> None:
+        self.started.append(blender_executable)
+        self.is_running = True
+
+    async def stop_daemon(self, timeout: float = 5.0) -> None:
+        self.stopped = True
+        self.is_running = False
+
+    async def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        params = dict(params or {})
+        self.calls.append((method, params))
+        if method == "add_custom_mesh":
+            self.meshes.append(params)
+            return {"object_id": params["name"]}
+        if method == "render":
+            Path(params["output_path"]).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+        if method == "export":
+            Path(params["path"]).write_bytes(b"BLENDER" + b"0" * 16)
+        if method == "export_part_materials_glb":
+            Path(params["path"]).write_bytes(b"glTF" + b"0" * 16)
+        return {"success": True}
+
+
+class FakeOrchestrator:
+    def __init__(self, execution: ExecutionContext, daemon: FakeDaemon) -> None:
+        self.execution = execution
+        self.daemon_client = daemon
+        self.calls: list[tuple[str, PipelineBranch | None, dict[str, Any] | None]] = []
+        self.closed = False
+
+    async def run(
+        self, prompt: str, branch: PipelineBranch | None = None, context: dict[str, Any] | None = None,
+    ) -> ExecutionContext:
+        self.calls.append((prompt, branch, context))
+        return self.execution
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _execution() -> ExecutionContext:
+    composition = _composition()
+    execution = ExecutionContext(
+        session_id="s1", user_prompt="plaque", branch=PipelineBranch.ASSEMBLY,
+    )
+    execution.artifacts["s1_planner"] = {"assembly_plan": PLAN}
+    for part_id in ("base", "panel"):
+        execution.artifacts[f"s1_part_{part_id}"] = GEOMETRIES[part_id]
+        execution.artifacts[f"s1_material_{part_id}"] = {
+            "part_id": part_id, "material": MATERIALS[part_id],
+        }
+    execution.artifacts["s1_compose"] = {
+        "settings": {"joints": [{"child": "panel", "roll_deg": 0}]},
+        "composition": composition,
+    }
+    execution.metadata["geometry"] = {
+        part_id: {"attempts": 1, "validation_errors": []} for part_id in GEOMETRIES
+    }
+    execution.metadata["materials"] = {
+        part_id: {"attempts": 1, "validation_errors": []} for part_id in MATERIALS
+    }
+    execution.metadata["composition"] = {"attempts": 1, "validation_errors": []}
+    execution.metadata["steps"] = [
+        {"id": "s1_planner", "name": "Assembly Planning", "depends_on": [], "status": "completed"},
+        *(
+            {"id": f"s1_{kind}_{part}", "name": f"Part {kind.title()}: {part}", "status": "completed"}
+            for kind in ("geometry", "material") for part in ("base", "panel")
+        ),
+        {"id": "s1_compose", "name": "Assembly Composition",
+         "depends_on": ["s1_material_base", "s1_material_panel"], "status": "completed"},
+    ]
+    return execution
+
+
+def install(monkeypatch: pytest.MonkeyPatch, orchestrator: Any) -> None:
+    monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: orchestrator)
+
+
+def test_compose_cli_writes_the_offline_scene_without_blender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    execution = _execution()
+    daemon = FakeDaemon()
+    orchestrator = FakeOrchestrator(execution, daemon)
+    install(monkeypatch, orchestrator)
+    monkeypatch.setattr(cli, "find_blender", lambda: pytest.fail("--no-blender must not autodetect Blender"))
+
+    output = tmp_path / "compose"
+    code = cli.main(["assembly-compose", "plaque", "-o", str(output), "--no-blender"])
+
+    assert code == 0
+    assert orchestrator.calls == [
+        ("plaque", PipelineBranch.ASSEMBLY, {"assembly_stage": "compose"}),
+    ]
+    assert not daemon.started
+    scene = json.loads((output / "assembly_scene.json").read_text(encoding="utf-8"))
+    assert scene["size_m"] == [0.6, 0.4, 0.15]
+    assert [part["part_id"] for part in scene["parts"]] == ["base", "panel"]
+    report = json.loads((output / "assembly_report.json").read_text(encoding="utf-8"))
+    assert report["status"] == "ok"
+    assert report["outputs"]["scene"] == str(output / "assembly_scene.json")
+    assert report["export"] == {"status": "skipped", "reason": "--no-blender"}
+    assert report["assembly"]["status"] == "ok"
+    assert report["acceptance"]["status"] == "ok"
+    assert report["conformance"]["status"] == "unverified"
+
+
+@pytest.mark.parametrize(("width", "export", "strict", "status", "code"), [
+    (0.6, True, True, "ok", 0),
+    (0.7, True, True, "failed", 1),
+    (0.7, True, False, "failed", 0),
+    (None, True, True, "unverified", 1),
+    (0.6, False, True, "ok", 1),
+])
+def test_compose_cli_distinguishes_export_from_strict_conformance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    width: float | None, export: bool, strict: bool, status: str, code: int,
+) -> None:
+    daemon = FakeDaemon()
+    install(monkeypatch, FakeOrchestrator(_execution(), daemon))
+    args = ["assembly-compose", "plaque", "-o", str(tmp_path / "out")]
+    args += ["--blender", "/fake/blender"] if export else ["--no-blender"]
+    if strict:
+        args.append("--strict-acceptance")
+    if width is not None:
+        path = tmp_path / "requirements.json"
+        path.write_text(json.dumps({
+            "schema_version": 1,
+            "checks": [{"id": "overall-width", "kind": "size", "axis": "x", "meters": width}],
+        }), encoding="utf-8")
+        args += ["--requirements", str(path)]
+
+    assert cli.main(args) == code
+    report = json.loads((tmp_path / "out" / "assembly_report.json").read_text(encoding="utf-8"))
+    assert report["assembly"]["status"] == report["acceptance"]["status"] == "ok"
+    assert report["export"]["status"] == ("ok" if export else "skipped")
+    assert report["conformance"]["status"] == status
+    assert report["status"] == ("ok" if code == 0 else "failed")
+    assert (tmp_path / "out" / "assembly.glb").exists() is export
+    assert f"Requirements: {status}" in capsys.readouterr().out
+
+
+def test_compose_cli_reports_export_failure_without_losing_scene_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BrokenExportDaemon(FakeDaemon):
+        async def call(self, method, params=None, **kwargs):
+            if method == "export_part_materials_glb":
+                raise RuntimeError("GLB export failed")
+            return await super().call(method, params, **kwargs)
+
+    install(monkeypatch, FakeOrchestrator(_execution(), BrokenExportDaemon()))
+    path = tmp_path / "requirements.json"
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "checks": [{"id": "one-panel", "kind": "count", "part": "panel", "count": 1}],
+    }), encoding="utf-8")
+
+    output = tmp_path / "out"
+    assert cli.main([
+        "assembly-compose", "plaque", "-o", str(output), "--blender", "/fake/blender", "--requirements", str(path),
+    ]) == 1
+    report = json.loads((output / "assembly_report.json").read_text(encoding="utf-8"))
+    assert report["assembly"]["status"] == report["conformance"]["status"] == "ok"
+    assert report["export"]["status"] == "failed"
+    assert (output / "assembly_scene.json").is_file()
+    assert not (output / "assembly.glb").exists()
+
+
+def test_compose_cli_rejects_bad_requirements_before_model_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "requirements.json"
+    path.write_text('{"schema_version": 1, "checks": []}', encoding="utf-8")
+    monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: pytest.fail("invalid inputs reached model"))
+    code = cli.main(["assembly-compose", "plaque", "-o", str(tmp_path / "out"), "--requirements", str(path)])
+    assert code == 2
+    report = json.loads((tmp_path / "out" / "assembly_report.json").read_text(encoding="utf-8"))
+    assert report["failed_step"] == "Setup"
+    assert report["assembly"]["status"] == "failed"
+    assert report["export"]["status"] == "skipped"
+    assert report["conformance"]["status"] == "unverified"
+
+
+def test_rebuild_places_parts_and_exports_without_an_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = _document()
+    source = tmp_path / "assembly_scene.json"
+    source.write_text(json.dumps(document), encoding="utf-8")
+    daemon = FakeDaemon()
+    monkeypatch.setattr(assembly_export, "BlenderDaemonClient", lambda: daemon)
+    output = tmp_path / "rebuilt"
+
+    code = cli.main([
+        "assembly-rebuild", str(source), "-o", str(output), "--blender", "/fake/blender",
+    ])
+
+    assert code == 0
+    assert daemon.started == ["/fake/blender"]
+    assert daemon.stopped is True
+    calls = [method for method, _ in daemon.calls]
+    assert calls == [
+        "clear_scene", "add_custom_mesh", "add_custom_mesh", "add_primitive",
+        "set_camera", "set_lighting", "render", "export", "export_part_materials_glb",
+    ]
+    base, panel = daemon.meshes
+    assert base["transform"] == {"location": [0.0, 0.0, 0.025], "rotation": [0.0, 0.0, 0.0]}
+    assert base["vertices"][0] == [-0.3, -0.2, -0.025]
+    assert panel["transform"]["location"] == [0.0, 0.0, 0.1]
+    assert base["part_material"]["base_color"] == "#8a6a44"
+    assert panel["part_material"]["base_color"] == "#b02030"
+    ground = next(params for method, params in daemon.calls if method == "add_primitive")
+    assert ground["type"] == "PLANE"
+    assert ground["transform"]["location"][2] == pytest.approx(-0.001)
+    glb = next(params for method, params in daemon.calls if method == "export_part_materials_glb")
+    assert glb["objects"] == ["inst_base", "inst_panel"]
+    assert (output / "assembly_render.png").is_file()
+    assert (output / "assembly.blend").is_file()
+    assert (output / "assembly.glb").is_file()
+    report = json.loads((output / "assembly_rebuild_report.json").read_text(encoding="utf-8"))
+    assert report["status"] == "ok"
+
+
+def test_rebuild_accepts_the_camera_persisted_by_the_first_export(tmp_path: Path) -> None:
+    """The saved scene carries the fitted camera; rebuild must accept it as-is."""
+    document = _document()
+    document["render_settings"]["camera"].update({
+        "location": [0.8072, -1.1531, 2.216], "rotation": [32.7187, 0.0, 34.992],
+    })
+
+    scene = parse_scene_document(document)
+
+    assert scene.settings["camera"]["location"] == [0.8072, -1.1531, 2.216]
+    assert scene.settings["camera"]["rotation"] == [32.7187, 0.0, 34.992]
+    assert scene.to_document() == document
+
+
+def test_rebuild_rejects_a_partial_camera_override(tmp_path: Path) -> None:
+    document = _document()
+    document["render_settings"]["camera"]["location"] = [1.0, 2.0, 3.0]
+
+    with pytest.raises(AssemblySceneError, match="both location and rotation"):
+        parse_scene_document(document)
+
+
+def test_rebuild_rejects_a_malformed_scene(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    source = tmp_path / "scene.json"
+    source.write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+
+    code = cli.main(["assembly-rebuild", str(source), "-o", str(tmp_path / "out")])
+
+    assert code == 2
+    assert "scene.prompt" in capsys.readouterr().err

@@ -35,13 +35,55 @@ def test_draft_keeps_every_joint_of_a_physical_loop() -> None:
     payload = _plan()
     payload["parts"][0].pop("anchors")
     payload["joints"] = [
-        {"a": {"instance": a, "position": [0.5, 0.5, 0], "normal": "-z"},
-         "b": {"instance": b, "position": [0.5, 0.5, 1], "normal": "+z"}}
-        for a, b in (("left", "base"), ("right", "base"), ("right", "left"))
+        {"a": {"instance": "left", "uv": [0.5, 0.5], "normal": "-z"},
+         "b": {"instance": "base", "uv": [0.25, 0.5], "normal": "+z"}},
+        {"a": {"instance": "right", "uv": [0.5, 0.5], "normal": "-z"},
+         "b": {"instance": "base", "uv": [0.75, 0.5], "normal": "+z"}},
+        {"a": {"instance": "left", "uv": [0.65, 0.3], "normal": "+x"},
+         "b": {"instance": "right", "uv": [0.4, 0.6], "normal": "-x"}},
     ]
     plan = AssemblyDraft.model_validate(payload).to_plan()
     assert {(j.parent.instance, j.child.instance) for j in plan.joints} == {
         ("base", "left"), ("base", "right"), ("left", "right"),
+    }
+    anchors = {anchor.normal: anchor.position for anchor in plan.parts[0].anchors}
+    assert anchors["+x"] == (1, .65, .3)
+    assert anchors["-x"] == (0, .4, .6)
+
+
+@pytest.mark.parametrize(
+    ("position", "normal"),
+    [([0.5, 0.5, 1], "-z"), ([0.5, 0.5, 0], "+z"), ([1, 0.5, 0.5], "-x"),
+     ([0.2, 0.5, 0.5], "+x"), ([0.5, 1, 0.5], "-y"), ([0.5, 0.3, 0.5], "+y")],
+)
+def test_anchor_normal_must_match_its_face(position: list[float], normal: str) -> None:
+    payload = _plan()
+    payload["parts"][0]["anchors"][0]["position"] = position
+    payload["parts"][0]["anchors"][0]["normal"] = normal
+    payload["joints"] = [_joint("base", "left")]
+
+    with pytest.raises(ValidationError, match="requires position"):
+        AssemblyPlan.model_validate(payload)
+
+
+def test_pieces_at_distinct_parent_positions_are_accepted() -> None:
+    payload = _plan()
+    payload["parts"][0].pop("anchors")
+    payload["parts"].append({
+        "id": "peg", "purpose": "small peg", "size_m": [0.02, 0.02, 0.02], "up": "+z", "front": "-y",
+    })
+    payload["instances"] = [
+        {"id": instance_id, "part": payload["instances"][0]["part"]} for instance_id in ("base", "left")
+    ] + [{"id": "peg", "part": "peg"}]
+    payload["joints"] = [
+        {"a": {"instance": "left", "uv": [0.5, 0.5], "normal": "-z"},
+         "b": {"instance": "base", "uv": [0.3, 0.5], "normal": "+z"}},
+        {"a": {"instance": "peg", "uv": [0.5, 0.5], "normal": "-z"},
+         "b": {"instance": "base", "uv": [0.7, 0.5], "normal": "+z"}},
+    ]
+    plan = AssemblyDraft.model_validate(payload).to_plan()
+    assert {(j.parent.instance, j.child.instance) for j in plan.joints} == {
+        ("base", "left"), ("base", "peg"),
     }
 
 

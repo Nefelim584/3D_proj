@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import math
 import os
@@ -16,8 +17,17 @@ from dataclasses import MISSING
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Literal
 
+from .assembly_acceptance import verify_assembly_acceptance
+from .assembly_export import (
+    AssemblyScene,
+    AssemblySceneError,
+    build_scene_document,
+    export_scene,
+    parse_scene_document,
+)
+from .assembly_quality import AssemblyRequirements, evaluate_requirements
 from .assets import AssetDatabase, AssetError
 from .core import REGISTRY, StructureError
 from .llm_clients import LLMClient, LLMError, OpenAICompatibleClient, create_llm_client
@@ -804,6 +814,10 @@ ASSEMBLY_COMPLETION_OPTIONS: dict[str, Any] = {
 }
 ASSEMBLY_GEOMETRY_FILENAME = "assembly_geometry.json"
 ASSEMBLY_BLEND_FILENAME = "parts.blend"
+ASSEMBLY_MATERIALS_FILENAME = "assembly_materials.json"
+ASSEMBLY_GLB_FILENAME = "parts.glb"
+ASSEMBLY_SCENE_FILENAME = "assembly_scene.json"
+_AssemblyStage = Literal["plan", "geometry", "materials", "compose"]
 
 
 def _assembly_output_dir(path: str | None) -> Path:
@@ -813,6 +827,8 @@ def _assembly_output_dir(path: str | None) -> Path:
 def _build_assembly_orchestrator(args: argparse.Namespace) -> Orchestrator:
     provider = (args.provider or "llamacpp").lower().strip()
     client: LLMClient
+    if getattr(args, "visual_review", False) and provider == "gemini":
+        raise ValueError("--visual-review requires an OpenAI-compatible endpoint accepting images")
     if provider in {"llamacpp", "llama.cpp"}:
         client = OpenAICompatibleClient(
             base_url=args.base_url or "http://localhost:8080/v1",
@@ -836,16 +852,23 @@ def _build_assembly_report(
     output_dir: Path,
     *,
     setup_error: str | None = None,
-    geometry: bool = False,
+    stage: _AssemblyStage = "plan",
 ) -> dict[str, Any]:
     metadata = execution.metadata if execution else {}
+    geometry = stage != "plan"
     plan: dict[str, Any] = {}
     designs = []
+    materials = []
+    composition: dict[str, Any] = {}
     if execution is not None:
         for artifact in execution.artifacts.values():
             if "assembly_plan" in artifact:
                 plan = artifact["assembly_plan"]
-            else:
+            elif "material" in artifact:
+                materials.append(artifact)
+            elif "composition" in artifact:
+                composition = artifact
+            elif "part_id" in artifact:
                 designs.append(artifact)
     report: dict[str, Any] = {
         "status": "ok",
@@ -860,29 +883,50 @@ def _build_assembly_report(
             "report": str(output_dir / "assembly_report.json"),
         },
     }
+    if "assembly_planning" in metadata:
+        report["planning"] = metadata["assembly_planning"]
     if geometry:
         report["geometry"] = metadata.get("geometry", {})
         report["outputs"].update(geometry=None, blend=None)
-        report["export"] = {"status": "skipped", "reason": "geometry generation failed"}
+        reason = "part generation failed" if stage in ("materials", "compose") else "geometry generation failed"
+        report["export"] = {"status": "skipped", "reason": reason}
+    if stage in ("materials", "compose"):
+        report["part_materials"] = materials
+        report["materials"] = metadata.get("materials", {})
+        report["outputs"].update(materials=None, glb=None)
+    if stage == "compose":
+        report["composition"] = composition
+        report["composition_trace"] = metadata.get("composition", {})
+        if "assembly_repair" in metadata:
+            report["repair"] = metadata["assembly_repair"]
+        report["outputs"].update(scene=None, render=None)
     error = setup_error or metadata.get("error")
     if error:
         report["status"] = "failed"
         report["error"] = error
         report["failed_step"] = metadata.get("failed_step") or ("Setup" if setup_error else None)
+    if stage == "compose":
+        report["export"]["reason"] = "no assembled scene"
+        report["assembly"] = {"status": report["status"]}
     return report
 
 
 async def _run_assembly(
-    args: argparse.Namespace, output_dir: Path, orchestrator: Orchestrator, *, geometry: bool,
+    args: argparse.Namespace, output_dir: Path, orchestrator: Orchestrator, *, stage: _AssemblyStage,
+    requirements: AssemblyRequirements | None,
 ) -> int:
     prompt = args.prompt
+    geometry = stage != "plan"
     execution: ExecutionContext | None = None
     setup_error: str | None = None
     with trace_pipeline(prompt) as span:
         try:
             if geometry:
+                context: dict[str, Any] = {"assembly_stage": stage}
+                if getattr(args, "visual_review", False):
+                    context["visual_review"] = True
                 execution = await orchestrator.run(
-                    prompt, branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "geometry"},
+                    prompt, branch=PipelineBranch.ASSEMBLY, context=context,
                 )
             else:
                 execution = await orchestrator.run(prompt, branch=PipelineBranch.ASSEMBLY)
@@ -893,7 +937,13 @@ async def _run_assembly(
                 await orchestrator.aclose()
             except Exception as exc:
                 setup_error = setup_error or f"failed to close the LLM client: {exc}"
-        report = _build_assembly_report(prompt, execution, output_dir, setup_error=setup_error, geometry=geometry)
+        report = _build_assembly_report(prompt, execution, output_dir, setup_error=setup_error, stage=stage)
+        for item in report.get("repair", {}).get("rounds", []):
+            if (review := item.get("visual_review")) and (preview := review.pop("preview_png", None)):
+                output_dir.mkdir(parents=True, exist_ok=True)
+                path = output_dir / f"layout_review_{item['round']}.png"
+                path.write_bytes(base64.b64decode(preview))
+                review["preview"] = str(path)
         if report["plan"]:
             report["outputs"]["plan"] = str(
                 _write_report(output_dir, "assembly_plan.json", report["plan"])
@@ -902,63 +952,225 @@ async def _run_assembly(
                 report["outputs"]["geometry"] = str(_write_report(
                     output_dir, ASSEMBLY_GEOMETRY_FILENAME, _assembly_geometry_document(report),
                 ))
+            if stage in ("materials", "compose"):
+                report["outputs"]["materials"] = str(_write_report(
+                    output_dir, ASSEMBLY_MATERIALS_FILENAME, {
+                        "schema_version": 1,
+                        "status": report["status"],
+                        "parts": report["part_materials"],
+                    },
+                ))
+        scene = None
         if geometry and report["status"] == "ok":
-            await _preview_assembly_geometry(args, report, output_dir, orchestrator)
+            if stage == "compose":
+                scene = await _export_assembly_composition(args, report, output_dir, orchestrator)
+            else:
+                await _preview_assembly_parts(args, report, output_dir, orchestrator)
+        if stage == "compose":
+            report["acceptance"] = verify_assembly_acceptance(report)
+            report["conformance"] = evaluate_requirements(scene, requirements)
+            if args.strict_acceptance and report["status"] == "ok":
+                incomplete = [
+                    f"{key}={report[key]['status']}"
+                    for key in ("export", "acceptance", "conformance") if report[key]["status"] != "ok"
+                ]
+                if incomplete:
+                    report.update(status="failed", failed_step="Assembly acceptance", error=", ".join(incomplete))
         if span is not None:
             report["langfuse_trace_id"] = span.trace_id
             span.update(output={
                 "status": report["status"],
                 "session_id": report["session_id"],
                 **report["outputs"],
+                **({key: report[key]["status"] for key in ("assembly", "export", "conformance")}
+                   if stage == "compose" else {}),
+                **({key: report["repair"][key] for key in ("replans", "max_replans", "model_calls", "retry_calls")
+                    if key in report["repair"]}
+                   if "repair" in report else {}),
             })
             if report["status"] != "ok":
                 span.update(level="ERROR", status_message=report["error"])
+    specs = (("Plan", "plan"), ("Geometry", "geometry"), ("Materials", "materials"))
+    artifacts = (("Scene", "scene"), ("Render", "render"), ("Blend", "blend"), ("GLB", "glb"))
     report_path = _write_report(output_dir, "assembly_report.json", report)
+    for part_id, trace in report.get("materials", {}).items():
+        for warning in trace.get("warnings", []):
+            print(f"Material warning ({part_id}): {warning}", file=sys.stderr)
+    if stage == "compose":
+        export = report["export"]
+        conformance = report["conformance"]
+        problems = ", ".join(item["id"] for item in conformance["checks"] if item["status"] != "ok")
+        export_reason = f" ({export['reason']})" if "reason" in export else ""
+        reason = problems or conformance.get("reason")
+        print(f"Assembly: {report['assembly']['status']}")
+        print(f"Export: {export['status']}{export_reason}")
+        print(f"Pipeline checks: {report['acceptance']['status']}")
+        print(f"Requirements: {conformance['status']}" + (f" ({reason})" if reason else ""))
+        if "repair" in report:
+            repair = report["repair"]
+            print(
+                f"Model calls: {repair['model_calls']} ({repair['retry_calls']} in retries); "
+                f"pipeline replans: {repair['replans']}/{repair.get('max_replans', '?')}"
+            )
+            for item in reversed(repair["rounds"]):
+                if review := item.get("visual_review"):
+                    if "verdict" in review:
+                        diagnostic = review.get("diagnostic")
+                        detail = f" — {diagnostic}" if diagnostic else ""
+                        print(f"Visual layout review: {review['verdict']}{detail}")
+                    break
 
     if report["status"] != "ok":
         print(
             f"Assembly pipeline failed at {report.get('failed_step')}: {report.get('error')}",
             file=sys.stderr,
         )
-        for label, key in (("Report", "report"), ("Plan", "plan"), ("Geometry", "geometry")):
+        for label, key in (("Report", "report"), *specs, *artifacts):
             if path := report["outputs"].get(key):
                 print(f"{label}: {path}", file=sys.stderr)
         return 1
 
     if geometry:
         print(f"Designed geometry for {len(report['part_geometries'])} part(s)")
-        if report["export"]["status"] == "skipped":
+        if stage in ("materials", "compose"):
+            print(f"Designed materials for {len(report['part_materials'])} part(s)")
+        if stage == "compose":
+            composed = (report.get("composition") or {}).get("composition") or {}
+            print(f"Composed {len(composed.get('instances') or [])} instance(s)")
+        if stage != "compose" and report["export"]["status"] == "skipped":
             print(f"Blender skipped: {report['export']['reason']}")
     else:
         print(
             f"Planned {len(report['plan'].get('parts') or [])} unique part(s); "
             f"designed {len(report['part_designs'])} part(s)"
         )
-    for label, key in (("Plan", "plan"), ("Geometry", "geometry"), ("Blend", "blend")):
+    for label, key in (*specs, *artifacts):
         if path := report["outputs"].get(key):
             print(f"  {label}: {path}")
     print(f"  Report: {report_path}")
     return 0
 
 
-def _cmd_assembly(args: argparse.Namespace, *, geometry: bool) -> int:
+def _cmd_assembly(args: argparse.Namespace, *, stage: _AssemblyStage) -> int:
     output_dir = _assembly_output_dir(args.output)
+    requirements = None
     try:
+        if stage == "compose" and args.requirements is not None:
+            requirements = AssemblyRequirements.model_validate(_load_json_object(args.requirements, "requirements"))
         orchestrator = _build_assembly_orchestrator(args)
     except (ValueError, LLMError) as exc:
-        report = _build_assembly_report(args.prompt, None, output_dir, setup_error=str(exc), geometry=geometry)
+        report = _build_assembly_report(args.prompt, None, output_dir, setup_error=str(exc), stage=stage)
+        if stage == "compose":
+            report["acceptance"] = verify_assembly_acceptance(report)
+            report["conformance"] = evaluate_requirements(None, requirements)
         report_path = _write_report(output_dir, "assembly_report.json", report)
         print(f"Error: {exc}\nReport: {report_path}", file=sys.stderr)
         return 2
-    return asyncio.run(_run_assembly(args, output_dir, orchestrator, geometry=geometry))
+    return asyncio.run(_run_assembly(args, output_dir, orchestrator, stage=stage, requirements=requirements))
 
 
 def cmd_assembly_plan(args: argparse.Namespace) -> int:
-    return _cmd_assembly(args, geometry=False)
+    return _cmd_assembly(args, stage="plan")
 
 
 def cmd_assembly_geometry(args: argparse.Namespace) -> int:
-    return _cmd_assembly(args, geometry=True)
+    return _cmd_assembly(args, stage="geometry")
+
+
+def cmd_assembly_materials(args: argparse.Namespace) -> int:
+    return _cmd_assembly(args, stage="materials")
+
+
+async def _export_assembly_composition(
+    args: argparse.Namespace, report: dict[str, Any], output_dir: Path, orchestrator: Orchestrator,
+) -> AssemblyScene | None:
+    composition = report["composition"]
+    try:
+        document = build_scene_document(
+            report["prompt"], report["plan"], report["part_geometries"], report["part_materials"],
+            composition["composition"],
+        )
+        scene = parse_scene_document(document)
+        scene_path = _write_report(output_dir, ASSEMBLY_SCENE_FILENAME, document)
+    except (AssemblySceneError, OSError) as exc:
+        error = str(exc)
+        report.update(status="failed", failed_step="Assembly scene", error=error)
+        report["assembly"] = {"status": "failed", "error": error}
+        report["export"] = {"status": "skipped", "reason": "no assembled scene"}
+        return None
+    report["outputs"]["scene"] = str(scene_path)
+    if args.no_blender:
+        report["export"] = {"status": "skipped", "reason": "--no-blender"}
+        return scene
+    blender = args.blender
+    if blender is None:
+        try:
+            blender = find_blender()
+        except SystemExit:
+            report["export"] = {"status": "skipped", "reason": "Blender not found"}
+            return scene
+    with observation("Assembly composition export", {
+        "instances": len(document["instances"]),
+        "scene": str(scene_path),
+    }) as span:
+        try:
+            result = await export_scene(scene, output_dir, blender, orchestrator.daemon_client)
+        except Exception as exc:
+            report.update(status="failed", failed_step="Assembly export", error=f"Assembly export failed: {exc}")
+            report["export"] = {"status": "failed", "error": str(exc)}
+        else:
+            document["render_settings"] = {
+                **document["render_settings"],
+                "camera": dict(result["camera"]),
+            }
+            _write_report(output_dir, ASSEMBLY_SCENE_FILENAME, document)
+            report["outputs"].update(
+                render=result["render"], blend=result["blend"], glb=result["glb"],
+            )
+            report["export"] = {
+                "status": "ok", "render": result["render"],
+                "blend": result["blend"], "glb": result["glb"],
+            }
+        if span is not None:
+            span.update(output=report["export"])
+            if report["status"] != "ok":
+                span.update(level="ERROR", status_message=report["error"])
+    return scene
+
+
+def cmd_assembly_compose(args: argparse.Namespace) -> int:
+    return _cmd_assembly(args, stage="compose")
+
+
+def cmd_assembly_rebuild(args: argparse.Namespace) -> int:
+    output_dir = _assembly_output_dir(args.output)
+    try:
+        document = _load_json_object(args.scene, "assembly scene")
+        scene = parse_scene_document(document)
+        blender = args.blender or find_blender()
+    except (AssemblySceneError, OSError, ValueError, SystemExit) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        result = asyncio.run(export_scene(scene, output_dir, blender))
+    except Exception as exc:
+        path = _write_report(output_dir, "assembly_rebuild_report.json", {
+            "status": "failed",
+            "scene": str(Path(args.scene).resolve()),
+            "error": str(exc),
+        })
+        print(f"Assembly rebuild failed: {exc}\nReport: {path}", file=sys.stderr)
+        return 1
+    path = _write_report(output_dir, "assembly_rebuild_report.json", {
+        "status": "ok",
+        "scene": str(Path(args.scene).resolve()),
+        **result,
+    })
+    print(f"Blend: {result['blend']}")
+    print(f"GLB: {result['glb']}")
+    print(f"Render: {result['render']}")
+    print(f"Report: {path}")
+    return 0
 
 
 def _assembly_geometry_document(report: dict[str, Any]) -> dict[str, Any]:
@@ -975,41 +1187,60 @@ def _assembly_geometry_document(report: dict[str, Any]) -> dict[str, Any]:
     return document
 
 
-async def _export_parts_blend(
+async def _export_parts_preview(
     orchestrator: Orchestrator,
     artifacts: list[dict[str, Any]],
     output_dir: Path,
     blender_executable: str,
-) -> Path:
-    """Export one isolated Blender object per part, spread along X for inspection."""
+    materials: dict[str, dict[str, Any]] | None,
+) -> tuple[Path, Path | None]:
+    """Export isolated meshes; preserve native nodes in BLEND before baking to GLB."""
     daemon = orchestrator.daemon_client
     if daemon.is_running:
         raise RuntimeError("refusing to clear an already-running Blender scene")
     path = (output_dir / ASSEMBLY_BLEND_FILENAME).resolve()
+    glb = path.with_name(ASSEMBLY_GLB_FILENAME) if materials is not None else None
     with TemporaryDirectory(dir=path.parent, prefix=".parts-") as directory:
         candidate = Path(directory) / path.name
+        glb_candidate = Path(directory) / glb.name if glb is not None else None
         try:
             await daemon.start_daemon(blender_executable=blender_executable)
             await daemon.call("clear_scene")
             cursor = 0.0
+            objects = []
             for artifact in artifacts:
+                part_id = artifact["part_id"]
                 mesh = artifact["geometry"]
                 width = max(v[0] for v in mesh["vertices_m"])
-                await daemon.call("add_custom_mesh", {
-                    "name": f"part_{artifact['part_id']}", "vertices": mesh["vertices_m"], "faces": mesh["faces"],
+                params = {
+                    "name": f"part_{part_id}", "vertices": mesh["vertices_m"], "faces": mesh["faces"],
+                    "smooth_angle": 40.0,
                     "transform": {"location": [cursor, 0.0, 0.0]},
-                })
+                }
+                if materials is not None:
+                    params["part_material"] = materials[part_id]
+                result = await daemon.call("add_custom_mesh", params)
+                if glb_candidate is not None:
+                    objects.append(result["object_id"])
                 cursor += width + max(width * 0.1, 0.001)
             await daemon.call("export", {"path": str(candidate), "format": "BLEND"})
             if not candidate.is_file() or candidate.stat().st_size == 0:
                 raise RuntimeError("Blender reported success but did not write the preview")
+            if glb_candidate is not None:
+                await daemon.call(
+                    "export_part_materials_glb", {"path": str(glb_candidate), "objects": objects},
+                )
+                if not glb_candidate.is_file() or glb_candidate.stat().st_size == 0:
+                    raise RuntimeError("Blender reported success but did not write the GLB preview")
         finally:
             await daemon.stop_daemon()
         candidate.replace(path)
-    return path
+        if glb_candidate is not None and glb is not None:
+            glb_candidate.replace(glb)
+    return path, glb
 
 
-async def _preview_assembly_geometry(
+async def _preview_assembly_parts(
     args: argparse.Namespace, report: dict[str, Any], output_dir: Path, orchestrator: Orchestrator,
 ) -> None:
     if args.no_blender:
@@ -1022,18 +1253,31 @@ async def _preview_assembly_geometry(
         except SystemExit:
             report["export"] = {"status": "skipped", "reason": "Blender not found"}
             return
-    with observation("Assembly geometry export", {
+    materials = None
+    stage = "geometry"
+    if "part_materials" in report:
+        materials = {artifact["part_id"]: artifact["material"] for artifact in report["part_materials"]}
+        stage = "materials"
+    name = f"Assembly {stage} export"
+    with observation(name, {
         "parts": [artifact["part_id"] for artifact in report["part_geometries"]],
         "blend": str(output_dir / ASSEMBLY_BLEND_FILENAME),
+        **({"glb": str(output_dir / ASSEMBLY_GLB_FILENAME)} if materials is not None else {}),
     }) as span:
         try:
-            path = await _export_parts_blend(orchestrator, report["part_geometries"], output_dir, blender)
+            path, glb = await _export_parts_preview(
+                orchestrator, report["part_geometries"], output_dir, blender, materials,
+            )
         except Exception as exc:
-            report.update(status="failed", failed_step="Assembly geometry export", error=f"Blend export failed: {exc}")
+            prefix = "Blend export failed" if materials is None else "Material preview export failed"
+            report.update(status="failed", failed_step=name, error=f"{prefix}: {exc}")
             report["export"] = {"status": "failed", "error": str(exc)}
         else:
             report["outputs"]["blend"] = str(path)
             report["export"] = {"status": "ok", "path": str(path)}
+            if glb is not None:
+                report["outputs"]["glb"] = str(glb)
+                report["export"]["glb"] = str(glb)
         if span is not None:
             span.update(output=report["export"])
             if report["status"] != "ok":
@@ -1473,26 +1717,59 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base-url", help="Custom API base URL for --provider")
     p.add_argument("--api-key", help="API key for cloud providers")
     p.set_defaults(func=cmd_assembly_plan)
+    for command, handler, help_text, files, description in (
+        ("assembly-geometry", cmd_assembly_geometry,
+         "Design independent geometry for every part of an assembly plan",
+         "assembly_geometry.json and, when Blender is available, parts.blend",
+         "Writes isolated parts, not an assembled object."),
+        ("assembly-materials", cmd_assembly_materials,
+         "Generate geometry and PBR materials for every part",
+         "assembly_geometry.json, assembly_materials.json and, with Blender, parts.blend and parts.glb",
+         "Writes isolated parts, not an assembled object."),
+        ("assembly-compose", cmd_assembly_compose,
+         "Compose the parts at their joints and export the assembled object",
+         "assembly_scene.json and, with Blender, assembly.blend, assembly.glb and a preview",
+         "The scene document rebuilds offline without an LLM."),
+    ):
+        p = sub.add_parser(
+            command, help=help_text,
+            description=f"{help_text}. {description} Writes {files}.",
+            epilog=f'Example: shapeforge {command} "oak writing desk" --provider llamacpp '
+                   "--base-url http://127.0.0.1:8080/v1 --model qwen3.5-4b -o out/desk",
+        )
+        p.add_argument("prompt", help="Text description of the object")
+        p.add_argument("-o", "--output", help="Output directory (default: out/assembly/<timestamp>)")
+        p.add_argument("--provider", choices=["local", "ollama", "openai", "llamacpp", "gemini"],
+                       default="llamacpp", help="LLM provider (default: llamacpp)")
+        p.add_argument("--model", help="LLM model name (default: qwen2.5-coder:7b)")
+        p.add_argument("--base-url", help="Custom API base URL for --provider")
+        p.add_argument("--api-key", help="API key for cloud providers")
+        blender = p.add_mutually_exclusive_group()
+        blender.add_argument("--blender", help="Blender executable for preview exports (default: autodetect)")
+        blender.add_argument("--no-blender", action="store_true", help="Write JSON only, without preview exports")
+        if command == "assembly-compose":
+            p.add_argument(
+                "--visual-review", action="store_true",
+                help="Review renders of the generated meshes with a vision-capable model before composition",
+            )
+            p.add_argument(
+                "--requirements", metavar="JSON", help="Check a versioned requirements file against the scene",
+            )
+            p.add_argument(
+                "--strict-acceptance", action="store_true",
+                help="Require a successful export and passing pipeline and requirements checks",
+            )
+        p.set_defaults(func=handler)
     p = sub.add_parser(
-        "assembly-geometry",
-        help="Design independent geometry for every part of an assembly plan",
-        description="Run the assembly planner and per-part geometry pipeline. Writes "
-                    "assembly_geometry.json and, when Blender is available, parts.blend "
-                    "with isolated part meshes laid out for inspection.",
-        epilog="Example: shapeforge assembly-geometry \"oak writing desk\" --provider llamacpp "
-               "--base-url http://127.0.0.1:8080/v1 --model qwen3.5-4b -o out/desk",
+        "assembly-rebuild",
+        help="Rebuild a composed assembly scene without an LLM",
+        description="Load assembly_scene.json and export .blend, baked .glb and a preview with no model calls.",
+        epilog="Example: shapeforge assembly-rebuild out/desk/assembly_scene.json -o out/desk/rebuilt",
     )
-    p.add_argument("prompt", help="Text description of the object")
+    p.add_argument("scene", help="Path to assembly_scene.json")
     p.add_argument("-o", "--output", help="Output directory (default: out/assembly/<timestamp>)")
-    p.add_argument("--provider", choices=["local", "ollama", "openai", "llamacpp", "gemini"],
-                   default="llamacpp", help="LLM provider (default: llamacpp)")
-    p.add_argument("--model", help="LLM model name (default: qwen2.5-coder:7b)")
-    p.add_argument("--base-url", help="Custom API base URL for --provider")
-    p.add_argument("--api-key", help="API key for cloud providers")
-    blender = p.add_mutually_exclusive_group()
-    blender.add_argument("--blender", help="Blender executable for the parts.blend preview (default: autodetect)")
-    blender.add_argument("--no-blender", action="store_true", help="Skip the parts.blend preview export")
-    p.set_defaults(func=cmd_assembly_geometry)
+    p.add_argument("--blender", help="Blender executable (default: autodetect)")
+    p.set_defaults(func=cmd_assembly_rebuild)
     p = sub.add_parser("asset", help="Manage the asset catalog")
     asset_sub = p.add_subparsers(dest="asset_command", required=True)
 

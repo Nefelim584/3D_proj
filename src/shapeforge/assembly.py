@@ -9,16 +9,25 @@ The plan is the trust boundary between a language model and orchestration, so
 every nested object forbids unknown keys and every length, coordinate and axis
 is validated here. The plan intentionally carries no vertices, mesh operations
 or shader data. ``AssemblyPlan.model_validate(payload).model_dump(mode="json")``
-round-trips the model-facing wire format.
+round-trips the persisted plan format.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    StrictBool,
+    StringConstraints,
+    model_serializer,
+    model_validator,
+)
 
 __all__ = [
     "MAX_ANCHORS",
@@ -69,6 +78,23 @@ class AnchorSpec(_AssemblyModel):
     position: Position3
     normal: SignedAxis
 
+    @model_validator(mode="after")
+    def _validate_face_normal(self) -> Self:
+        # Plan parts are boxes, so an outward face normal must match that face.
+        index = "xyz".index(self.normal[1])
+        target = 1.0 if self.normal[0] == "+" else 0.0
+        if abs(self.position[index] - target) > 1e-9:
+            raise ValueError(
+                f"anchor {self.id!r}: normal {self.normal} requires position[{index}] == {target:g}, "
+                f"but it is {self.position[index]:g}"
+            )
+        return self
+
+
+class SurfaceIntent(_AssemblyModel):
+    description: Purpose
+    visible_pattern: StrictBool
+
 
 class _PartLayout(_AssemblyModel):
     """Local reference frame of a design before its joints are indexed."""
@@ -78,6 +104,14 @@ class _PartLayout(_AssemblyModel):
     size_m: Size3
     up: SignedAxis
     front: SignedAxis
+    surface: SurfaceIntent | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unspecified_surface(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if self.surface is None:
+            data.pop("surface", None)
+        return data
 
     @model_validator(mode="after")
     def _validate_local_frame(self) -> Self:
@@ -197,8 +231,14 @@ class AssemblyPlan(_AssemblyBase):
 
 class _DraftEnd(_AssemblyModel):
     instance: Identifier
-    position: Position3
+    uv: tuple[UnitCoordinate, UnitCoordinate]
     normal: SignedAxis
+
+    @property
+    def position(self) -> Position3:
+        coordinates = list(self.uv)
+        coordinates.insert("xyz".index(self.normal[1]), 1.0 if self.normal[0] == "+" else 0.0)
+        return coordinates[0], coordinates[1], coordinates[2]
 
 
 class _DraftJoint(_AssemblyModel):
@@ -225,10 +265,11 @@ class AssemblyDraft(_AssemblyBase):
             if part not in anchors:
                 raise ValueError(f"instance {end.instance!r} references unknown part {part!r}")
             indexed = anchors[part]
-            key = end.position, end.normal
+            position = end.position
+            key = position, end.normal
             anchor = indexed.get(key)
             if anchor is None:
-                anchor = AnchorSpec(id=f"a{len(indexed)}", position=end.position, normal=end.normal)
+                anchor = AnchorSpec(id=f"a{len(indexed)}", position=position, normal=end.normal)
                 indexed[key] = anchor
             return JointEnd(instance=end.instance, anchor=anchor.id)
 
