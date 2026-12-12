@@ -25,6 +25,7 @@ DEFAULT_METHOD_TIMEOUTS: dict[str, float] = {
     "get_mesh": 30.0,
     "render": 1800.0,
     "export": 120.0,
+    "export_part_materials_glb": 600.0,
 }
 
 # Production RPCs that change Blender scene data. Retrying any of these can
@@ -45,6 +46,7 @@ MUTATING_METHODS = frozenset({
     "set_material",
     "set_camera",
     "set_lighting",
+    "export_part_materials_glb",
     "clear_scene",
 })
 
@@ -69,6 +71,7 @@ SCENE_DEPENDENT_METHODS = frozenset({
     "set_lighting",
     "render",
     "export",
+    "export_part_materials_glb",
 })
 
 

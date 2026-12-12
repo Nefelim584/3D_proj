@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sys
 import traceback
 import uuid
@@ -360,12 +361,35 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
     uvs = params.get("uvs")
     normals = params.get("normals")
     transform = params.get("transform")
+    part_material_value = params.get("part_material")
 
     if not vertices or not faces:
         raise JsonRpcError(INVALID_PARAMETER, "vertices and faces are required")
 
+    part_spec = None
+    part_material = None
+    node_types: list[str] = []
+    if part_material_value is not None:
+        from shapeforge.part_materials import parse_part_material
+
+        try:
+            part_spec = parse_part_material(part_material_value)
+        except ValueError as exc:
+            raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
+
     mesh = mesh_from_pydata(f"{name}_mesh", vertices, faces)
     mesh.update()
+    smooth_angle = params.get("smooth_angle")
+    if smooth_angle is not None:
+        angle = math.radians(smooth_angle)
+        if hasattr(mesh, "set_sharp_from_angle"):
+            mesh.shade_smooth()
+            mesh.set_sharp_from_angle(angle=angle)
+        elif hasattr(mesh, "use_auto_smooth"):
+            for polygon in mesh.polygons:
+                polygon.use_smooth = True
+            mesh.use_auto_smooth = True
+            mesh.auto_smooth_angle = angle
 
     if uvs:
         uv_layer = mesh.uv_layers.new(name="UVMap")
@@ -384,7 +408,34 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
 
     _apply_transform(obj, transform)
 
-    return {"object_id": name, "vertex_count": len(vertices), "face_count": len(faces)}
+    if part_spec is not None:
+        from shapeforge.blender.part_material import (
+            assign_part_material,
+            create_part_material,
+            material_node_types,
+        )
+
+        try:
+            part_material = create_part_material(part_spec)
+        except Exception as exc:
+            bpy.data.objects.remove(obj, do_unlink=True)
+            bpy.data.meshes.remove(mesh, do_unlink=True)
+            raise JsonRpcError(EXECUTION_FAILED, f"Failed to build part material: {exc}") from exc
+        try:
+            assign_part_material(obj, part_material)
+        except Exception as exc:
+            bpy.data.objects.remove(obj, do_unlink=True)
+            bpy.data.meshes.remove(mesh, do_unlink=True)
+            bpy.data.materials.remove(part_material, do_unlink=True)
+            raise JsonRpcError(EXECUTION_FAILED, f"Failed to assign part material: {exc}") from exc
+        node_types = material_node_types(part_material)
+
+    result = {"object_id": obj.name, "vertex_count": len(vertices), "face_count": len(faces)}
+    if part_spec is not None and part_material is not None:
+        result["material"] = part_material.name
+        result["part_material"] = part_spec.to_dict()
+        result["material_node_types"] = node_types
+    return result
 
 
 @register_method("get_mesh")
@@ -999,6 +1050,40 @@ def export_op(params: dict[str, Any]) -> dict[str, Any]:
         raise JsonRpcError(INVALID_PARAMETER, f"Unsupported format: {fmt}")
 
     return {"path": path, "format": fmt}
+
+
+@register_method("export_part_materials_glb")
+def export_part_materials_glb_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Bake part materials into a self-contained preview GLB."""
+    from shapeforge.blender.part_material import export_part_materials_glb
+
+    path_value = params.get("path")
+    if not isinstance(path_value, str) or not path_value:
+        raise JsonRpcError(INVALID_PARAMETER, "path is required")
+    path = Path(path_value)
+    if not path.is_absolute():
+        raise JsonRpcError(INVALID_PARAMETER, "path must be absolute")
+    if not path.parent.is_dir():
+        raise JsonRpcError(INVALID_PARAMETER, f"output directory does not exist: {path.parent}")
+
+    objects_value = params.get("objects")
+    if not isinstance(objects_value, list) or not objects_value:
+        raise JsonRpcError(INVALID_PARAMETER, "objects must be a non-empty list of mesh names")
+    if not all(isinstance(name, str) and name for name in objects_value):
+        raise JsonRpcError(INVALID_PARAMETER, "objects must contain non-empty mesh names")
+    if len(set(objects_value)) != len(objects_value):
+        raise JsonRpcError(INVALID_PARAMETER, "objects must not contain duplicates")
+
+    try:
+        result = export_part_materials_glb(path, objects_value)
+    except ValueError as exc:
+        raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Failed to export baked part materials: {exc}") from exc
+
+    if not path.is_file() or path.stat().st_size == 0:
+        raise JsonRpcError(EXECUTION_FAILED, "Blender reported success but did not write the GLB preview")
+    return result
 
 
 @register_method("health_check")
