@@ -29,6 +29,8 @@ from pydantic import (
     model_validator,
 )
 
+from .assembly_limits import MAX_PART_LENGTH_M
+
 __all__ = [
     "MAX_ANCHORS",
     "MAX_ID_LENGTH",
@@ -59,7 +61,7 @@ SignedAxis = Literal["+x", "-x", "+y", "-y", "+z", "-z"]
 
 # Strict parsing rejects booleans and numeric strings; allow_inf_nan rejects
 # NaN and infinities that JSON producers can still emit as Python floats.
-Length = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+Length = Annotated[float, Field(strict=True, gt=0, le=MAX_PART_LENGTH_M, allow_inf_nan=False)]
 UnitCoordinate = Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]
 Size3 = tuple[Length, Length, Length]
 Position3 = tuple[UnitCoordinate, UnitCoordinate, UnitCoordinate]
