@@ -26,7 +26,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
-from .assembly_budget import PROCEDURAL_LIMIT
+from .assembly_budget import PROCEDURAL_LIMIT, RING_SEGMENTS, procedural_limit, revolve_profile_limit
 from .geometry import Mesh, Vec2, Vec3, extrude, lathe, polygon_area
 
 __all__ = [
@@ -42,11 +42,14 @@ MAX_VERTICES, MAX_TRIANGLES = PROCEDURAL_LIMIT
 
 MAX_OPERATIONS = 3
 MAX_OUTLINE_POINTS = 64
-MAX_PROFILE_POINTS = 32
+_MAX_LOFT_SECTIONS = 32
 _MAX_CURVE_POINTS = 128
 
 # Linear tolerance for duplicate points and degenerate edges.
 _EPS = 1e-9
+# A radius whose fitted ring lands inside the duplicate tolerance is a tip.
+# Measured against the widest ring, the triangles collapse below 1e-5.
+_APEX_RATIO = 1e-5
 # Cross products are areas, so they need a smaller tolerance.
 _CROSS_EPS = 1e-12
 _AREA_EPS = 1e-12
@@ -54,7 +57,6 @@ _AREA_EPS = 1e-12
 Face = tuple[int, int, int]
 
 _AXES = {"x", "y", "z"}
-_SEGMENTS = (8, 12, 16, 24, 32, 48, 64)
 
 
 class PartOperationsError(ValueError):
@@ -105,8 +107,8 @@ def _axis(value: object, label: str) -> str:
 
 
 def _segments(value: object, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value not in _SEGMENTS:
-        allowed = ", ".join(map(str, _SEGMENTS))
+    if isinstance(value, bool) or not isinstance(value, int) or value not in RING_SEGMENTS:
+        allowed = ", ".join(map(str, RING_SEGMENTS))
         raise PartOperationsError(f"{label} must be one of {allowed}")
     return value
 
@@ -220,29 +222,56 @@ def _outline(value: object, max_points: int = MAX_OUTLINE_POINTS) -> tuple[Vec2,
     return tuple(points)
 
 
-def _profile(value: object) -> tuple[Vec2, ...]:
+def _profile(value: object, segments: int) -> tuple[Vec2, ...]:
     """Fit the supplied profile ratios to radius 0.5 and height 1."""
+    limit = revolve_profile_limit(segments)
     if (
         not isinstance(value, Sequence)
         or isinstance(value, (str, bytes))
-        or not 2 <= len(value) <= MAX_PROFILE_POINTS
+        or not 2 <= len(value) <= limit
     ):
-        raise PartOperationsError(f"profile must contain 2 to {MAX_PROFILE_POINTS} points")
+        raise PartOperationsError(
+            f"profile must contain 2 to {limit} points at {segments} segments; "
+            "list only corners, a straight side needs two points"
+        )
 
     points: list[Vec2] = []
     for i, raw in enumerate(value):
+        if isinstance(raw, str):
+            raise PartOperationsError(
+                f"profile[{i}] is a string; write every point as a two-number array [radius,height]"
+            )
         radius, height = _pair(raw, f"profile[{i}]")
-        if radius <= 0.0:
-            raise PartOperationsError(f"profile[{i}] radius must be positive")
+        if radius < 0.0:
+            raise PartOperationsError(f"profile[{i}] radius must not be negative")
+        if radius == 0.0 and 0 < i < len(value) - 1:
+            raise PartOperationsError(
+                f"profile[{i}] radius is zero inside the profile; a zero radius is allowed only "
+                "at the first or last point, where it closes the end in a point"
+            )
         points.append((radius, height))
     for i in range(len(points) - 1):
         if not points[i][1] < points[i + 1][1]:
-            raise PartOperationsError("profile heights must be strictly increasing")
+            raise PartOperationsError(
+                f"profile heights must strictly increase; points {i} and {i + 1} both use height "
+                f"{points[i][1]:g}. Keep one point per height and drop the duplicates"
+            )
     minimum = points[0][1]
     span = points[-1][1] - minimum
     if not math.isfinite(span):
         raise PartOperationsError("profile height span must be finite")
     max_radius = max(radius for radius, _ in points)
+    if max_radius <= 0.0:
+        raise PartOperationsError("profile needs at least one positive radius to enclose a volume")
+    # After fitting, an end thinner than this fraction of the widest ring lands
+    # within the duplicate/degenerate tolerance and its triangles collapse.
+    # Snap such an end to a true apex instead of failing a reply that means a
+    # tip. The ratio is unit-free, so meters and millimetres behave alike.
+    threshold = max_radius * _APEX_RATIO
+    if points[0][0] <= threshold:
+        points[0] = (0.0, points[0][1])
+    if points[-1][0] <= threshold:
+        points[-1] = (0.0, points[-1][1])
     return tuple((0.5 * (radius / max_radius), (height - minimum) / span) for radius, height in points)
 
 
@@ -456,11 +485,12 @@ def _parse_curve_extrude(operation: Mapping[str, Any]) -> _Plan:
 
 def _parse_revolve(operation: Mapping[str, Any]) -> _Plan:
     _require_keys(operation, {"op", "axis", "profile", "segments"}, "revolve")
+    segments = _segments(operation["segments"], "revolve.segments")
     return _Plan(
         kind="revolve",
         axis=_axis(operation["axis"], "revolve.axis"),
-        points=_profile(operation["profile"]),
-        segments=_segments(operation["segments"], "revolve.segments"),
+        points=_profile(operation["profile"], segments),
+        segments=segments,
     )
 
 
@@ -473,8 +503,8 @@ def _parse_loft(operation: Mapping[str, Any]) -> _Plan:
     if not 2.0 <= power <= 8.0:
         raise PartOperationsError("loft.power must be in [2, 8]")
     raw_sections = operation["sections"]
-    if not isinstance(raw_sections, (list, tuple)) or not 2 <= len(raw_sections) <= MAX_PROFILE_POINTS:
-        raise PartOperationsError(f"loft.sections must contain 2 to {MAX_PROFILE_POINTS} sections")
+    if not isinstance(raw_sections, (list, tuple)) or not 2 <= len(raw_sections) <= _MAX_LOFT_SECTIONS:
+        raise PartOperationsError(f"loft.sections must contain 2 to {_MAX_LOFT_SECTIONS} sections")
     _check_budget(segments * len(raw_sections) + 2, 2 * segments * len(raw_sections), "loft")
     sections: list[Vec3] = []
     for i, raw in enumerate(raw_sections):
@@ -577,10 +607,11 @@ def _parse_operations(operations: object) -> _Plan:
 
 
 def _check_budget(vertices: int, triangles: int, label: str) -> None:
-    if vertices > MAX_VERTICES or triangles > MAX_TRIANGLES:
+    max_vertices, max_triangles = procedural_limit(label)
+    if vertices > max_vertices or triangles > max_triangles:
         raise PartOperationsError(
             f"{label} needs {vertices} vertices and {triangles} triangles; "
-            f"the part limit is {MAX_VERTICES} vertices / {MAX_TRIANGLES} triangles"
+            f"the part limit is {max_vertices} vertices / {max_triangles} triangles"
         )
 
 
@@ -692,6 +723,39 @@ def _mirror(vertices: list[Vec3], faces: list[Face], axis: str) -> tuple[list[Ve
         mirrored = [(x, y, 1.0 - z) for x, y, z in vertices]
     # Reflection reverses orientation, so rewind every triangle.
     return mirrored, [(a, c, b) for a, b, c in faces]
+
+
+def prepare_assembly_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize an authored extrusion without changing its aspect ratio."""
+    if not 1 <= len(operations) <= MAX_OPERATIONS:
+        raise PartOperationsError(f"operations must contain 1 to {MAX_OPERATIONS} entries")
+    base = operations[0]
+    if _operation_name(base, 0) != "extrude":
+        return operations
+    points = base.get("outline")
+    if not isinstance(points, list) or not 3 <= len(points) <= MAX_OUTLINE_POINTS:
+        raise PartOperationsError(f"extrude.outline must be a list of 3 to {MAX_OUTLINE_POINTS} points")
+    parsed: list[Vec2] = []
+    for index, point in enumerate(points):
+        if not isinstance(point, (list, tuple)) or len(point) != 2 or any(
+            isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c) for c in point
+        ):
+            raise PartOperationsError(f"outline[{index}] must be a finite two-number array")
+        parsed.append((float(point[0]), float(point[1])))
+    u, v = zip(*parsed, strict=True)
+    low_u, low_v = min(u), min(v)
+    span = max(max(u) - low_u, max(v) - low_v)
+    if not 0.0 < span < math.inf:
+        raise PartOperationsError("extrude.outline must have finite nonzero size")
+    outline = [[(x - low_u) / span, (y - low_v) / span] for x, y in parsed]
+    return [{**base, "outline": outline}, *operations[1:]]
+
+
+def validate_assembly_operations(operations: list[dict[str, Any]]) -> str:
+    """Validate the saved recipe and return its base operation without building a mesh."""
+    prepared = prepare_assembly_operations(operations)
+    _parse_operations(prepared)
+    return _operation_name(prepared[0], 0)
 
 
 def build_part_operations(operations: object) -> tuple[tuple[Vec3, ...], tuple[Face, ...]]:

@@ -330,6 +330,34 @@ def parse_part_material(value: object) -> PartMaterial:
     )
 
 
+def part_material_schema() -> dict[str, Any]:
+    """Wire grammar from the same limits used by the local material parser."""
+    def obj(properties: dict[str, Any], *, optional: str | None = None) -> dict[str, Any]:
+        return {
+            "type": "object", "properties": properties, "additionalProperties": False,
+            "required": [key for key in properties if key != optional],
+        }
+
+    color = {"type": "string", "pattern": f"^{_HEX_COLOR.pattern}$"}
+    unit = {"type": "number", "minimum": 0, "maximum": 1}
+    length = {"type": "number", "minimum": _MIN_LENGTH_M, "maximum": _MAX_LENGTH_M}
+    axes = {"enum": sorted(_AXES)}
+    pattern = {"anyOf": [
+        obj({"op": {"const": "noise"},
+             "scale_m": {"type": "array", "items": length, "minItems": 3, "maxItems": 3}}),
+        obj({"op": {"const": "bands"}, "axis": axes, "spacing_m": length, "distortion": unit}),
+        obj({"op": {"const": "weave"}, "axis": axes, "spacing_m": length}),
+    ]}
+    texture = obj({
+        "pattern": pattern, "color": color, "roughness": unit,
+        "relief_m": {"type": "number", "minimum": 0, "maximum": _MAX_RELIEF_M},
+    })
+    return obj({
+        "base_color": color, "roughness": unit, "metallic": unit,
+        "texture": {"anyOf": [texture, {"type": "null"}]},
+    }, optional="texture")
+
+
 def srgb_to_linear(color: str) -> tuple[float, float, float, float]:
     """Convert an opaque ``#RRGGBB`` shade to linear RGBA for Blender.
 

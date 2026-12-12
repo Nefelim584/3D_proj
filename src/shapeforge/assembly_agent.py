@@ -10,16 +10,27 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from .assembly import AssemblyDraft, AssemblyPlan
-from .assembly_budget import DIRECT_LIMIT, PROCEDURAL_LIMIT
+from .assembly import MAX_INSTANCES, AssemblyDraft, AssemblyPlan, Identifier
+from .assembly_budget import (
+    DIRECT_LIMIT,
+    PROCEDURAL_LIMIT,
+    REVOLVE_LIMIT,
+    RING_SEGMENTS,
+    check_triangle_budget,
+    procedural_limit,
+    revolve_profile_limit,
+)
+from .assembly_limits import check_prompt_budget
 from .assembly_preview import preview_layout
+from .assembly_schema import geometry_schema, with_refusal
 from .composition import PlacementConflict, compose, joint_roll_frames, parse_joint_placements
-from .generative import GenerativeError, _extract_json
+from .generative import GenerativeError
 from .llm_clients import LLMClient
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
-from .part_materials import parse_part_material
-from .part_operations import build_part_operations
+from .part_materials import parse_part_material, part_material_schema
+from .part_operations import build_part_operations, prepare_assembly_operations
 from .tracing import trace_completion
+from .wire_json import decode_json_object
 
 _PLANNER = """Decompose the requested physical object into independently modelable parts.
 Return only compact JSON with keys name, size_m, root, parts, instances, joints.
@@ -107,7 +118,11 @@ Base is one operation object, never a list. A shape with multiple surface featur
   Each cubic segment gives two controls and its endpoint; the final endpoint must equal start. Use 2–16 segments,
   2–12 steps per segment and at most 128 total samples. Use straight spans only where the part is really straight.
 - {"op":"revolve","axis":"x|y|z","profile":[[radius,height],...],"segments":24}.
-  Radii must be positive and heights strictly increasing. Values may use any consistent local units and origin.
+  Radii must not be negative and heights must strictly increase. A radius of 0 is allowed only
+  at the first or last point, where it closes that end in a sharp point, as a cone tip.
+  Values may use any consistent local units and origin.
+  Use the fewest points that describe the silhouette: a straight taper is two points. Never sample a smooth side
+  into many points. Follow mesh_budget.revolve.max_profile_points_by_segments for the selected segment count.
   Example of a capped taper: {"op":"revolve","axis":"z","profile":[[2,0],[1,1]],"segments":12}.
 - {"op":"loft","axis":"z","sections":[[0,0.65,0.65],[0.5,1,1],[1,0.65,0.65]],"power":4,"segments":32,
   "wave":{"count":4,"amount":0.08}}.
@@ -182,7 +197,7 @@ class _AxisRelation(BaseModel):
     relation: Literal["parallel", "perpendicular"]
 
 
-_LayoutNote = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)]
+_LayoutNote = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=2048)]
 
 
 class _LayoutIntent(BaseModel):
@@ -203,22 +218,48 @@ class _LayoutReview(BaseModel):
     axis_pairs: list[_AxisRelation | None] = Field(default_factory=list, max_length=12)
 
 
+class _Placement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    child: Identifier
+    roll_deg: Annotated[float, Field(strict=True, ge=-360, le=360, allow_inf_nan=False)]
+
+
+class _Placements(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    joints: list[_Placement] = Field(max_length=MAX_INSTANCES - 1)
+
+
+_PLAN_SCHEMA = with_refusal(AssemblyDraft.model_json_schema())
+_PART_SCHEMA = with_refusal(_PartDesign.model_json_schema())
+_LAYOUT_INTENT_SCHEMA = with_refusal(_LayoutIntent.model_json_schema())
+_LAYOUT_REVIEW_SCHEMA = with_refusal(_LayoutReview.model_json_schema())
+_PLACEMENTS_SCHEMA = with_refusal(_Placements.model_json_schema())
+
+
 async def _ask(
     client: LLMClient | None, name: str, prompt: str, request: dict[str, Any], max_bytes: int,
     *, correction: list[dict[str, Any]] | None = None, image: str | None = None,
+    schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if client is None:
         raise GenerativeError("assembly requires an LLM provider")
-    text = json.dumps(request, ensure_ascii=False)
+    if "prompt" in request:
+        check_prompt_budget(request["prompt"])
+    text = json.dumps(request, ensure_ascii=False, allow_nan=False)
     user_content = text if image is None else [
         {"type": "text", "text": text},
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
     ]
+    response_format = None
+    if schema is not None and getattr(client, "supports_json_schema", False):
+        response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
     response = await trace_completion(client, name, [
         {"role": "system", "content": prompt},
         {"role": "user", "content": user_content},
         *(correction or ()),
-    ])
+    ], response_format=response_format)
     choices = response.get("choices")
     choice = choices[0] if isinstance(choices, list) and choices else None
     if isinstance(choice, dict) and choice.get("finish_reason") == "length":
@@ -227,11 +268,15 @@ async def _ask(
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str):
         raise GenerativeError(f"{name} returned no JSON text")
-    if len(content) > max_bytes or len(content.encode("utf-8")) > max_bytes:
-        raise GenerativeError(f"{name} response exceeds {max_bytes} bytes")
-    payload = _extract_json(content)
+    try:
+        payload = decode_json_object(content, max_bytes=max_bytes)
+    except ValueError as exc:
+        raise GenerativeError(f"{name} returned invalid JSON: {exc}") from None
     if set(payload) == {"refusal"}:
-        raise _AssemblyRefusal(f"{name} refused: {payload['refusal']}")
+        refusal = payload["refusal"]
+        if not isinstance(refusal, str) or not refusal.strip() or len(refusal) > 400:
+            raise GenerativeError(f"{name} returned an invalid refusal")
+        raise _AssemblyRefusal(f"{name} refused: {refusal}")
     return payload
 
 
@@ -241,6 +286,22 @@ def _describe_validation(error: ValidationError) -> str:
         location = ".".join(map(str, item["loc"]))
         messages.append(f"{location}: {item['msg']}" if location else item["msg"])
     return "; ".join(messages)
+
+
+def _conflict_signature(plan: dict[str, Any]) -> str:
+    """The plan fields that can resolve a geometric conflict.
+
+    Rewording ``purpose`` or the object name cannot move a face, so a repair
+    that only rewords the plan has not addressed the conflict. Comparing the
+    structural projection lets such a reply be rejected instead of spending
+    another full round on unchanged geometry.
+    """
+    structural = {key: value for key, value in plan.items() if key != "name"}
+    structural["parts"] = [
+        {key: value for key, value in part.items() if key not in ("purpose", "surface")}
+        for part in plan.get("parts", [])
+    ]
+    return json.dumps(structural, sort_keys=True, separators=(",", ":"))
 
 
 async def plan_assembly(
@@ -254,11 +315,18 @@ async def plan_assembly(
     trace.update(attempts=0, validation_errors=[])
     for attempt in range(1, 4):
         trace["attempts"] = attempt
-        payload = await _ask(client, "A1 Planner", instruction, request, 49_152, correction=correction)
+        payload = await _ask(
+            client, "A1 Planner", instruction, request, 49_152, correction=correction, schema=_PLAN_SCHEMA,
+        )
         try:
             plan = AssemblyDraft.model_validate(payload).to_plan().model_dump(mode="json")
-            if repair is not None and not repair["conflict"].get("geometry_only") and plan == repair["plan"]:
-                raise ValueError("the repair did not change the conflicting plan")
+            if repair is not None and not repair["conflict"].get("geometry_only") and (
+                _conflict_signature(plan) == _conflict_signature(repair["plan"])
+            ):
+                raise ValueError(
+                    "the repair left the conflicting geometry unchanged; change a size_m, up, front, "
+                    "an anchor or a joint. Rewording purpose, surface or the object name cannot fix it"
+                )
         except ValueError as exc:
             detail = _describe_validation(exc) if isinstance(exc, ValidationError) else str(exc)
             trace["validation_errors"].append(detail)
@@ -284,7 +352,9 @@ async def review_assembly_layout(
                  zero_roll_size_m=layout["zero_roll_size_m"])
     if "layout_intent" not in trace:
         trace["model_calls"] += 1
-        intent = await _ask(client, "A4 Layout Intent", _LAYOUT_INTENT, {"prompt": prompt}, 4096)
+        intent = await _ask(
+            client, "A4 Layout Intent", _LAYOUT_INTENT, {"prompt": prompt}, 4096, schema=_LAYOUT_INTENT_SCHEMA,
+        )
         try:
             trace["layout_intent"] = _LayoutIntent.model_validate(intent).model_dump(mode="json")
         except ValidationError as exc:
@@ -335,7 +405,7 @@ async def review_assembly_layout(
     try:
         result = await _generate_part_artifact(
             client, "A4 Visual Layout Review", _LAYOUT_REVIEW, request, 8192, "layout review", trace, validate,
-            subject="layout review", image=image,
+            subject="layout review", image=image, schema=_LAYOUT_REVIEW_SCHEMA,
         )
     finally:
         trace["model_calls"] += trace["attempts"]
@@ -376,7 +446,9 @@ def _locked_axis_conflict(
         ):
             return (parent, child), (
                 f"The long axes of {parent} and {child} cannot be {expected} at any roll of this joint. "
-                "Revise their local dimensions or contact faces, not the roll."
+                f"The {parent} long axis is {parent_axis} and the {child} long axis is {child_axis}; "
+                f"this joint rolls about {roll_axis}. Change a part's size_m so its longest extent falls on "
+                "another axis, move the contact face, or change the joint. Renaming purpose or finish cannot fix it."
             )
     return None
 
@@ -433,7 +505,7 @@ def _part_input(plan: dict[str, Any], part_id: str) -> dict[str, Any]:
 
 async def design_assembly_part(client: LLMClient | None, plan: dict[str, Any], part_id: str) -> dict[str, Any]:
     request = _part_input(plan, part_id)
-    payload = await _ask(client, f"A1 Part {part_id}", _PART, request, 8192)
+    payload = await _ask(client, f"A1 Part {part_id}", _PART, request, 8192, schema=_PART_SCHEMA)
     try:
         brief = _PartDesign.model_validate(payload)
     except ValidationError as exc:
@@ -446,55 +518,19 @@ async def design_assembly_part(client: LLMClient | None, plan: dict[str, Any], p
     return brief.model_dump(mode="json")
 
 
-def _fit_outlines(operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Bring every extrusion outline into one shared local frame.
-
-    A model may draw cross-sections in its own units, for example meters or
-    millimetres. All outlines of one part share a single uniform scale and
-    translation, so their aspect ratios and proportions survive. The finished
-    solid is then fitted to the part's own ``size_m`` box. ``bevel.amount``
-    stays a fraction of the part's dimensions, as documented to the model.
-    """
-    outlines: list[list[tuple[float, float]]] = []
-    for operation in operations:
-        if operation.get("op") != "extrude":
-            continue
-        points = operation.get("outline")
-        if not isinstance(points, list) or len(points) < 3:
-            raise ValueError("extrude.outline must be a list of at least three points")
-        parsed: list[tuple[float, float]] = []
-        for index, point in enumerate(points):
-            if not isinstance(point, (list, tuple)) or len(point) != 2:
-                raise ValueError(f"outline[{index}] must be a two-number array")
-            try:
-                u, v = float(point[0]), float(point[1])
-            except (TypeError, ValueError):
-                raise ValueError(f"outline[{index}] must be a two-number array") from None
-            if not (math.isfinite(u) and math.isfinite(v)):
-                raise ValueError(f"outline[{index}] must be finite")
-            parsed.append((u, v))
-        outlines.append(parsed)
-    if not outlines:
-        return list(operations)
-
-    low_u = min(min(u for u, _ in points) for points in outlines)
-    low_v = min(min(v for _, v in points) for points in outlines)
-    high_u = max(max(u for u, _ in points) for points in outlines)
-    high_v = max(max(v for _, v in points) for points in outlines)
-    span = max(high_u - low_u, high_v - low_v)
-    if span <= 0.0:
-        raise ValueError("extrude.outline must have nonzero size")
-    fitted = [
-        [[(u - low_u) / span, (v - low_v) / span] for u, v in points] for points in outlines
-    ]
-    remaining = iter(fitted)
-    result: list[dict[str, Any]] = []
-    for operation in operations:
-        if operation.get("op") == "extrude":
-            result.append({**operation, "outline": next(remaining)})
-        else:
-            result.append(operation)
-    return result
+def _reject_wrong_geometry_keys(keys: set[str]) -> None:
+    """Name the actual key mismatch, so a retry can fix it instead of guessing."""
+    missing = {"part", "method"} - keys
+    if missing:
+        raise ValueError("geometry is missing " + ", ".join(sorted(missing)))
+    unexpected = keys - {"part", "method", "base", "edge", "mirror", "vertices", "faces"}
+    if unexpected:
+        listed = ", ".join(sorted(repr(key) for key in unexpected))
+        raise ValueError(
+            f"unexpected top-level key(s) {listed}; operation fields such as segments and profile "
+            "belong inside base, mesh fields belong only with method 'mesh'"
+        )
+    raise ValueError("base is missing; procedural geometry needs one base operation with an op field")
 
 
 def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
@@ -524,10 +560,16 @@ def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[st
             operations.append(edge)
         if "mirror" in payload:
             operations.append({"op": "mirror", "axis": payload["mirror"]})
-        raw_vertices, raw_faces = build_part_operations(_fit_outlines(operations))
-        max_vertices, max_triangles = PROCEDURAL_LIMIT
+        raw_vertices, raw_faces = build_part_operations(prepare_assembly_operations(operations))
+        max_vertices, max_triangles = procedural_limit(base.get("op"))
+    elif method == "procedural":
+        _reject_wrong_geometry_keys(keys)
+        raise ValueError("procedural geometry needs base, one operation object with an op field")
+    elif method == "mesh":
+        _reject_wrong_geometry_keys(keys)
+        raise ValueError("mesh geometry needs exactly vertices and faces")
     else:
-        raise ValueError("expected part, method and vertices/faces for mesh, or base with optional edge/mirror")
+        raise ValueError("method must be 'mesh' or 'procedural'")
     fitted_vertices, fitted_faces = fit_solid_to_unit_box(
         raw_vertices, raw_faces, max_vertices=max_vertices, max_triangles=max_triangles,
     )
@@ -536,14 +578,46 @@ def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[st
     )
     validate_part_anchors(vertices, faces, part["anchors"])
     width, depth, height = part["size_m"]
+    authored = tuple(
+        max(vertex[axis] for vertex in vertices) - min(vertex[axis] for vertex in vertices)
+        for axis in range(3)
+    )
+    scale = (width / authored[0], depth / authored[1], height / authored[2])
     result: dict[str, Any] = {
         "method": method,
-        "vertices_m": [[x * width, y * depth, z * height] for x, y, z in vertices],
+        "vertices_m": [[x * scale[0], y * scale[1], z * scale[2]] for x, y, z in vertices],
         "faces": [list(face) for face in faces],
+        # The mapping from the authored frame to metres is recorded, not
+        # implied: a reader can reapply it and see the same vertices, and a
+        # non-uniform factor is visible instead of silently distorting a section.
+        "fit": {"mode": "per_axis", "authored_extent": list(authored), "scale": list(scale)},
     }
     if method == "procedural":
         result["operations"] = operations
+        # The section lives in the two axes perpendicular to the sweep axis.
+        if _circular_recipe(base):
+            section = [axis for axis in ("x", "y", "z") if axis != base.get("axis")]
+            sizes = {"x": width, "y": depth, "z": height}
+            if abs(sizes[section[0]] - sizes[section[1]]) > 1e-9:
+                result["fit"]["distorts_section"] = True
     return result
+
+
+def _circular_recipe(base: dict[str, Any]) -> bool:
+    """Whether a recipe's cross-section is a circle before scaling.
+
+    ``revolve`` is circular by construction. ``loft`` is circular when every
+    section is square and its power is 2, which is the ellipse case.
+    """
+    if base.get("op") == "revolve":
+        return True
+    if base.get("op") != "loft" or base.get("power") != 2:
+        return False
+    sections = base.get("sections")
+    return isinstance(sections, list) and all(
+        isinstance(section, list) and len(section) == 3 and abs(section[1] - section[2]) <= 1e-9
+        for section in sections
+    )
 
 
 async def generate_assembly_part(
@@ -564,9 +638,17 @@ async def generate_assembly_part(
         method: {"vertices": vertices, "triangles": triangles}
         for method, (vertices, triangles) in (("mesh", DIRECT_LIMIT), ("procedural", PROCEDURAL_LIMIT))
     }
+    vertices, triangles = REVOLVE_LIMIT
+    request["mesh_budget"]["revolve"] = {
+        "vertices": vertices,
+        "triangles": triangles,
+        "max_profile_points_by_segments": {
+            segments: revolve_profile_limit(segments) for segments in RING_SEGMENTS
+        },
+    }
     result = await _generate_part_artifact(
-        client, f"A2 Geometry {part_id}", _GEOMETRY, request, 16_384, "geometry", trace,
-        lambda payload: _validate_geometry(payload, part),
+        client, f"A2 Geometry {part_id}", _GEOMETRY, request, 65_536, "geometry", trace,
+        lambda payload: _validate_geometry(payload, part), schema=geometry_schema(part_id),
     )
     trace["method"] = result["method"]
     trace["triangles"] = len(result["faces"])
@@ -616,8 +698,14 @@ async def generate_assembly_material(
             raise ValueError(f"expected only material and part={part_id!r}")
         return parse_part_material(payload["material"]).to_dict()
 
+    schema = with_refusal({
+        "type": "object",
+        "properties": {"part": {"const": part_id}, "material": part_material_schema()},
+        "required": ["part", "material"],
+        "additionalProperties": False,
+    })
     result = await _generate_part_artifact(
-        client, f"A3 Material {part_id}", _MATERIAL, request, 8192, "material", trace, validate,
+        client, f"A3 Material {part_id}", _MATERIAL, request, 8192, "material", trace, validate, schema=schema,
     )
     texture = result.get("texture")
     trace["pattern"] = texture["pattern"]["op"] if texture is not None else "uniform"
@@ -642,6 +730,7 @@ async def compose_assembly(
     """Ask the model for joint rolls, solve the scene and retry invalid placements."""
     validated = AssemblyPlan.model_validate(plan)
     _check_geometry_matches_plan(validated, geometries)
+    check_triangle_budget({part: len(mesh["faces"]) for part, mesh in geometries.items()}, validated.instances)
     request = {
         "prompt": prompt,
         "object": {"name": validated.name, "size_m": list(validated.size_m)},
@@ -704,7 +793,7 @@ async def compose_assembly(
     try:
         result = await _generate_part_artifact(
             client, "A4 Composition", _COMPOSITION, request, 8192, "placement", trace, validate,
-            subject=f"composition of {validated.name!r}",
+            subject=f"composition of {validated.name!r}", schema=_PLACEMENTS_SCHEMA,
         )
     except GenerativeError:
         if conflict is not None:
@@ -735,7 +824,7 @@ def _check_geometry_matches_plan(
 async def _generate_part_artifact(
     client: LLMClient | None, name: str, system_prompt: str, request: dict[str, Any], max_bytes: int,
     kind: str, trace: dict[str, Any], validate: Callable[[dict[str, Any]], dict[str, Any]],
-    *, subject: str | None = None, image: str | None = None,
+    *, subject: str | None = None, image: str | None = None, schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     correction: list[dict[str, Any]] = []
     last_payload: dict[str, Any] | None = None
@@ -750,7 +839,7 @@ async def _generate_part_artifact(
         try:
             payload = await _ask(
                 client, f"{name} attempt {attempt}", system_prompt, request, max_bytes,
-                correction=correction, image=image,
+                correction=correction, image=image, schema=schema,
             )
             return validate(payload)
         except _AssemblyRefusal:
@@ -760,15 +849,16 @@ async def _generate_part_artifact(
             trace["validation_errors"].append(diagnostic)
             if payload is not None and len(trace.setdefault("rejected_payloads", [])) < 3:
                 trace["rejected_payloads"].append(payload)
-            if attempt == 3:
-                label = subject or f"part {request['part']['id']!r}"
-                raise GenerativeError(f"{label} failed after {attempt} attempts: {diagnostic}") from exc
             if payload is not None and payload == last_payload:
-                # An identical reply cannot be corrected by another identical prompt.
+                # An identical reply cannot be corrected by another identical
+                # prompt, so stop immediately instead of retrying.
                 label = subject or f"part {request['part']['id']!r}"
                 raise GenerativeError(
                     f"{label} repeated the same rejected {kind} verbatim: {diagnostic}"
                 ) from exc
+            if attempt == 3:
+                label = subject or f"part {request['part']['id']!r}"
+                raise GenerativeError(f"{label} failed after {attempt} attempts: {diagnostic}") from exc
             last_payload = payload
             correction = []
             if payload is not None:

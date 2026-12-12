@@ -262,21 +262,66 @@ def test_extrude_budget_boundaries():
 
 @pytest.mark.parametrize(
     ("segments", "count", "expected"),
-    [(16, 31, (498, 992)), (32, 15, (482, 960)), (64, 7, (450, 896))],
+    [(8, 128, (1026, 2048)), (16, 64, (1026, 2048)), (48, 21, (1010, 2016)), (64, 16, (1026, 2048))],
 )
 def test_revolve_budget_boundaries(segments, count, expected):
     profile = [[0.2, index / (count - 1)] for index in range(count)]
     vertices, faces = build_part_operations([_revolve(profile, segments=segments)])
     assert (len(vertices), len(faces)) == expected
-    with pytest.raises(PartOperationsError, match="the part limit"):
+    with pytest.raises(PartOperationsError, match=rf"2 to {count} points at {segments} segments"):
         too_long = [[0.2, index / count] for index in range(count + 1)]
         build_part_operations([_revolve(too_long, segments=segments)])
+
+
+def test_revolve_rejects_a_profile_written_as_strings() -> None:
+    with pytest.raises(PartOperationsError, match=r"profile\[1\] is a string"):
+        build_part_operations([_revolve([[0.2, 0.0], "0.2,0.5", "0.2,1.0"])])
 
 
 @pytest.mark.parametrize(
     "profile",
     [
-        [[0.0, 0.0], [0.2, 1.0]],
+        [[0.2, 0.0], [0.2, 0.5], [0.0, 1.0]],  # tip closes in a point
+        [[0.0, 0.0], [0.2, 0.5], [0.2, 1.0]],  # base closes in a point
+        [[0.0, 0.0], [0.2, 0.5], [0.0, 1.0]],  # spindle
+        [[0.2, 0.0], [0.0, 1.0]],  # sharp taper, the two-point case
+    ],
+)
+def test_a_zero_radius_at_either_end_closes_that_end_in_a_point(profile):
+    vertices, faces = build_part_operations([_revolve(profile)])
+    _assert_closed(vertices, faces)
+    # One shared apex replaces the whole ring of coincident vertices there.
+    assert len({vertex for vertex in vertices}) == len(vertices)
+
+
+@pytest.mark.parametrize(
+    ("profile", "message"),
+    [
+        ([[0.2, 0.0], [0.0, 0.5], [0.2, 1.0]], "zero inside the profile"),
+        ([[0.0, 0.0], [0.0, 1.0]], "at least one positive radius"),
+        ([[-0.2, 0.0], [0.2, 1.0]], "must not be negative"),
+    ],
+)
+def test_a_zero_radius_is_rejected_where_it_cannot_close_an_end(profile, message):
+    with pytest.raises(PartOperationsError, match=message):
+        build_part_operations([_revolve(profile)])
+
+
+@pytest.mark.parametrize("ratio", [1e-5, 1e-6, 1e-9])
+def test_an_end_too_thin_to_tessellate_snaps_to_a_point(ratio):
+    """A tip below the duplicate tolerance would emit zero-area triangles."""
+    for scale in (1.0, 1000.0):
+        profile = [[scale, 0.0], [scale / 2, 0.5], [scale * ratio, 1.0]]
+        vertices, faces = build_part_operations([_revolve(profile)])
+        _assert_closed(vertices, faces)
+        # A true apex uses one shared vertex instead of a collapsed ring.
+        assert len({vertex for vertex in vertices}) == len(vertices)
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        # A zero radius is a legal apex at either end, so it is not an error here.
         [[-0.6, 0.0], [0.2, 1.0]],
         [[0.2, 0.0], [0.2, 0.5], [0.2, 0.5]],
         [[0.2, 0.0]],
