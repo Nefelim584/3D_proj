@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {"id": "seat-width", "kind": "size", "part": "seat", "axis": "x", "meters": 0.35},
+    {"id": "seat-depth", "kind": "size", "part": "seat", "axis": "y", "meters": 0.35},
+    {"id": "seat-thickness", "kind": "size", "part": "seat", "axis": "z", "meters": 0.03},
+    {"id": "stool-height", "kind": "size", "axis": "z", "meters": 0.45},
+    {"id": "four-legs", "kind": "count", "part": "leg", "count": 4},
+    {"id": "legs-under-seat", "kind": "support", "part": "seat", "by": "leg"},
+    {"id": "legs-on-ground", "kind": "support", "part": "leg", "by": null},
+    {"id": "wood-surface", "kind": "unverified", "detail": "Review the seat and legs for the requested wooden appearance."}
+  ]
+}

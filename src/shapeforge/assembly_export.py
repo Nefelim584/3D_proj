@@ -1,0 +1,503 @@
+"""Compose, render and export an assembly scene without an LLM.
+
+The scene document is the offline ``rebuild`` contract for stage A4: it stores
+the validated plan, each design's mesh and material, and the solved instance
+transforms. :func:`export_scene` builds exactly that document in Blender, so a
+saved scene reproduces the assembled object with no model calls.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from .assembly import AssemblyPlan
+from .assembly_budget import DIRECT_LIMIT, PROCEDURAL_LIMIT, check_triangle_budget
+from .blender.client import BlenderDaemonClient
+from .generative import fit_camera
+from .mesh_spec import fit_solid_to_unit_box, validate_solid_mesh
+from .part_materials import parse_part_material
+
+SCENE_SCHEMA_VERSION = 1
+ASSEMBLY_BLEND_FILENAME = "assembly.blend"
+ASSEMBLY_GLB_FILENAME = "assembly.glb"
+ASSEMBLY_RENDER_FILENAME = "assembly_render.png"
+
+DEFAULT_RENDER_SETTINGS: dict[str, Any] = {
+    "render": {
+        "engine": "CYCLES",
+        "resolution_x": 1200,
+        "resolution_y": 800,
+        "samples": 128,
+        "denoise": True,
+    },
+    "camera": {"direction": [0.35, -0.5, 0.95], "focal_length": 50.0},
+    "lighting": {"rig": "THREE_POINT", "params": {}},
+}
+
+Vec3 = tuple[float, float, float]
+
+
+class AssemblySceneError(ValueError):
+    """A scene document cannot be built or reproduced."""
+
+
+@dataclass(frozen=True, slots=True)
+class ScenePart:
+    part_id: str
+    geometry: dict[str, Any]
+    material: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class SceneInstance:
+    id: str
+    part: str
+    location: Vec3
+    rotation: Vec3
+
+
+@dataclass(frozen=True, slots=True)
+class AssemblyScene:
+    prompt: str
+    plan: AssemblyPlan
+    parts: dict[str, ScenePart]
+    instances: tuple[SceneInstance, ...]
+    bounds_min: Vec3
+    bounds_max: Vec3
+    size_m: Vec3
+    warnings: tuple[str, ...]
+    settings: dict[str, Any]
+
+    def to_document(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCENE_SCHEMA_VERSION,
+            "prompt": self.prompt,
+            "plan": self.plan.model_dump(mode="json"),
+            "parts": [
+                {
+                    "part_id": part.part_id,
+                    "geometry": dict(part.geometry),
+                    "material": dict(part.material),
+                }
+                for part in (self.parts[part.id] for part in self.plan.parts)
+            ],
+            "instances": [
+                {
+                    "id": instance.id,
+                    "part": instance.part,
+                    "location": list(instance.location),
+                    "rotation": list(instance.rotation),
+                }
+                for instance in self.instances
+            ],
+            "bounds": {"min": list(self.bounds_min), "max": list(self.bounds_max)},
+            "size_m": list(self.size_m),
+            "warnings": list(self.warnings),
+            "render_settings": self.settings,
+        }
+
+
+def build_scene_document(
+    prompt: str,
+    plan: dict[str, Any],
+    geometries: list[dict[str, Any]],
+    materials: list[dict[str, Any]],
+    composition: dict[str, Any],
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble the model-independent scene document from pipeline artifacts."""
+    geometry_by_part = {artifact["part_id"]: artifact["geometry"] for artifact in geometries}
+    material_by_part = {artifact["part_id"]: artifact["material"] for artifact in materials}
+    for part in plan["parts"]:
+        part_id = part["id"]
+        if part_id not in geometry_by_part:
+            raise AssemblySceneError(f"composition is missing geometry for part {part_id!r}")
+        if part_id not in material_by_part:
+            raise AssemblySceneError(f"composition is missing a material for part {part_id!r}")
+    rendered_settings = _merge_settings(settings)
+    document = {
+        "schema_version": SCENE_SCHEMA_VERSION,
+        "prompt": prompt,
+        "plan": plan,
+        "parts": [
+            {
+                "part_id": part["id"],
+                "geometry": geometry_by_part[part["id"]],
+                "material": material_by_part[part["id"]],
+            }
+            for part in plan["parts"]
+        ],
+        "instances": composition["instances"],
+        "bounds": composition["bounds"],
+        "size_m": composition["size_m"],
+        "warnings": composition["warnings"],
+        "render_settings": rendered_settings,
+    }
+    return parse_scene_document(document, settings).to_document()
+
+
+def parse_scene_document(
+    value: object, settings: dict[str, Any] | None = None,
+) -> AssemblyScene:
+    """Validate a saved scene document or a freshly built one."""
+    data = _object(value, "scene")
+    allowed = {
+        "schema_version", "prompt", "plan", "parts", "instances", "bounds", "size_m",
+        "warnings", "render_settings",
+    }
+    unexpected = set(data) - allowed
+    if unexpected:
+        raise AssemblySceneError(f"scene has unexpected field(s): {', '.join(sorted(unexpected))}")
+    if data.get("schema_version") != SCENE_SCHEMA_VERSION:
+        raise AssemblySceneError(f"scene schema_version must be {SCENE_SCHEMA_VERSION}")
+    prompt = data.get("prompt")
+    if not isinstance(prompt, str) or not prompt:
+        raise AssemblySceneError("scene.prompt must be a non-empty string")
+    try:
+        plan = AssemblyPlan.model_validate(data.get("plan"))
+    except Exception as exc:  # pydantic ValidationError is not imported here on purpose
+        raise AssemblySceneError(f"scene.plan is invalid: {exc}") from None
+
+    raw_parts = data.get("parts")
+    if not isinstance(raw_parts, list):
+        raise AssemblySceneError("scene.parts must be a list")
+    parts: dict[str, ScenePart] = {}
+    declared = {part.id: part for part in plan.parts}
+    for index, raw in enumerate(raw_parts):
+        part = _object(raw, f"parts[{index}]")
+        _keys(part, f"parts[{index}]", {"part_id", "geometry", "material"})
+        part_id = part["part_id"]
+        if not isinstance(part_id, str) or part_id not in declared:
+            raise AssemblySceneError(f"scene part {part_id!r} is not declared by the plan")
+        if part_id in parts:
+            raise AssemblySceneError(f"scene has two entries for part {part_id!r}")
+        geometry = _parse_geometry(part["geometry"], declared[part_id], part_id)
+        try:
+            material = parse_part_material(part["material"]).to_dict()
+        except ValueError as exc:
+            raise AssemblySceneError(f"material for part {part_id!r} is invalid: {exc}") from None
+        parts[part_id] = ScenePart(part_id, geometry, material)
+    missing = sorted(set(declared) - set(parts))
+    if missing:
+        raise AssemblySceneError(f"scene is missing part(s): {', '.join(missing)}")
+    try:
+        check_triangle_budget({part: len(entry.geometry["faces"]) for part, entry in parts.items()}, plan.instances)
+    except ValueError as exc:
+        raise AssemblySceneError(str(exc)) from exc
+
+    raw_instances = data.get("instances")
+    if not isinstance(raw_instances, list):
+        raise AssemblySceneError("scene.instances must be a list")
+    instances: dict[str, SceneInstance] = {}
+    declared_instances = {instance.id: instance.part for instance in plan.instances}
+    for index, raw in enumerate(raw_instances):
+        instance = _object(raw, f"instances[{index}]")
+        _keys(instance, f"instances[{index}]", {"id", "part", "location", "rotation"})
+        instance_id = instance["id"]
+        if not isinstance(instance_id, str) or instance_id not in declared_instances:
+            raise AssemblySceneError(f"scene instance {instance_id!r} is not declared by the plan")
+        if instance_id in instances:
+            raise AssemblySceneError(f"scene has two placements for instance {instance_id!r}")
+        if instance["part"] != declared_instances[instance_id]:
+            raise AssemblySceneError(
+                f"scene instance {instance_id!r} uses part {instance['part']!r}, "
+                f"but the plan says {declared_instances[instance_id]!r}"
+            )
+        location = _vec3(instance["location"], f"instances[{index}].location")
+        rotation = _vec3(instance["rotation"], f"instances[{index}].rotation")
+        instances[instance_id] = SceneInstance(instance_id, instance["part"], location, rotation)
+    missing = sorted(set(declared_instances) - set(instances))
+    if missing:
+        raise AssemblySceneError(f"scene is missing placement(s): {', '.join(missing)}")
+
+    bounds = _object(data.get("bounds"), "scene.bounds")
+    _keys(bounds, "scene.bounds", {"min", "max"})
+    bounds_min = _vec3(bounds["min"], "scene.bounds.min")
+    bounds_max = _vec3(bounds["max"], "scene.bounds.max")
+    size_m = _vec3(data.get("size_m"), "scene.size_m")
+    for axis in range(3):
+        if bounds_max[axis] <= bounds_min[axis] or size_m[axis] <= 0:
+            raise AssemblySceneError("scene bounds must enclose a positive volume")
+        if abs((bounds_max[axis] - bounds_min[axis]) - size_m[axis]) > 1e-6:
+            raise AssemblySceneError("scene size_m must match its bounds")
+    raw_warnings = data.get("warnings", [])
+    if not isinstance(raw_warnings, list) or not all(isinstance(item, str) for item in raw_warnings):
+        raise AssemblySceneError("scene.warnings must be a list of strings")
+
+    merged = _merge_settings(settings if settings is not None else data.get("render_settings"))
+    return AssemblyScene(
+        prompt=prompt,
+        plan=plan,
+        parts=parts,
+        instances=tuple(instances[instance.id] for instance in plan.instances),
+        bounds_min=bounds_min,
+        bounds_max=bounds_max,
+        size_m=size_m,
+        warnings=tuple(raw_warnings),
+        settings=merged,
+    )
+
+
+async def export_scene(
+    scene: AssemblyScene,
+    output_dir: str | Path,
+    blender_executable: str,
+    daemon: Any = None,
+) -> dict[str, Any]:
+    """Build the scene in Blender, render a preview and export BLEND + baked GLB."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    client = daemon or BlenderDaemonClient()
+    if client.is_running:
+        raise AssemblySceneError("refusing to clear an already-running Blender scene")
+    blend = (output_dir / ASSEMBLY_BLEND_FILENAME).resolve()
+    glb = (output_dir / ASSEMBLY_GLB_FILENAME).resolve()
+    render = (output_dir / ASSEMBLY_RENDER_FILENAME).resolve()
+
+    with TemporaryDirectory(dir=output_dir, prefix=".assembly-") as directory:
+        temporary = Path(directory)
+        blend_candidate = temporary / blend.name
+        glb_candidate = temporary / glb.name
+        render_candidate = temporary / render.name
+        settings = scene.settings
+        render_settings = dict(settings["render"])
+        render_settings["engine"] = str(render_settings["engine"]).upper()
+        camera_config = dict(settings["camera"])
+        lighting = dict(settings["lighting"])
+        try:
+            await client.start_daemon(blender_executable=blender_executable)
+            await client.call("clear_scene")
+            part_sizes = {part.id: part.size_m for part in scene.plan.parts}
+            object_names = []
+            for instance in scene.instances:
+                part = scene.parts[instance.part]
+                size = part_sizes[instance.part]
+                centered = [
+                    [vertex[0] - size[0] / 2, vertex[1] - size[1] / 2, vertex[2] - size[2] / 2]
+                    for vertex in part.geometry["vertices_m"]
+                ]
+                result = await client.call("add_custom_mesh", {
+                    "name": f"inst_{instance.id}",
+                    "vertices": centered,
+                    "faces": part.geometry["faces"],
+                    "smooth_angle": 40.0,
+                    "transform": {
+                        "location": list(instance.location),
+                        "rotation": list(instance.rotation),
+                    },
+                    "part_material": part.material,
+                })
+                object_names.append(result["object_id"])
+
+            lo, hi = scene.bounds_min, scene.bounds_max
+            await client.call("add_primitive", {
+                "type": "PLANE",
+                "name": "Ground",
+                "transform": {
+                    "location": [
+                        (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2] - 0.001,
+                    ],
+                    "scale": [
+                        max(hi[0] - lo[0], 1.0) / 2 + 1.0,
+                        max(hi[1] - lo[1], 1.0) / 2 + 1.0,
+                        1.0,
+                    ],
+                },
+            })
+
+            aspect = (
+                _positive(render_settings.get("resolution_x", 1200), "resolution_x")
+                / _positive(render_settings.get("resolution_y", 800), "resolution_y")
+            )
+            camera = _camera(scene, camera_config, aspect)
+            await client.call("set_camera", {
+                "type": "PERSP",
+                "params": {
+                    "location": list(camera["location"]),
+                    "rotation": list(camera["rotation"]),
+                    "focal_length": camera["focal_length"],
+                },
+            })
+            await client.call("set_lighting", lighting)
+            await client.call("render", {
+                "output_path": str(render_candidate), "settings": render_settings,
+            })
+            if not render_candidate.is_file() or render_candidate.stat().st_size == 0:
+                raise AssemblySceneError("Blender reported success but did not write the preview")
+            await client.call("export", {"path": str(blend_candidate), "format": "BLEND"})
+            if not blend_candidate.is_file() or blend_candidate.stat().st_size == 0:
+                raise AssemblySceneError("Blender reported success but did not write the .blend")
+            await client.call(
+                "export_part_materials_glb",
+                {"path": str(glb_candidate), "objects": object_names},
+            )
+            if not glb_candidate.is_file() or glb_candidate.stat().st_size == 0:
+                raise AssemblySceneError("Blender reported success but did not write the .glb")
+        finally:
+            await client.stop_daemon()
+        blend_candidate.replace(blend)
+        glb_candidate.replace(glb)
+        render_candidate.replace(render)
+
+    return {
+        "blend": str(blend),
+        "glb": str(glb),
+        "render": str(render),
+        "camera": camera,
+        "lighting": lighting,
+        "render_settings": render_settings,
+        "objects": object_names,
+    }
+
+
+# --- document helpers ------------------------------------------------------
+
+
+def _merge_settings(value: object) -> dict[str, Any]:
+    raw = _object(value, "render_settings") if value is not None else {}
+    unexpected = set(raw) - {"render", "camera", "lighting"}
+    if unexpected:
+        raise AssemblySceneError(f"render_settings has unexpected field(s): {', '.join(sorted(unexpected))}")
+    render = {**DEFAULT_RENDER_SETTINGS["render"], **_object(raw.get("render", {}), "render_settings.render")}
+    camera = {**DEFAULT_RENDER_SETTINGS["camera"], **_object(raw.get("camera", {}), "render_settings.camera")}
+    lighting = {
+        **DEFAULT_RENDER_SETTINGS["lighting"],
+        **_object(raw.get("lighting", {}), "render_settings.lighting"),
+    }
+    _keys(render, "render_settings.render",
+          {"engine", "resolution_x", "resolution_y", "samples", "denoise"})
+    camera_keys = {"direction", "focal_length"} | ({"location", "rotation"} & set(camera))
+    _keys(camera, "render_settings.camera", camera_keys)
+    if ("location" in camera) != ("rotation" in camera):
+        raise AssemblySceneError("camera must have both location and rotation or neither")
+    _keys(lighting, "render_settings.lighting", {"rig", "params"})
+    _positive(render["resolution_x"], "render.resolution_x")
+    _positive(render["resolution_y"], "render.resolution_y")
+    samples = render["samples"]
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 1:
+        raise AssemblySceneError("render.samples must be an integer of at least 1")
+    if not isinstance(render["engine"], str) or not render["engine"]:
+        raise AssemblySceneError("render.engine must be a non-empty string")
+    if not isinstance(render["denoise"], bool):
+        raise AssemblySceneError("render.denoise must be true or false")
+    focal = _positive(camera.get("focal_length", 50.0), "camera.focal_length")
+    if "direction" in camera:
+        _vec3(camera["direction"], "camera.direction")
+    for key in ("location", "rotation"):
+        if key in camera:
+            _vec3(camera[key], f"camera.{key}")
+    if not isinstance(lighting.get("rig"), str) or not lighting["rig"]:
+        raise AssemblySceneError("lighting.rig must be a non-empty string")
+    _object(lighting.get("params", {}), "lighting.params")
+    camera["focal_length"] = focal
+    return {"render": render, "camera": camera, "lighting": lighting}
+
+
+def _camera(scene: AssemblyScene, config: dict[str, Any], aspect: float) -> dict[str, Any]:
+    focal = _positive(config.get("focal_length", 50.0), "camera.focal_length")
+    if "location" in config and "rotation" in config:
+        location = _vec3(config["location"], "camera.location")
+        rotation = _vec3(config["rotation"], "camera.rotation")
+    else:
+        direction = _vec3(config.get("direction", DEFAULT_RENDER_SETTINGS["camera"]["direction"]),
+                          "camera.direction")
+        if direction == (0.0, 0.0, 0.0):
+            raise AssemblySceneError("camera.direction must not be zero")
+        location, rotation = fit_camera(
+            (scene.bounds_min, scene.bounds_max), direction=direction,
+            focal_length=focal, aspect=aspect,
+        )
+    return {"location": list(location), "rotation": list(rotation), "focal_length": focal}
+
+
+def _parse_geometry(value: object, part: Any, part_id: str) -> dict[str, Any]:
+    geometry = _object(value, f"geometry for part {part_id!r}")
+    allowed = {"method", "vertices_m", "faces", "operations"}
+    unexpected = set(geometry) - allowed
+    if unexpected:
+        raise AssemblySceneError(f"geometry for {part_id!r} has unexpected field(s): {', '.join(sorted(unexpected))}")
+    method = geometry.get("method", "mesh")
+    if method not in ("mesh", "procedural"):
+        raise AssemblySceneError(f"geometry for {part_id!r} has an unknown method")
+    max_vertices, max_triangles = PROCEDURAL_LIMIT if method == "procedural" else DIRECT_LIMIT
+    vertices = geometry.get("vertices_m")
+    faces = geometry.get("faces")
+    if not isinstance(vertices, list) or not isinstance(faces, list) or not vertices:
+        raise AssemblySceneError(f"geometry for part {part_id!r} needs vertices_m and faces lists")
+    if len(vertices) > max_vertices or len(faces) > max_triangles:
+        raise AssemblySceneError(
+            f"geometry for {part_id!r} exceeds {max_vertices} vertices / {max_triangles} triangles"
+        )
+    extents = []
+    for axis, name in enumerate(("X", "Y", "Z")):
+        coordinates = [vertex[axis] for vertex in vertices if isinstance(vertex, list) and len(vertex) == 3]
+        if len(coordinates) != len(vertices):
+            raise AssemblySceneError(f"geometry for part {part_id!r} has a malformed vertex")
+        if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                   and math.isfinite(value) for value in coordinates):
+            raise AssemblySceneError(f"geometry for part {part_id!r} has a non-finite coordinate")
+        extents.append(max(coordinates) - min(coordinates))
+        if abs(extents[-1] - part.size_m[axis]) > 1e-6:
+            raise AssemblySceneError(
+                f"geometry for part {part_id!r} spans {extents[-1]:.6f}m on {name}, "
+                f"but the plan declares {part.size_m[axis]:.6f}m"
+            )
+    try:
+        normalized, fitted_faces = fit_solid_to_unit_box(
+            vertices, faces, max_vertices=max_vertices, max_triangles=max_triangles,
+        )
+        validate_solid_mesh(normalized, fitted_faces, max_vertices=max_vertices, max_triangles=max_triangles)
+    except ValueError as exc:
+        raise AssemblySceneError(f"geometry for part {part_id!r} is invalid: {exc}") from None
+    cleaned: dict[str, Any] = {"vertices_m": vertices, "faces": faces}
+    if "method" in geometry:
+        cleaned["method"] = method
+    if "operations" in geometry:
+        if not isinstance(geometry["operations"], list):
+            raise AssemblySceneError(f"geometry for part {part_id!r} operations must be a list")
+        cleaned["operations"] = geometry["operations"]
+    return cleaned
+
+
+# --- strict helpers --------------------------------------------------------
+
+
+def _object(value: object, what: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise AssemblySceneError(f"{what} must be an object")
+    return value
+
+
+def _keys(data: dict[str, Any], what: str, expected: set[str]) -> None:
+    missing = expected - set(data)
+    if missing:
+        raise AssemblySceneError(f"{what} is missing field(s): {', '.join(sorted(missing))}")
+    unexpected = set(data) - expected
+    if unexpected:
+        raise AssemblySceneError(f"{what} has unexpected field(s): {', '.join(sorted(unexpected))}")
+
+
+def _vec3(value: object, what: str) -> Vec3:
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise AssemblySceneError(f"{what} must be a three-number list")
+    result = []
+    for component in value:
+        if isinstance(component, bool) or not isinstance(component, (int, float)):
+            raise AssemblySceneError(f"{what} must contain only numbers")
+        if not math.isfinite(component):
+            raise AssemblySceneError(f"{what} must be finite")
+        result.append(float(component))
+    return (result[0], result[1], result[2])
+
+
+def _positive(value: object, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise AssemblySceneError(f"{what} must be a positive number")
+    result = float(value)
+    if result <= 0:
+        raise AssemblySceneError(f"{what} must be a positive number")
+    return result

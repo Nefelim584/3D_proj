@@ -2743,7 +2743,11 @@ def fit_camera(
     lo, hi = bounds
     center = ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2)
     size_x, size_y, size_z = hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]
-    radius = max(0.5, 0.5 * math.sqrt(size_x ** 2 + size_y ** 2 + size_z ** 2))
+    # The bounding sphere, never a fixed floor: a small object must still fill
+    # the frame, and existing room-scene calls keep their previous framing.
+    radius = 0.5 * math.sqrt(size_x ** 2 + size_y ** 2 + size_z ** 2)
+    if radius <= 0.0:
+        radius = 0.01
     sensor_width = 36.0
     sensor_height = sensor_width / max(aspect, 1e-6)
     vertical_fov = 2 * math.atan(sensor_height / (2 * focal_length))
