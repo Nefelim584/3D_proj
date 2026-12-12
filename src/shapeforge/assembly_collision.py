@@ -5,26 +5,52 @@ part box, so a design-local point is ``vertex - size / 2``. An instance is
 placed with an affine rigid transform, ``matrix @ local + center``, where
 ``center`` is the planned box center.
 
-Bounding boxes reject most instance pairs cheaply. Candidate pairs are then
-intersected as closed solids by Manifold3D, because only the actual enclosed
-volume proves a collision: touching faces, edges or points produce an empty
-intersection, while containment, coincident copies, rotated overlaps and
-concave overlaps produce a positive volume.
+Bounding boxes reject most instance pairs cheaply, in this process. Candidate
+pairs are then intersected as closed solids by Manifold3D, because only the
+actual enclosed volume proves a collision: touching faces, edges or points
+produce an empty intersection, while containment, coincident copies, rotated
+overlaps and concave overlaps produce a positive volume.
 
-Meshes are converted with :class:`manifold3d.Mesh64` for full precision. Solid
-construction is lazy: bounds only need the transformed vertices, and kernel
-work is reserved for the candidate pairs that survive broad phase.
+The Boolean kernel is a native library that can abort the whole process on
+malformed input, hang, or allocate without bound. It therefore never runs
+here: one short-lived, resource-limited worker process per call evaluates every
+candidate pair, and only strictly bounded JSON crosses the boundary. A call
+with no candidate pairs does not start a worker at all. Any worker failure,
+crash, timeout or malformed reply fails closed as :class:`MeshCollisionError`;
+an absent verdict is never read as "no collision".
+
+Meshes are sent as full-precision ``float64`` so the worker reproduces the
+previous in-process kernel results exactly. Solid construction stays lazy
+there: bounds only need the transformed vertices, and kernel work is reserved
+for the candidate pairs that survive broad phase.
 """
 
 from __future__ import annotations
 
-import math
+import os
+import shutil
+import subprocess
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import combinations
+from pathlib import Path
 from typing import Any
 
-import manifold3d
 import numpy as np
+
+from .assembly_collision_ipc import (
+    DEADLINE_SECONDS,
+    MAX_RESULT_BYTES,
+    MAX_STDERR_BYTES,
+    PROTOCOL_VERSION,
+    CollisionProtocolError,
+    WorkerFailure,
+    WorkerResult,
+    dumps_bounded,
+    parse_result,
+)
+from .assembly_collision_sandbox import isolation_profile, log_isolation, worker_command
 
 __all__ = [
     "Mat3",
@@ -42,6 +68,10 @@ Mat3 = tuple[Vec3, Vec3, Vec3]
 # part and for a meter-sized one; an absolute floor would let a coincident pair
 # of two tiny solids pass as mere contact.
 _CONTACT_VOLUME_FRACTION = 1e-9
+
+_WORKER_PATH = Path(__file__).with_name("assembly_collision_worker.py")
+_WORKER_DEADLINE_SECONDS = DEADLINE_SECONDS
+_WORKSPACE_PREFIX = "shapeforge-collision-"
 
 
 class MeshCollisionError(ValueError):
@@ -89,8 +119,8 @@ def mesh_bounds_and_overlaps(
 
     ``sizes`` holds each design's planned box size in meters and ``geometries``
     the generated mesh for every design ID. Every pose is transformed into
-    world space; bounding boxes select candidates, and only a verified positive
-    Boolean intersection is reported as a collision.
+    world space here; bounding boxes select candidates, and only a worker's
+    verified positive Boolean intersection is reported as a collision.
     """
     if not poses:
         raise MeshCollisionError("assembly has no placed instances")
@@ -103,15 +133,26 @@ def mesh_bounds_and_overlaps(
         if design is None:
             design = _design(pose.part, sizes, geometries)
             designs[pose.part] = design
-        matrix = np.asarray(pose.matrix)
-        affines[instance_id] = np.column_stack((matrix, np.asarray(pose.center)))
-        world = design.vertices @ matrix.T + np.asarray(pose.center)
+        matrix = np.asarray(pose.matrix, dtype=np.float64)
+        center = np.asarray(pose.center, dtype=np.float64)
+        if matrix.shape != (3, 3) or center.shape != (3,):
+            raise MeshCollisionError(f"instance {instance_id!r} has a malformed placement")
+        if not (np.isfinite(matrix).all() and np.isfinite(center).all()):
+            raise MeshCollisionError(f"instance {instance_id!r} has a non-finite placement")
+        affines[instance_id] = np.column_stack((matrix, center))
+        world = design.vertices @ matrix.T + center
         bounds[instance_id] = (
             (float(world[:, 0].min()), float(world[:, 1].min()), float(world[:, 2].min())),
             (float(world[:, 0].max()), float(world[:, 1].max()), float(world[:, 2].max())),
         )
 
-    _check_overlaps(poses, designs, affines, bounds)
+    pairs = [
+        (first, second)
+        for first, second in combinations(poses, 2)
+        if _boxes_overlap(bounds[first], bounds[second])
+    ]
+    if pairs:
+        _check_overlaps(poses, designs, affines, bounds, pairs)
 
     lows = [box[0] for box in bounds.values()]
     highs = [box[1] for box in bounds.values()]
@@ -141,65 +182,205 @@ def _check_overlaps(
     designs: Mapping[str, _Design],
     affines: Mapping[str, np.ndarray],
     bounds: Mapping[str, tuple[Vec3, Vec3]],
+    pairs: list[tuple[str, str]],
 ) -> None:
-    solids: dict[str, manifold3d.Manifold] = {}
-    volumes: dict[str, float] = {}
-    instance_solids: dict[str, manifold3d.Manifold] = {}
+    """Send every candidate pair to one bounded worker and map its verdict."""
+    used = {name for pair in pairs for name in pair}
+    parts = sorted({poses[instance].part for instance in used})
+    request = {
+        "version": PROTOCOL_VERSION,
+        "contact_fraction": _CONTACT_VOLUME_FRACTION,
+        "designs": [
+            {
+                "part": part,
+                "vertices": designs[part].vertices.tolist(),
+                "faces": designs[part].faces.tolist(),
+            }
+            for part in parts
+        ],
+        "instances": [
+            {
+                "instance": instance,
+                "part": poses[instance].part,
+                "affine": affines[instance].tolist(),
+            }
+            for instance in sorted(used)
+        ],
+        "pairs": [list(pair) for pair in pairs],
+    }
+    try:
+        payload = dumps_bounded(request)
+    except CollisionProtocolError as exc:
+        raise MeshCollisionError(f"collision request is not bounded: {exc}") from exc
+    result = _run_worker(payload)
+    _apply_result(result, bounds)
 
-    def design_solid(part: str) -> manifold3d.Manifold:
-        cached = solids.get(part)
-        if cached is not None:
-            return cached
-        design = designs[part]
+
+def _apply_result(result: WorkerResult, bounds: Mapping[str, tuple[Vec3, Vec3]]) -> None:
+    failure = result.failure
+    if failure is not None:
+        raise _failure_error(failure)
+    violation = result.violation
+    if violation is None:
+        return
+    limit = _CONTACT_VOLUME_FRACTION * min(violation.first_volume, violation.second_volume)
+    if violation.volume <= limit:
+        # The threshold is contractual: a worker may only report a real overlap.
+        raise MeshCollisionError(
+            "collision worker reported an intersection below the contact threshold for "
+            f"{violation.first!r} and {violation.second!r}"
+        )
+    raise MeshInterpenetration(violation.first, violation.second, violation.volume, bounds)
+
+
+def _failure_error(failure: WorkerFailure) -> MeshCollisionError:
+    kind, first, second, detail = failure.code, failure.first, failure.second, failure.detail
+    if kind == "design":
+        return MeshCollisionError(f"geometry for part {first!r} is not a closed, oriented solid: {detail}")
+    if kind == "volume":
+        return MeshCollisionError(
+            f"geometry for part {first!r} must be an outward-oriented solid with positive volume"
+        )
+    if kind == "place":
+        return MeshCollisionError(f"cannot place the mesh for instance {first!r}: {detail}")
+    if kind == "intersect":
+        return MeshCollisionError(
+            f"cannot test instances {first!r} and {second!r} for interpenetration: {detail}"
+        )
+    if kind == "nonfinite":
+        return MeshCollisionError(f"intersection of instances {first!r} and {second!r} is not finite")
+    if kind == "request":
+        return MeshCollisionError(f"collision worker rejected its request: {detail}")
+    if kind == "result":
+        return MeshCollisionError(f"collision worker could not report a result: {detail}")
+    return MeshCollisionError(f"collision worker failed with code {kind!r}")
+
+
+def _run_worker(payload: bytes) -> WorkerResult:
+    """Run the isolated worker with a hard deadline and always clean up."""
+    workspace = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX))
+    try:
+        profile = isolation_profile(workspace)
+        log_isolation(profile)
+        stdout_path = workspace / "result.json"
+        stderr_path = workspace / "stderr.log"
         try:
-            solid = manifold3d.Manifold(manifold3d.Mesh64(design.vertices, design.faces))
-            volume = solid.volume()
-        except manifold3d.ManifoldError as exc:
-            raise MeshCollisionError(
-                f"geometry for part {part!r} is not a closed, oriented solid: {exc}"
-            ) from exc
-        if not math.isfinite(volume) or volume <= 0.0:
-            raise MeshCollisionError(
-                f"geometry for part {part!r} must be an outward-oriented solid with positive volume"
-            )
-        solids[part] = solid
-        volumes[part] = volume
-        return solid
-
-    def instance_solid(instance_id: str) -> manifold3d.Manifold:
-        cached = instance_solids.get(instance_id)
-        if cached is not None:
-            return cached
-        try:
-            solid = design_solid(poses[instance_id].part).transform(affines[instance_id])
-        except manifold3d.ManifoldError as exc:
-            raise MeshCollisionError(
-                f"cannot place the mesh for instance {instance_id!r}: {exc}"
-            ) from exc
-        instance_solids[instance_id] = solid
-        return solid
-
-    instance_ids = list(poses)
-    for first_index, first in enumerate(instance_ids):
-        for second in instance_ids[first_index + 1:]:
-            if not _boxes_overlap(bounds[first], bounds[second]):
-                continue
+            command = worker_command(profile, workspace)
+        except (OSError, RuntimeError) as exc:
+            raise MeshCollisionError(f"cannot prepare the collision worker: {exc}") from exc
+        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
             try:
-                intersection = instance_solid(first) ^ instance_solid(second)
-                if intersection.is_empty():
-                    continue
-                volume = intersection.volume()
-            except manifold3d.ManifoldError as exc:
-                raise MeshCollisionError(
-                    f"cannot test instances {first!r} and {second!r} for interpenetration: {exc}"
-                ) from exc
-            if not math.isfinite(volume):
-                raise MeshCollisionError(
-                    f"intersection of instances {first!r} and {second!r} is not finite"
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=stdout,
+                    stderr=stderr,
+                    cwd=workspace,
+                    env=_worker_env(workspace),
+                    start_new_session=os.name == "posix",
                 )
-            limit = _CONTACT_VOLUME_FRACTION * min(volumes[poses[first].part], volumes[poses[second].part])
-            if volume > limit:
-                raise MeshInterpenetration(first, second, volume, bounds)
+            except OSError as exc:
+                raise MeshCollisionError(f"cannot start the collision worker: {exc}") from exc
+            timed_out = _communicate(process, payload)
+        stderr_text = _tail(stderr_path)
+        if timed_out:
+            raise MeshCollisionError(
+                f"collision check did not finish within {_WORKER_DEADLINE_SECONDS:g}s; "
+                "the worker was killed"
+            )
+        data = _read_bounded(stdout_path)
+        if data is None:
+            raise MeshCollisionError(
+                "collision worker wrote an oversized result" + (f": {stderr_text}" if stderr_text else "")
+            )
+        if not data:
+            raise MeshCollisionError(
+                f"collision worker exited with code {process.returncode} and no result"
+                + (f": {stderr_text}" if stderr_text else "")
+            )
+        try:
+            result = parse_result(_decode(data))
+        except CollisionProtocolError as exc:
+            raise MeshCollisionError(f"collision worker returned an invalid result: {exc}") from exc
+        if process.returncode != 0 and result.failure is None:
+            raise MeshCollisionError(
+                f"collision worker exited with code {process.returncode} after reporting a verdict"
+            )
+        return result
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+def _worker_env(workspace: Path) -> dict[str, str]:
+    """Pass no user secrets or ambient paths into the worker."""
+    env = {
+        key: os.environ[key]
+        for key in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR")
+        if os.environ.get(key)
+    }
+    env["HOME"] = str(workspace)
+    env["TMPDIR"] = str(workspace)
+    if os.name == "nt":  # pragma: no cover - Windows uses TEMP/TMP
+        env["TEMP"] = str(workspace)
+        env["TMP"] = str(workspace)
+    return env
+
+
+def _communicate(process: subprocess.Popen[bytes], payload: bytes) -> bool:
+    """Feed the request and wait, killing the worker at the hard deadline."""
+    try:
+        process.communicate(payload, timeout=_WORKER_DEADLINE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _terminate(process)
+        return True
+    return False
+
+
+def _terminate(process: subprocess.Popen[bytes]) -> None:
+    """Kill the worker's process group, then reap it."""
+    if process.poll() is None:
+        try:
+            if os.name == "posix":
+                os.killpg(os.getpgid(process.pid), 9)
+            else:  # pragma: no cover - Windows
+                process.kill()
+        except (OSError, ProcessLookupError, PermissionError):
+            pass
+    try:
+        process.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, ValueError):  # pragma: no cover - reaped defensively
+        try:
+            process.kill()
+        finally:
+            process.wait(timeout=5)
+
+
+def _read_bounded(path: Path) -> bytes | None:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_RESULT_BYTES + 1)
+    except OSError:
+        return b""
+    return None if len(data) > MAX_RESULT_BYTES else data
+
+
+def _tail(path: Path) -> str:
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_STDERR_BYTES)
+    except OSError:
+        return ""
+    text = "".join(
+        character if character.isprintable() or character in "\n\t" else " "
+        for character in data.decode("utf-8", errors="replace")
+    )
+    return " ".join(text.split())
+
+
+def _decode(data: bytes) -> object:
+    from .assembly_collision_ipc import loads_bounded
+
+    return loads_bounded(data, limit=MAX_RESULT_BYTES)
 
 
 def _boxes_overlap(first: tuple[Vec3, Vec3], second: tuple[Vec3, Vec3]) -> bool:
