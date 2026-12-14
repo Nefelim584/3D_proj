@@ -25,13 +25,17 @@ try:
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 except (ImportError, ValueError):
     pass
-from shapeforge.sdf_field import Domain, Node, extract, validate_surface
+from shapeforge.sdf_field import Domain, Node, extract, touches_domain, validate_surface
 request = json.load(sys.stdin)
 try:
     domain = Domain(low=tuple(request["low"]), high=tuple(request["high"]),
                     cell_m=request["cell_m"], iso=request.get("iso", 0.0))
-    mesh = extract(domain, Node.model_validate(request["tree"]).compile(), max_bytes=request["max_bytes"])
+    field = Node.model_validate(request["tree"]).compile()
+    if clipped := touches_domain(domain, field):
+        raise ValueError(clipped)
+    mesh = extract(domain, field, max_bytes=request["max_bytes"])
     report = validate_surface(mesh)
+    report["sampling"] = mesh.report
     sys.stdout.write(json.dumps({{"ok": True, "vertices": mesh.vertices, "faces": mesh.faces,
                                  "report": report}}))
 except BaseException as exc:

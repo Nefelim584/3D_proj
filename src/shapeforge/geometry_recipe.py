@@ -50,14 +50,7 @@ from .profile2d import Profile2D, SampledProfile, sample_profile
 from .quality_profile import MAX_ARRAY_ELEMENTS, active_profile
 from .recipe_types import RecipeModel
 from .sculpt_mesh import Sculpt, apply_brushes, remesh
-from .sdf_field import (
-    Domain,
-    check_domain,
-    extract,
-    node_count,
-    touches_domain,
-    validate_surface,
-)
+from .sdf_field import Domain, check_domain, node_count
 from .sdf_field import Node as FieldNode
 from .section_mesh import AdvancedLoft, Grid, SectionPlan, Sweep, build_sections, check_strip, plan_loft, plan_sweep
 from .tessellation import TessellationPolicy
@@ -690,13 +683,20 @@ def _make_field(inst: Instruction, values: dict[str, Any]) -> Mesh:
     params = inst.node.params
     assert isinstance(params, FieldBody)
     domain = params.domain()
-    field = params.tree.compile()
-    if clipped := touches_domain(domain, field):
-        raise ValueError(clipped)
-    mesh = extract(domain, field, max_bytes=params.max_bytes)
-    if not mesh.vertices or not mesh.faces:
+    # Sampling is the heavy, memory-hungry step: it runs in its own limited
+    # process so a bad field cannot take the recipe or Blender down with it.
+    from .sdf_worker import evaluate
+
+    reply = evaluate(params.tree, domain, max_bytes=params.max_bytes)
+    if not reply.get("ok"):
+        raise ValueError(str(reply.get("error", "field evaluation failed")))
+    vertices: list[tuple[float, float, float]] = [
+        (float(p[0]), float(p[1]), float(p[2])) for p in reply["vertices"]]
+    faces: list[tuple[int, int, int]] = [
+        (int(f[0]), int(f[1]), int(f[2])) for f in reply["faces"]]
+    if not vertices or not faces:
         raise ValueError("field produced no surface")
-    validate_surface(mesh)
+    mesh = Mesh(vertices, faces, ["wall:outer"] * len(faces))
     return Mesh(mesh.vertices, mesh.faces, ["wall:outer"] * len(mesh.faces))
 
 

@@ -348,3 +348,56 @@ def test_field_evaluation_runs_isolated_and_reports_failures():
     # A timeout is reported too.
     slow = evaluate(tree, domain, max_bytes=1 << 28, timeout=0.01)
     assert slow["ok"] is False and "exceeded" in slow["error"]
+
+
+# ─── Selective refinement must equal the dense pass on a reference mesh ─────
+
+
+def test_selective_refinement_matches_the_dense_pass_cell_for_cell():
+    field = sphere().compile()
+    dense = extract(domain(.004), field, coarse=1)
+    adaptive = extract(domain(.004), field)
+    # Same lattice, same cells visited at full resolution: the triangles agree.
+    assert len(adaptive.faces) == len(dense.faces)
+    assert adaptive.vertices == dense.vertices
+    assert adaptive.faces == dense.faces
+    # The saving is real work avoided, not a coarser surface.
+    assert adaptive.report["visited_cells"] < adaptive.report["total_cells"]
+    assert dense.report["visited_cells"] == dense.report["total_cells"]
+    assert validate_surface(adaptive)["volume_m3"] == pytest.approx(
+        validate_surface(dense)["volume_m3"], rel=1e-12)
+
+
+def test_selective_refinement_agrees_with_the_existing_marching_cubes():
+    from shapeforge.marching_cubes import adaptive_marching_cubes
+
+    field = sphere().compile()
+    ours = extract(Domain(low=(-.06, -.06, -.06), high=(.06, .06, .06), cell_m=.004), field)
+    # The project's older extractor on the same sphere, a comparable resolution.
+    reference = adaptive_marching_cubes(field, (-.06, -.06, -.06), (.06, .06, .06),
+                                        resolution=28, adaptive=False, compute_normals=False)
+    def closed(mesh):
+        counts: dict[tuple[int, int], int] = {}
+        for face in mesh.faces:
+            for a, b in zip(face, face[1:] + face[:1], strict=True):
+                key = (min(a, b), max(a, b))
+                counts[key] = counts.get(key, 0) + 1
+        return all(n == 2 for n in counts.values())
+
+    assert closed(ours) and closed(reference)
+    # Both approximate the same analytic surface; the radii must agree closely.
+    def mean_radius(mesh):
+        radii = [math.dist(p, (0., 0., 0.)) for p in mesh.vertices]
+        return sum(radii) / len(radii)
+
+    assert mean_radius(ours) == pytest.approx(mean_radius(reference), rel=.01)
+
+
+def test_the_recipe_field_runs_out_of_process():
+    import inspect
+
+    from shapeforge import geometry_recipe
+
+    source = inspect.getsource(geometry_recipe._make_field)
+    assert "sdf_worker" in source and "evaluate(" in source
+    assert "extract(" not in source

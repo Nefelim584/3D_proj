@@ -99,6 +99,27 @@ class SurfaceIntent(_AssemblyModel):
     visible_pattern: StrictBool
 
 
+class SoftIntent(_AssemblyModel):
+    """Which soft-body path a part takes, in the terms the solver accepts."""
+
+    kind: Literal["drape", "cushion"]
+    sim_edge_m: float = Field(gt=0, le=0.5)
+    render_edge_m: float = Field(gt=0, le=0.25)
+    hem_m: float = Field(default=0.0, ge=0, le=0.05)
+    fold_frequency_m: float | None = Field(default=None, gt=0, le=2.0)
+    attachments: Annotated[tuple[tuple[int, int], ...], Field(max_length=4)] = ()
+    colliders: Annotated[tuple[Identifier, ...], Field(max_length=8)] = ()
+
+    @model_validator(mode="after")
+    def _shape(self) -> SoftIntent:
+        if self.render_edge_m >= self.sim_edge_m:
+            raise ValueError("render_edge_m must be finer than sim_edge_m")
+        for low, high in self.attachments:
+            if not 0 <= low < high:
+                raise ValueError("soft attachments must be [low, high) with low < high")
+        return self
+
+
 class DetailIntent(_AssemblyModel):
     """What to refine, before the primary mesh supplies the working region."""
 
@@ -120,6 +141,9 @@ class _PartLayout(_AssemblyModel):
     front: SignedAxis
     surface: SurfaceIntent | None = None
     detail: Annotated[tuple[DetailIntent, ...], Field(max_length=8)] = ()
+    #: Only a part that is fabric or upholstery asks for a simulation. A rigid
+    #: part leaves this empty and never pays for cloth, colliders or a bake.
+    soft: SoftIntent | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unspecified_surface(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -128,6 +152,8 @@ class _PartLayout(_AssemblyModel):
             data.pop("surface", None)
         if not self.detail:
             data.pop("detail", None)
+        if self.soft is None:
+            data.pop("soft", None)
         return data
 
     @model_validator(mode="after")

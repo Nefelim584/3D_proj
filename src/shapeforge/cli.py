@@ -934,6 +934,7 @@ def _build_assembly_report(
     geometry = stage != "plan"
     plan: dict[str, Any] = {}
     designs: dict[str, dict[str, Any]] = {}
+    rank: dict[str, int] = {}
     materials = []
     composition: dict[str, Any] = {}
     if execution is not None:
@@ -946,9 +947,18 @@ def _build_assembly_report(
                 composition = artifact
             elif "part_id" in artifact and "instance" not in artifact:
                 key = artifact["part_id"]
-                if "ledger" in artifact or key not in designs:
-                    designs[key] = ({"part_id": key, "geometry": artifact["geometry"]}
-                                    if "ledger" in artifact else artifact)
+                geometry = artifact.get("geometry")
+                if geometry is None:
+                    # A design record without a mesh is a brief, not a built part;
+                    # it must not displace one that was actually produced.
+                    designs.setdefault(key, artifact)
+                    rank.setdefault(key, -1)
+                    continue
+                score = (2 if "soft" in geometry else
+                         1 if "ledger" in artifact or "details" in geometry else 0)
+                if key not in designs or score >= rank.get(key, -1):
+                    designs[key] = artifact
+                    rank[key] = score
     report: dict[str, Any] = {
         "status": "ok",
         "session_id": execution.session_id if execution else None,
@@ -964,7 +974,7 @@ def _build_assembly_report(
     }
     if "assembly_planning" in metadata:
         report["planning"] = metadata["assembly_planning"]
-    for section in ("primary_acceptance", "details"):
+    for section in ("primary_acceptance", "details", "soft"):
         if section in metadata:
             report[section] = metadata[section]
     if geometry:

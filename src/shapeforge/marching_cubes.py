@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -42,6 +42,12 @@ class MeshData:
     faces: list[tuple[int, int, int]]
     normals: list[tuple[float, float, float]] | None = None
     uvs: list[tuple[float, float]] | None = None
+    #: Sampling statistics of the extractor that produced this mesh.
+    report: dict[str, object] = field(default_factory=dict)
+
+    def with_report(self, report: dict[str, object]) -> MeshData:
+        self.report = report
+        return self
 
 
 # Standard cube corner and edge ordering. Corners are indexed 0..7:

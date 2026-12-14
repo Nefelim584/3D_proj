@@ -6,7 +6,7 @@ from copy import deepcopy
 
 import pytest
 
-from shapeforge.assembly import PartSpec
+from shapeforge.assembly import AssemblyDraft, PartSpec
 from shapeforge.assembly_agent import generate_assembly_material
 from shapeforge.assembly_export import AssemblySceneError, build_scene_document, parse_scene_document
 from shapeforge.assembly_scene_file import pack_scene, unpack_scene
@@ -16,6 +16,7 @@ from shapeforge.generative import GenerativeError
 from shapeforge.geometry_recipe import build_recipe
 from shapeforge.orchestrator import Orchestrator
 from shapeforge.session import SessionStore
+from shapeforge.soft_body import Physics, SoftSpec
 from shapeforge.types import PipelineBranch
 from tests.test_assembly_compose import DRAFT, ComposeModel, _document
 from tests.test_assembly_recipe_scene import _plate_recipe
@@ -33,9 +34,13 @@ def tool(x=.1, y=.05, *, count=1, width=.01, depth=.004, length=.04):
 
 
 class Model(ComposeModel):
-    def __init__(self, features, tools, purpose='panel on top'):
+    def __init__(self, features, tools, purpose='panel on top', soft=None):
         draft = deepcopy(DRAFT)
         draft['parts'][1].update(detail=features, purpose=purpose)
+        if soft is not None:
+            draft['parts'][1]['soft'] = soft
+        elif 'soft' in draft['parts'][1]:
+            del draft['parts'][1]['soft']
         super().__init__(draft=draft)
         self.tools = tools
         self.views = []
@@ -195,3 +200,88 @@ def test_pad_measures_actual_area_inside_a_recess(tmp_path):
     report = run(tmp_path, model)
     assert report['status'] == 'ok', report.get('error')
     assert report['details']['panel']['measurements']['detail_area:boss'] == pytest.approx(.0002)
+
+
+# ─── Soft body reaches the DAG, the export and the report ───────────────────
+
+
+def _soft_plan(soft=True):
+    draft = deepcopy(DRAFT)
+    panel = draft['parts'][1]
+    panel['purpose'] = 'loose fabric cover'
+    if soft:
+        panel['soft'] = {'kind': 'drape', 'sim_edge_m': .1, 'render_edge_m': .05, 'hem_m': .001}
+    return AssemblyDraft.model_validate(draft).to_plan(), draft
+
+
+def test_a_soft_part_gets_a_simulated_render_mesh_in_the_report(monkeypatch, tmp_path):
+    import json
+
+    from shapeforge.assembly_export import build_scene_document, parse_scene_document
+
+    seen = []
+
+    def fake_isolated(blender, payload, *, deadline=None):
+        """Stands in for the isolated Blender process, which needs a real binary.
+
+        Synchronous on purpose: ``run`` dispatches it through ``asyncio.to_thread``.
+        """
+        import shapeforge.soft_body as soft
+
+        seen.append(blender)
+        spec_ = SoftSpec.model_validate({k: v for k, v in payload['spec'].items() if k != 'cells'})
+        sx, sy, _ = spec_.sim_mesh_size()
+        # A cover lies lowest where it is pinned and rises to its rim, so the
+        # sheet is a bowl with its minimum at the centre. The plan's bottom
+        # anchor is at the middle of the underside, and that is exactly where
+        # the finished shell must touch z=0 after being fitted to the envelope.
+        sheet = tuple((i * spec_.bounds_m[0] / sx, j * spec_.bounds_m[1] / sy,
+                       spec_.thickness_m + 2 * spec_.bounds_m[2]
+                       * ((i / sx - .5) ** 2 + (j / sy - .5) ** 2))
+                      for j in range(sy + 1) for i in range(sx + 1))
+        return {"frames": [[list(p) for p in sheet] for _ in range(spec_.physics.frames)],
+                "vertices": len(sheet), "solver": soft.SOLVER_VERSION}
+
+    # ``run`` imports the worker inside the call, so the module attribute is what
+    # the real path resolves.
+    import shapeforge.soft_worker as worker
+
+    monkeypatch.setattr(worker, 'simulate_isolated', fake_isolated)
+
+    model = Model([], {}, purpose='loose fabric cover',
+                  soft={'kind': 'drape', 'sim_edge_m': .1, 'render_edge_m': .05, 'hem_m': .001})
+    orch = Orchestrator(llm_client=model, session_store=SessionStore(tmp_path / 's'))
+    result = asyncio.run(orch.run('plaque', branch=PipelineBranch.ASSEMBLY,
+                                 context={'assembly_stage': 'compose', 'blender_executable': '/opt/blender'}))
+    report = _build_assembly_report('plaque', result, tmp_path, stage='compose')
+    assert report['status'] == 'ok', report.get('error')
+    panel = next(p for p in report['part_geometries'] if p['part_id'] == 'panel')
+    assert panel['geometry']['soft']['snapshot']['converged'] is True
+    assert 'panel' in report['soft']
+    assert seen == ['/opt/blender'], 'the simulation must use the configured executable'
+    doc = build_scene_document('plaque', report['plan'], report['part_geometries'],
+                               report['part_materials'], report['composition']['composition'])
+    mesh = parse_scene_document(json.loads(json.dumps(doc))).parts['panel'].geometry
+    # Thickness doubles the sheet, so the export carries more than the sim grid.
+    sx, sy, _ = SoftSpec(kind='drape', bounds_m=[.1, .1, .02], sim_edge_m=.1,
+                         physics=Physics(frames=6, substeps=2)).sim_mesh_size()
+    assert len(mesh['vertices_m']) >= 2 * (sx + 1) * (sy + 1)
+
+
+def test_a_rigid_part_never_creates_a_simulation_step(monkeypatch, tmp_path):
+
+    plan, draft = _soft_plan(soft=False)
+    calls = []
+
+    async def refuse(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("a rigid part must not simulate")
+
+    monkeypatch.setattr('shapeforge.soft_body.run', refuse)
+    orch = Orchestrator(llm_client=Model([], {}), session_store=SessionStore(tmp_path / 's'))
+    result = asyncio.run(orch.run('plaque', branch=PipelineBranch.ASSEMBLY, context={'assembly_stage': 'compose'}))
+    report = _build_assembly_report('plaque', result, tmp_path, stage='compose')
+    assert report['status'] == 'ok'
+    assert not calls and 'soft' not in report
+    panel = next(p for p in report['part_geometries'] if p['part_id'] == 'panel')
+    assert 'soft' not in panel['geometry']

@@ -509,7 +509,10 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
     # change: those metres remain the single source of truth. When recorded it
     # is checked against the declared size, so a future mapping cannot be
     # reintroduced silently or a stale artifact reinterpreted.
-    allowed = {"method", "vertices_m", "faces", "operations", "fit", "tessellation"}
+    # ``soft`` records the accepted simulation: solver, frame and the render
+    # parameters. The arrays remain the source of truth, so the snapshot is kept
+    # as provenance rather than replayed into a different mesh.
+    allowed = {"method", "vertices_m", "faces", "operations", "fit", "tessellation", "soft"}
     unexpected = set(geometry) - allowed
     if unexpected:
         raise AssemblySceneError(f"geometry for {part_id!r} has unexpected field(s): {', '.join(sorted(unexpected))}")
@@ -527,9 +530,9 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
     else:
         if operations:
             raise AssemblySceneError(f"mesh for part {part_id!r} cannot include operations")
-        if dense:
-            # A container mesh is executor output, not one model reply. The
-            # assembly ceiling still bounds every part through the total check.
+        if dense or "soft" in geometry:
+            # A container mesh or a simulated shell is executor output, not one
+            # model reply. The assembly ceiling still bounds every part.
             ceiling = active_profile().assembly.triangles
             max_vertices, max_triangles = ceiling, ceiling
         else:
@@ -562,7 +565,27 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
         cleaned["fit"] = _check_fit(geometry["fit"], part, part_id, extents)
     if "tessellation" in geometry:
         cleaned["tessellation"] = _check_tessellation(geometry["tessellation"], part_id)
+    if "soft" in geometry:
+        cleaned["soft"] = _check_soft(geometry["soft"], part_id)
     return cleaned
+
+
+def _check_soft(value: object, part_id: str) -> dict[str, Any]:
+    """A soft record must name its solver and an accepted frame."""
+    if not isinstance(value, dict):
+        raise AssemblySceneError(f"geometry for part {part_id!r} has a malformed soft record")
+    unexpected = set(value) - {"snapshot", "render_edge_m", "hem_m", "thickness_m"}
+    if unexpected:
+        raise AssemblySceneError(f"soft record for {part_id!r} has unexpected field(s): "
+                                 f"{', '.join(sorted(unexpected))}")
+    snapshot = value.get("snapshot")
+    if not isinstance(snapshot, dict) or snapshot.get("converged") is not True:
+        raise AssemblySceneError(f"soft record for {part_id!r} must carry an accepted snapshot")
+    for key in ("render_edge_m", "hem_m", "thickness_m"):
+        if key in value and (isinstance(value[key], bool) or not isinstance(value[key], (int, float))
+                             or value[key] < 0):
+            raise AssemblySceneError(f"soft record for {part_id!r} has an invalid {key}")
+    return dict(value)
 
 
 def _parse_recipe_geometry(

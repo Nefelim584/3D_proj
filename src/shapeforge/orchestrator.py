@@ -415,6 +415,7 @@ class GenerativeAgent(ToolAgent):
         self.register_function("assembly_placement_check", self._assembly_placement_check)
         self.register_function("assembly_blockout", self._assembly_blockout)
         self.register_function("assembly_part_detail", self._assembly_part_detail)
+        self.register_function("assembly_part_soft", self._assembly_part_soft)
         self.register_function("assembly_primary", self._assembly_primary)
         self.register_function("headboard_detail", self._headboard_detail)
         self.register_function("parametric_modeler_instantiate", self._parametric_modeler_instantiate)
@@ -611,6 +612,78 @@ class GenerativeAgent(ToolAgent):
         return await refine_assembly_part(
             self.llm_client, plan, part_id, _assembly_geometries(context), primary, trace,
         )
+
+    async def _assembly_part_soft(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        """Simulate one soft design and publish the accepted render mesh.
+
+        A rigid design never reaches this function: the DAG only creates the
+        step when the plan asks for cloth, so geometry cost stays where it was.
+        """
+        from .soft_body import (
+            Attachment,
+            Frame,
+            Physics,
+            SoftError,
+            SoftSpec,
+            prepare_colliders,
+            render_mesh,
+            run,
+        )
+
+        plan = context.get_artifact(params["planner"])["assembly_plan"]
+        part_id = params["part"]
+        part = next(item for item in plan["parts"] if item["id"] == part_id)
+        intent = part.get("soft")
+        if not intent:
+            raise ValueError(f"{part_id} declares no soft-body intent")
+        trace: dict[str, Any] = {}
+        context.metadata.setdefault("soft", {})[part_id] = trace
+        # ``size_m`` is the finished part. The shell adds one thickness overall
+        # to the outline, so the cloth is narrower by exactly that.
+        thickness = float(intent.get("thickness_m", 0.002))
+        sizes = dict(zip("xyz", part["size_m"], strict=True))
+        bounds = [sizes["x"] - thickness, sizes["y"] - thickness, sizes["z"]]
+        spec = SoftSpec(kind=intent["kind"], bounds_m=bounds,
+                        thickness_m=thickness,
+                        sim_edge_m=intent["sim_edge_m"], fold_frequency_m=intent.get("fold_frequency_m"),
+                        attachments=[Attachment(region=["sheet"], vertex_range=[low, high])
+                                     for low, high in intent.get("attachments", ())],
+                        physics=Physics(frames=intent.get("frames", 60), substeps=intent.get("substeps", 5)))
+        meshes = _assembly_geometries(context)
+        colliders = prepare_colliders(
+            {name: meshes[name] for name in intent.get("colliders", ()) if name in meshes},
+            [name for name in intent.get("colliders", ())], thickness_m=spec.thickness_m,
+        )
+        # The executable travels in variables, like the daemon start does.
+        blender = context.variables.get("blender_executable") or "blender"
+        snapshot, report = await run(spec, colliders, blender)
+        if snapshot is None:
+            raise SoftError(f"{part_id}: simulation produced no snapshot")
+        final = render_mesh(Frame(snapshot.frame, snapshot.vertices), spec,
+                            render_edge_m=intent["render_edge_m"], hem_m=intent.get("hem_m", 0.0),
+                            colliders=colliders)
+        # The plan declares the finished envelope, and the shell's rim can push
+        # a fraction of a millimetre past the cloth. Scale the finished surface
+        # onto that envelope exactly, the same way a sampled field is fitted, so
+        # the export cannot disagree with the plan about the part's size.
+        raw = [tuple(p) for p in final["vertices_m"]]
+        low = [min(p[i] for p in raw) for i in range(3)]
+        span = [max(p[i] for p in raw) - low[i] for i in range(3)]
+        target = part["size_m"]
+        placed = [[(p[0] - low[0]) * (target[0] / span[0]) if span[0] else 0.0,
+                   (p[1] - low[1]) * (target[1] / span[1]) if span[1] else 0.0,
+                   (p[2] - low[2]) * (target[2] / span[2]) if span[2] else 0.0] for p in raw]
+        geometry = context.get_artifact(params["geometry"])["geometry"]
+        rebuilt = {**geometry, "vertices_m": placed, "faces": final["faces"],
+                   "soft": {"snapshot": {"solver": snapshot.solver, "frame": snapshot.frame,
+                                         "converged": snapshot.converged},
+                            "render_edge_m": final["render_edge_m"], "hem_m": final["hem_m"],
+                            "thickness_m": final["thickness_m"]}}
+        trace.update(report)
+        # The finished extent is measured here, so the report can state it even
+        # when the shell's rim pushes a fraction of a millimetre past the plan.
+        trace["extent_m"] = [round(max(p[i] for p in placed), 9) for i in range(3)]
+        return {"part_id": part_id, "geometry": rebuilt, "soft": trace}
 
     async def _assembly_placement_check(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         """Verify one placement reuses its design's geometry instead of rebuilding it.
@@ -1089,10 +1162,18 @@ def _assembly_trace_for(context: ExecutionContext, step: PipelineStep) -> dict[s
 
 def _assembly_geometries(context: ExecutionContext) -> dict[str, dict[str, Any]]:
     meshes = {}
+    # Later stages refine an earlier one: the simulated surface must win over
+    # the plain mesh it replaced, and a detailed one over the primary mesh.
+    rank: dict[str, int] = {}
     for artifact in context.artifacts.values():
-        if "geometry" in artifact and "part_id" in artifact and "instance" not in artifact:
-            if "ledger" in artifact or artifact["part_id"] not in meshes:
-                meshes[artifact["part_id"]] = artifact["geometry"]
+        if "geometry" not in artifact or "part_id" not in artifact or "instance" in artifact:
+            continue
+        geometry = artifact["geometry"]
+        score = (2 if "soft" in geometry else 1 if "ledger" in artifact or "details" in geometry else 0)
+        part_id = artifact["part_id"]
+        if part_id not in meshes or score >= rank.get(part_id, -1):
+            meshes[part_id] = geometry
+            rank[part_id] = score
     return meshes
 
 
@@ -1152,6 +1233,8 @@ def _step_evidence(
             key = result.get("part_id")
     elif step.function == "assembly_part_detail":
         section, key = "details", params["part"]
+    elif step.function == "assembly_part_soft":
+        section, key = "soft", params["part"]
     elif step.function in ("assembly_compose", "assembly_primary"):
         section = "composition"
     if section is not None:
@@ -2004,6 +2087,34 @@ class Orchestrator:
                 ))
                 geometry_steps[index] = detail_id
                 previous_id = detail_id
+
+        soft_parts = [part for part in assembly["parts"] if part.get("soft")] if geometry else []
+        if soft_parts:
+            if "primary" not in extra:
+                primary_id = f"{plan.session_id}_primary"
+                extra["primary"] = primary_id
+                plan.steps.append(PipelineStep(
+                    id=primary_id, name="Primary Acceptance", agent="generative", function="assembly_primary",
+                    params={"planner": planner.id}, depends_on=placement_steps,
+                    pass_name=Pass.BUILD_PRIMARY.value,
+                    key=str(StepKey(Pass.BUILD_PRIMARY, "assembly", "accept")), executor=Executor.LLM.value,
+                ))
+                previous_id = primary_id
+            for part in soft_parts:
+                part_id = part["id"]
+                index = designs.index(part_id)
+                soft_id = f"{plan.session_id}_soft_{part_id}"
+                plan.steps.append(PipelineStep(
+                    id=soft_id, name=f"Soft Simulation: {part_id}", agent="generative",
+                    function="assembly_part_soft",
+                    params={"planner": planner.id, "part": part_id, "geometry": geometry_steps[index],
+                            **extra},
+                    depends_on=list(dict.fromkeys([geometry_steps[index], previous_id])),
+                    pass_name=Pass.DETAIL.value,
+                    key=str(StepKey(Pass.DETAIL, part_id, "soft")), executor=Executor.CPU.value,
+                ))
+                geometry_steps[index] = soft_id
+                previous_id = soft_id
 
         if materials:
             for part_id, mesh_step_id in zip(designs, geometry_steps, strict=True):

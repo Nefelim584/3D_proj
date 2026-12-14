@@ -315,19 +315,82 @@ def _gradient(field: Callable[[float, float, float], float], point: Vec3, eps: f
     return (values[0] / length, values[1] / length, values[2] / length)
 
 
+def _band_cells(domain: Domain, field: Callable[[float, float, float], float], *,
+                coarse: int) -> set[tuple[int, int, int]]:
+    """Cells worth visiting, found from a coarse pass over the whole box.
+
+    A coarse lattice is sampled first. Any coarse cell whose corners straddle
+    the surface, or whose interpolated value is inside the requested band, is
+    marked. Only marked coarse cells are expanded to full resolution. A flat
+    region is sampled once at the coarse rate and then dropped, which is where
+    the saving comes from; the surface itself is always sampled at ``cell_m``.
+    """
+    steps = domain.steps
+    if coarse >= 2 and domain.band_m == 0.0:
+        # Purely surface-driven refinement: mark coarse cells the surface crosses.
+        per = tuple(max(1, math.ceil(n / coarse)) for n in steps)
+        marked: set[tuple[int, int, int]] = set()
+        for ci in range(per[0]):
+            for cj in range(per[1]):
+                for ck in range(per[2]):
+                    top = tuple(min(steps[a], (c + 1) * steps[a] // per[a])
+                                for a, c in enumerate((ci, cj, ck)))
+                    base = tuple(steps[a] * c // per[a] for a, c in enumerate((ci, cj, ck)))
+                    p0 = domain.point(base[0], base[1], base[2])
+                    p1 = domain.point(top[0], top[1], top[2])
+                    value = field(*(((p0[0] + p1[0]) / 2), (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2))
+                    radius = math.dist(p0, p1) / 2
+                    if abs(value) <= radius + domain.cell_m:
+                        for i in range(base[0], top[0]):
+                            for j in range(base[1], top[1]):
+                                for k in range(base[2], top[2]):
+                                    marked.add((i, j, k))
+        return marked
+    if coarse >= 2:
+        per = tuple(max(1, math.ceil(n / coarse)) for n in steps)
+        marked = set()
+        for ci in range(per[0]):
+            for cj in range(per[1]):
+                for ck in range(per[2]):
+                    idx = [steps[a] * c // per[a] for a, c in enumerate((ci, cj, ck))]
+                    point = domain.point(*idx)
+                    width = max(math.dist(domain.point(0, 0, 0),
+                                          domain.point(min(steps[0], steps[0] // per[0]),
+                                                       min(steps[1], steps[1] // per[1]),
+                                                       min(steps[2], steps[2] // per[2]))), domain.cell_m)
+                    if abs(field(*point)) <= domain.band_m + width:
+                        hi = [min(steps[a], (c + 1) * steps[a] // per[a]) for a, c in enumerate((ci, cj, ck))]
+                        lo = [steps[a] * c // per[a] for a, c in enumerate((ci, cj, ck))]
+                        for i in range(lo[0], hi[0]):
+                            for j in range(lo[1], hi[1]):
+                                for k in range(lo[2], hi[2]):
+                                    marked.add((i, j, k))
+        return marked
+    return {(i, j, k) for i in range(steps[0]) for j in range(steps[1]) for k in range(steps[2])}
+
+
 def extract(domain: Domain, field: Callable[[float, float, float], float], *,
-            block: int = 16, max_bytes: int = 512 * 1024 * 1024) -> MeshData:
+            block: int = 16, max_bytes: int = 512 * 1024 * 1024,
+            coarse: int = 4) -> MeshData:
     """Blocked marching tetrahedra sharing one edge cache, so seams cannot crack.
 
     Values are sampled lazily per block: a block needs only its own halo, and the
     shared ``index`` maps a lattice edge to one vertex for every block that
     touches it. Two neighbouring blocks therefore reference the same index
     instead of duplicating a coincident vertex.
+
+    ``coarse`` selects the refinement pass. At 4 a coarse lattice is evaluated
+    first and only cells near the surface (or inside ``band_m``) are refined to
+    ``cell_m``; at 1 every cell is visited. The extracted surface is identical
+    either way because refinement never changes the target cell size.
     """
     report = check_domain(domain, max_bytes=max_bytes)
     steps = domain.steps
     cache = _Cache()
     eps = domain.cell_m / 8
+    visited = _band_cells(domain, field, coarse=coarse)
+    report["visited_cells"] = len(visited)
+    report["total_cells"] = steps[0] * steps[1] * steps[2]
     samples = [0] * 3
 
     def value(i: int, j: int, k: int) -> float:
@@ -369,6 +432,8 @@ def extract(domain: Domain, field: Callable[[float, float, float], float], *,
         for i in range(bi, min(bi+block, steps[0])):
             for j in range(bj, min(bj+block, steps[1])):
                 for k in range(bk, min(bk+block, steps[2])):
+                    if (i, j, k) not in visited:
+                        continue
                     points = [corner(i, j, k, v)[0] for v in range(8)]
                     values = [corner(i, j, k, v)[1] for v in range(8)]
                     if not _finite(*values):
@@ -401,7 +466,16 @@ def extract(domain: Domain, field: Callable[[float, float, float], float], *,
         cache.blocks.append({"start": [bi, bj, bk], "triangles": made})
 
     faces = _orient(cache)
-    return MeshData(vertices=cache.vertices, faces=faces, normals=cache.normals)
+    return MeshData(vertices=cache.vertices, faces=faces, normals=cache.normals).with_report(report)
+
+
+def _tri(cache: _Cache, field: Callable[[float, float, float], float], eps: float,
+         ids: list[int]) -> None:
+    if len(set(ids)) < 3:
+        return
+    a, b, c = ids
+    p0, p1, p2 = (cache.vertices[i] for i in (a, b, c))
+    cache.faces.append((a, b, c))
 
 
 def _orient(cache: _Cache) -> list[tuple[int, int, int]]:
@@ -442,7 +516,6 @@ def _orient(cache: _Cache) -> list[tuple[int, int, int]]:
             for neighbour, edge in adjacency[current]:
                 if done[neighbour]:
                     continue
-                # The neighbour must traverse the shared edge the other way.
                 forward = edge in directed(faces[current])
                 # Parenthesized: ``a in b == c`` is a chained comparison in
                 # Python and would silently evaluate to False.
@@ -464,8 +537,6 @@ def _orient(cache: _Cache) -> list[tuple[int, int, int]]:
             faces = [(a, c, b) for a, b, c in faces]
         return faces
 
-    # Nesting depth: a surface enclosed by an odd number of other shells is a
-    # cavity and must keep the negative volume that proves its normals face in.
     directions: tuple[Vec3, ...] = ((0.42, 0.31, 0.87), (0.11, 0.93, 0.53), (0.71, 0.19, 0.64))
     for order in components:
         point = cache.vertices[faces[order[0]][0]]
@@ -479,7 +550,6 @@ def _orient(cache: _Cache) -> list[tuple[int, int, int]]:
                 for slot, count in enumerate(
                         _crossings(cache.vertices[a], cache.vertices[b], cache.vertices[c], point, directions)):
                     hits[slot] += count
-            # Majority over three directions: one grazing triangle-hit cannot flip a cavity.
             if sum(count % 2 for count in hits) >= 2:
                 inside += 1
         positive = volume(order) > 0
@@ -513,15 +583,6 @@ def _crossings(a: Vec3, b: Vec3, c: Vec3, origin: Vec3, directions: tuple[Vec3, 
             continue
         counts.append(1 if inverse * dot(edge2, q) > 1e-12 else 0)
     return counts
-
-
-def _tri(cache: _Cache, field: Callable[[float, float, float], float], eps: float,
-         ids: list[int]) -> None:
-    if len(set(ids)) < 3:
-        return
-    a, b, c = ids
-    p0, p1, p2 = (cache.vertices[i] for i in (a, b, c))
-    cache.faces.append((a, b, c))
 
 
 def _shells(faces: list[tuple[int, int, int]]) -> tuple[int, list[list[int]]]:
