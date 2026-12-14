@@ -120,6 +120,76 @@
         "conforming": "candidates/round-handle.conforming.json",
         "known_negative": "candidates/round-handle.known_negative.json"
       }
+    },
+    {
+      "id": "tee-finish",
+      "prompt": "A T-shaped stand with a red stem below a blue crossbar.",
+      "requirements": "requirements/tee-finish.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/tee-finish.conforming.json",
+        "known_negative": "candidates/tee-finish.known_negative.json"
+      }
+    },
+    {
+      "id": "inverted-support",
+      "prompt": "A stand with a vertical stem supporting a horizontal bar from below.",
+      "requirements": "requirements/inverted-support.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/inverted-support.conforming.json",
+        "known_negative": "candidates/inverted-support.known_negative.json"
+      }
+    },
+    {
+      "id": "open-bore",
+      "prompt": "A single sleeve with a centered vertical through hole of at least 40 mm diameter.",
+      "requirements": "requirements/open-bore.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/open-bore.conforming.json",
+        "known_negative": "candidates/open-bore.known_negative.json"
+      }
+    },
+    {
+      "id": "organic-neck",
+      "prompt": "An organic body with smooth transitions, 10 cm wide at both ends and narrowing to 5 cm at half height.",
+      "requirements": "requirements/organic-neck.json",
+      "expected_verdict": "unverified",
+      "candidates": {
+        "conforming": "candidates/organic-neck.conforming.json",
+        "known_negative": "candidates/organic-neck.known_negative.json"
+      }
+    },
+    {
+      "id": "cushion-seam",
+      "prompt": "A round 40 cm cushion with a recessed seam around the middle, inset by 5 mm on each side.",
+      "requirements": "requirements/cushion-seam.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/cushion-seam.conforming.json",
+        "known_negative": "candidates/cushion-seam.known_negative.json"
+      }
+    },
+    {
+      "id": "relief-pattern",
+      "prompt": "A tile with a contrasting woven pattern and fine surface relief of at least 0.3 mm.",
+      "requirements": "requirements/relief-pattern.json",
+      "expected_verdict": "ok",
+      "candidates": {
+        "conforming": "candidates/relief-pattern.conforming.json",
+        "known_negative": "candidates/relief-pattern.known_negative.json"
+      }
+    },
+    {
+      "id": "taper-panel",
+      "prompt": "An asymmetric panel with a straight left edge, tapering from 60 cm wide at the bottom to 30 cm at the top.",
+      "requirements": "requirements/taper-panel.json",
+      "expected_verdict": "unverified",
+      "candidates": {
+        "conforming": "candidates/taper-panel.conforming.json",
+        "known_negative": "candidates/taper-panel.known_negative.json"
+      }
     }
   ]
 }

@@ -273,6 +273,34 @@ def test_persistent_collision_replans_and_only_regenerates_affected_parts(
     assert verify_assembly_acceptance(report)["status"] == "ok"
 
 
+def test_replan_retains_brief_without_receiving_the_private_grading_rules(tmp_path, monkeypatch):
+    prompts = []
+
+    class Capture(RepairModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            assert "private-check" not in str(messages) and "0.00321" not in str(messages)
+            if messages[0]["content"].startswith("Decompose"):
+                prompts.append(json.loads(messages[1]["content"])["prompt"])
+            return await super().chat_with_functions(messages, functions, function_call)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: Orchestrator(llm_client=Capture("move")))
+    project = {"schema_version": 1, "style": "walnut", "constraints": [
+        {"id": "pair", "kind": "count", "part": "panel", "count": 2},
+    ]}
+    Path("project.json").write_text(json.dumps(project))
+    Path("reference.json").write_text(json.dumps({"schema_version": 1, "checks": [
+        {"id": "private-check", "kind": "size", "axis": "x", "meters": .6, "tolerance_m": .00321},
+    ]}))
+    assert cli.main(["assembly-compose", "plaque", "--brief", "project.json", "--requirements", "reference.json",
+                     "--no-blender", "-o", "result"]) == 0
+    before, after = prompts
+    assert before == after and "walnut" in after and "pair" in after
+    report = _published_report(tmp_path / "result", "diagnostics")
+    assert report["brief_validation"]["status"] == report["conformance"]["status"] == "ok"
+    assert report["verdicts"]["visual"] == "unverified"
+
+
 def test_persistent_collisions_stop_after_five_plan_repairs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     model = RepairModel("unresolved")
@@ -990,6 +1018,53 @@ def test_compose_cli_distinguishes_export_from_strict_conformance(
             assert item["bytes"] == len(contents)
     assert not list(output.glob(".attempt-*"))
     assert f"Requirements: {status}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("design", "width", "success"), [
+    ("panel", "60 cm", True), ("panel", "70 cm", False), ("missing", "60 cm", False), ("base", "60 cm", True),
+])
+def test_user_brief_and_independent_file_gate_publication_separately(
+    tmp_path, monkeypatch, design, width, success,
+):
+    orchestrator = FakeOrchestrator(_execution(), FakeDaemon())
+    install(monkeypatch, orchestrator)
+    project = tmp_path / "brief.json"
+    project.write_text(json.dumps({
+        "schema_version": 1, "style": "Art Deco", "role_map": {"sign": design},
+        "constraints": [{"id": "user-width", "kind": "exact", "axis": "x", "meters": width}],
+    }))
+    reference = tmp_path / "requirements.json"
+    reference.write_text(json.dumps({"schema_version": 1, "checks": [
+        {"id": "private-answer", "kind": "count", "part": "sign", "count": 1},
+        {"id": "secret", "kind": "size", "axis": "x", "meters": .6, "tolerance_m": .00321},
+    ]}))
+    output = tmp_path / "attempts"
+    code = cli.main(["assembly-compose", "plaque", "-o", str(output), "--blender", "/fake/blender",
+                     "--brief", str(project), "--strict-acceptance", "--requirements", str(reference)])
+    assert code == (0 if success else 1)
+    sent = orchestrator.calls[0][0]
+    assert "Art Deco" in sent and "private-answer" not in sent and "0.00321" not in sent
+    report = _published_report(output, "accepted" if success else "diagnostics")
+    assert report["prompt"] == report["design_brief"]["prompt"] == "plaque"
+    assert report["verdicts"] == {"technical": "ok", "visual": "unverified",
+                                  "independent": "failed" if design == "missing" else "ok"}
+    assert report["brief_validation"]["status"] == ("ok" if success else "failed")
+    if design == "missing":
+        assert "missing" in report["conformance"]["checks"][0]["detail"]
+    assert report["publication"]["status"] == ("accepted" if success else "rejected")
+
+
+def test_contradiction_between_prompt_and_project_never_starts_provider(tmp_path, monkeypatch):
+    project = tmp_path / "brief.json"
+    project.write_text(json.dumps({"schema_version": 1, "constraints": [
+        {"id": "user-width", "kind": "exact", "axis": "x", "meters": "30 cm"},
+    ]}))
+    monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: pytest.fail("planner was invoked"))
+    assert cli.main(["assembly-compose", "Общая ширина 1 м", "-o", str(tmp_path),
+                     "--brief", str(project)]) == 2
+    report = _published_report(tmp_path, "diagnostics")
+    assert report["failed_step"] == "Setup" and "user-width" in report["error"]
+    assert "assembly.x" in report["error"] and "correct" in report["error"]
 
 
 def test_compose_cli_reports_export_failure_without_losing_scene_verdict(

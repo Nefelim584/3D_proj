@@ -160,6 +160,8 @@ def test_missing_requirements_file_stops_before_the_model(tmp_path: Path, monkey
 def test_projector_is_available_only_to_visual_review(tmp_path, monkeypatch, review):
     captures = {}
     _fake_llama(monkeypatch, captures)
+    monkeypatch.chdir(tmp_path)
+    Path("vision.gguf").write_bytes(b"vision weights")
     monkeypatch.setenv("LLAMA_ARG_MMPROJ", "vision.gguf")
     monkeypatch.setenv("ASSEMBLY_VISUAL_REVIEW", review)
     monkeypatch.setattr(launcher, "read_prompt", lambda mode: "plaque")
@@ -168,6 +170,33 @@ def test_projector_is_available_only_to_visual_review(tmp_path, monkeypatch, rev
     assert launcher.main(["a4", "--output", str(tmp_path)]) == 0
     assert captures["server_env"].get("LLAMA_ARG_MMPROJ") == ("vision.gguf" if review == "1" else None)
     assert ("--visual-review" in cli["command"]) == (review == "1")
+    runtime = json.loads(cli["env"][launcher.RUNTIME_ENV])
+    assert runtime.get("projector_sha256") == (hashlib.sha256(b"vision weights").hexdigest() if review == "1" else None)
+
+
+def test_brief_preflight_precedes_model_and_freezes_user_input(tmp_path, monkeypatch):
+    _no_model(monkeypatch)
+    project = tmp_path / "project.json"
+    data = {"schema_version": 1, "constraints": [{"id": "copies", "kind": "count", "count": 2}]}
+    project.write_text(json.dumps(data))
+    monkeypatch.setenv("T3D_BRIEF", str(project))
+    monkeypatch.setattr(launcher, "read_prompt", lambda mode: "3 parts")
+    args = ["a4", "--output", str(tmp_path / "out")]
+    with pytest.raises(SystemExit, match="conflicting counts"):
+        launcher.main(args)
+    _fake_llama(monkeypatch, {})
+    cli = _install_run(monkeypatch)
+    monkeypatch.setattr(launcher, "print_output", lambda *args: 0)
+
+    def revise(mode):
+        project.write_text("{}")
+        return "2 parts"
+
+    monkeypatch.setattr(launcher, "read_prompt", revise)
+    assert launcher.main(args) == 0
+    command = cli["command"]
+    frozen = Path(command[command.index("--brief") + 1])
+    assert frozen.parent.name == "launcher" and json.loads(frozen.read_text()) == data
 
 
 def test_launcher_passes_a_frozen_requirements_snapshot(

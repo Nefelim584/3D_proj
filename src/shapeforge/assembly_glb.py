@@ -18,8 +18,11 @@ import json
 import math
 import struct
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 __all__ = ["GlbError", "GlbMeasurement", "measure_glb"]
 
@@ -46,10 +49,12 @@ class GlbMeasurement:
     bounds_max: tuple[float, float, float]
     parts: dict[str, tuple[float, float, float]]
     triangles: int
+    texels: int
 
     @property
     def size(self) -> tuple[float, float, float]:
-        return tuple(high - low for low, high in zip(self.bounds_min, self.bounds_max, strict=True))
+        low, high = self.bounds_min, self.bounds_max
+        return high[0] - low[0], high[1] - low[1], high[2] - low[2]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +62,7 @@ class GlbMeasurement:
             "size_m": list(self.size),
             "parts": {name: list(span) for name, span in sorted(self.parts.items())},
             "triangles": self.triangles,
+            "texels": self.texels,
         }
 
 
@@ -183,6 +189,32 @@ def _vector(value: object, default: tuple[float, float, float], label: str) -> t
     return (numbers[0], numbers[1], numbers[2])
 
 
+def _embedded_texels(document: dict[str, Any], binary: bytes) -> int:
+    """Count base-level image pixels once per stored view, not once per instance or channel."""
+    seen: set[int] = set()
+    total = 0
+    for image in _array(document, "images", "images"):
+        if not isinstance(image, dict):
+            raise GlbError("invalid GLB image")
+        if "bufferView" not in image:
+            raise GlbError("GLB image is not embedded")
+        index = image["bufferView"]
+        view = _mapping(document, "bufferViews", index, "image")
+        if index in seen:
+            continue
+        seen.add(index)
+        start, size = view.get("byteOffset", 0), view.get("byteLength")
+        if (view.get("buffer") != 0 or type(start) is not int or type(size) is not int
+                or start < 0 or size <= 0 or start + size > len(binary)):
+            raise GlbError("invalid embedded image range")
+        try:
+            with Image.open(BytesIO(memoryview(binary)[start:start + size]), formats=("PNG", "JPEG")) as pixels:
+                total += pixels.width * pixels.height
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise GlbError(f"invalid embedded image: {exc}") from exc
+    return total
+
+
 def measure_glb(path: Path) -> GlbMeasurement:
     """Return world-space bounds and per-node spans for one exported GLB."""
     document, binary = _read(path)
@@ -232,10 +264,10 @@ def measure_glb(path: Path) -> GlbMeasurement:
                 triangles += count // 3
             else:
                 triangles += len(_positions(document, binary, attributes["POSITION"], f"{label} POSITION")) // 3
-        parts[name] = tuple(node_high[axis] - node_low[axis] for axis in range(3))
+        parts[name] = (node_high[0] - node_low[0], node_high[1] - node_low[1], node_high[2] - node_low[2])
     if not math.isfinite(low[0]):
         raise GlbError("GLB contains no measurable geometry")
     # glTF is Y-up: Blender (x, y, z) arrives as (x, z, -y).
     scene_min = (low[0], -high[2], low[1])
     scene_max = (high[0], -low[2], high[1])
-    return GlbMeasurement(scene_min, scene_max, parts, triangles)
+    return GlbMeasurement(scene_min, scene_max, parts, triangles, _embedded_texels(document, binary))

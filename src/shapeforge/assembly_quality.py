@@ -10,22 +10,27 @@ from typing import Annotated, Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from .assembly import Identifier, Length
-from .assembly_export import AssemblyScene, SceneInstance, Vec3
+from .assembly_constraints import (
+    Axis,
+    Check,
+    Count,
+    Exact,
+    Forbidden,
+    Preference,
+    Range,
+    Relative,
+    Tolerance,
+    validate_constraints,
+)
+from .assembly_export import AssemblyScene, Vec3
 from .core import Transform
 
-Axis = Literal["x", "y", "z"]
-Tolerance = Annotated[float, Field(strict=True, ge=0, allow_inf_nan=False)]
 HexColor = Annotated[str, StringConstraints(pattern=r"^#[0-9a-fA-F]{6}$")]
 CheckStatus = Literal["ok", "failed", "unverified"]
 _CONTACT_TOL_M = 1e-6
 
 
-class _Check(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    id: Identifier
-
-
-class _Size(_Check):
+class _Size(Check):
     kind: Literal["size"]
     part: Identifier | None = None  # Whole assembly if omitted.
     axis: Axis
@@ -33,25 +38,19 @@ class _Size(_Check):
     tolerance_m: Tolerance = 0.005
 
 
-class _Count(_Check):
-    kind: Literal["count"]
-    part: Identifier | None = None  # Whole assembly if omitted.
-    count: Annotated[int, Field(strict=True, ge=0)]
-
-
-class _ThinAxis(_Check):
+class _ThinAxis(Check):
     kind: Literal["thin_axis"]
     part: Identifier
     axis: Axis
 
 
-class _Support(_Check):
+class _Support(Check):
     kind: Literal["support"]
     part: Identifier
     by: Identifier | None  # null denotes the ground plane (world Z=0).
 
 
-class _Joint(_Check):
+class _Joint(Check):
     """Where two named designs actually meet, measured along one world axis."""
 
     kind: Literal["joint"]
@@ -62,7 +61,7 @@ class _Joint(_Check):
     tolerance_m: Tolerance = 0.005
 
 
-class _Round(_Check):
+class _Round(Check):
     """A circular cross-section, measured on the placed mesh in world space."""
 
     kind: Literal["round"]
@@ -71,7 +70,41 @@ class _Round(_Check):
     tolerance: Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)] = 0.10
 
 
-class _Surface(_Check):
+class _SectionSpan(Check):
+    """Span across a plane at a fraction of each instance's world-axis extent."""
+
+    kind: Literal["section_span"]
+    part: Identifier
+    axis: Axis
+    fraction: Annotated[float, Field(strict=True, gt=0, lt=1)]
+    across: Axis
+    meters: Length
+    tolerance_m: Tolerance = 0.005
+
+    @model_validator(mode="after")
+    def _distinct_axes(self) -> Self:
+        if self.axis == self.across:
+            raise ValueError("span direction must lie in the section plane")
+        return self
+
+
+class _Clearance(Check):
+    """An unobstructed cylinder through a part, centred on its transverse bounds."""
+
+    kind: Literal["clearance"]
+    part: Identifier
+    axis: Axis
+    min_radius_m: Length
+
+
+class _Texture(Check):
+    kind: Literal["texture"]
+    part: Identifier
+    min_rgb_delta: Annotated[int, Field(strict=True, ge=1, le=255)]
+    min_relief_m: Tolerance
+
+
+class _Surface(Check):
     kind: Literal["surface"]
     part: Identifier | None = None  # Every placed design if omitted.
     base_color: HexColor | None = None
@@ -87,13 +120,14 @@ class _Surface(_Check):
         return self
 
 
-class _Unverified(_Check):
+class _Unverified(Check):
     kind: Literal["unverified"]
     detail: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)]
 
 
 Requirement = Annotated[
-    _Size | _Count | _ThinAxis | _Support | _Surface | _Joint | _Round | _Unverified,
+    _Size | Count | _ThinAxis | _Support | _Surface | _Joint | _Round | _SectionSpan | _Clearance | _Texture
+    | _Unverified | Exact | Range | Relative | Forbidden | Preference,
     Field(discriminator="kind"),
 ]
 
@@ -109,6 +143,10 @@ class AssemblyRequirements(BaseModel):
     def _unique_ids(self) -> Self:
         if len({check.id for check in self.checks}) != len(self.checks):
             raise ValueError("requirement check IDs must be unique")
+        validate_constraints(
+            Exact(kind="exact", **item.model_dump(exclude={"kind"})) if isinstance(item, _Size) else item
+            for item in self.checks
+        )
         return self
 
 
@@ -129,13 +167,8 @@ def _length(value: Vec3) -> float:
     return math.sqrt(value[0] ** 2 + value[1] ** 2 + value[2] ** 2)
 
 
-def _instance_bounds(scene: AssemblyScene, instance: SceneInstance, size: Vec3) -> tuple[Vec3, Vec3]:
-    cx, cy, cz = (dimension / 2 for dimension in size)
-    pose = Transform(instance.location, instance.rotation)
-    points = (
-        pose.apply((x - cx, y - cy, z - cz))
-        for x, y, z in scene.parts[instance.part].geometry["vertices_m"]
-    )
+def _instance_bounds(vertices: list[Vec3]) -> tuple[Vec3, Vec3]:
+    points = iter(vertices)
     x, y, z = next(points)
     lx = hx = x
     ly = hy = y
@@ -146,15 +179,57 @@ def _instance_bounds(scene: AssemblyScene, instance: SceneInstance, size: Vec3) 
     return (lx, ly, lz), (hx, hy, hz)
 
 
+def _section_span(points: list[Vec3], faces: list[list[int]], axis: int, plane: float, across: int) -> float:
+    low, high = math.inf, -math.inf
+    for a, b, c in faces:
+        for i, j in ((a, b), (b, c), (c, a)):
+            p, q = points[i], points[j]
+            if p[axis] == plane:
+                value = p[across]
+            elif min(p[axis], q[axis]) < plane < max(p[axis], q[axis]):
+                t = (plane - p[axis]) / (q[axis] - p[axis])
+                value = p[across] + t * (q[across] - p[across])
+            else:
+                continue
+            low, high = min(low, value), max(high, value)
+    return max(0.0, high - low)
+
+
+def _clearance(projected: list[tuple[float, float]], faces: list[list[int]]) -> float:
+    """Minimum distance to projected triangles, including cap interiors and edge-on walls."""
+    nearest_squared = math.inf
+    for a, b, c in faces:
+        left = right = False
+        for i, j in ((a, b), (b, c), (c, a)):
+            x, y = projected[i]
+            u, v = projected[j]
+            cross = x * v - y * u
+            left |= cross > 0
+            right |= cross < 0
+            dx, dy = u - x, v - y
+            length_squared = dx * dx + dy * dy
+            t = min(1.0, max(0.0, -(x * dx + y * dy) / length_squared)) if length_squared else 0.0
+            nearest_squared = min(nearest_squared, (x + t * dx) ** 2 + (y + t * dy) ** 2)
+        if left != right:  # Consistent winding around origin; a face covers the bore.
+            return 0.0
+    return math.sqrt(nearest_squared)
+
+
 class _Evidence:
     def __init__(self, scene: AssemblyScene) -> None:
         self.scene = scene
         sizes = {part.id: part.size_m for part in scene.plan.parts}
         self.by_part: dict[str, list[str]] = defaultdict(list)
         self.bounds: dict[str, tuple[Vec3, Vec3]] = {}
+        self.points: dict[str, list[Vec3]] = {}
         for instance in scene.instances:
             self.by_part[instance.part].append(instance.id)
-            self.bounds[instance.id] = _instance_bounds(scene, instance, sizes[instance.part])
+            cx, cy, cz = (dimension / 2 for dimension in sizes[instance.part])
+            pose = Transform(instance.location, instance.rotation)
+            vertices = scene.parts[instance.part].geometry["vertices_m"]
+            placed = [pose.apply((x - cx, y - cy, z - cz)) for x, y, z in vertices]
+            self.points[instance.id] = placed
+            self.bounds[instance.id] = _instance_bounds(placed)
         low, high = zip(*self.bounds.values(), strict=True)
         self.size: Vec3 = (
             max(p[0] for p in high) - min(p[0] for p in low),
@@ -174,12 +249,49 @@ class _Evidence:
             min(upper_hi[i], lower_hi[i]) - max(upper_lo[i], lower_lo[i]) > _CONTACT_TOL_M for i in (0, 1)
         )
 
+    def _dimensions(self, part: str | None, axis: Axis) -> dict[str, float]:
+        index = "xyz".index(axis)
+        if part is None:
+            return {"assembly": self.size[index]}
+        return {key: _spans(self.bounds[key])[index] for key in self.by_part.get(part, ())}
+
     def check(self, item: Requirement) -> tuple[CheckStatus, str, dict[str, Any] | None]:
-        if isinstance(item, _Unverified):
+        if isinstance(item, (_Unverified, Preference)):
             return "unverified", item.detail, None
-        if isinstance(item, _Size) and item.part is None:
-            return _size_check(item, {"assembly": self.size["xyz".index(item.axis)]})
-        if isinstance(item, _Count) and item.part is None:
+        if isinstance(item, (_Size, Exact, Range, Relative)):
+            values = self._dimensions(item.part, item.axis)
+            if not values:
+                return "failed", f"part {item.part!r} has no placed instances", None
+            if isinstance(item, Range):
+                ok = all(item.min_m - 1e-9 <= value <= item.max_m + 1e-9 for value in values.values())
+                return ("ok" if ok else "failed"), f"{item.axis}: expected [{item.min_m:g}, {item.max_m:g}] m", {
+                    "axis": item.axis, "measured_m": values, "min_m": item.min_m, "max_m": item.max_m,
+                }
+            if isinstance(item, Relative):
+                target = item.offset_m
+                for term in item.terms:
+                    reference = self._dimensions(term.part, term.axis)
+                    if not reference:
+                        return "failed", f"reference {term.part!r} has no placed instances", None
+                    if max(reference.values()) - min(reference.values()) > 1e-9:
+                        return "unverified", f"ambiguous reference {term.part}.{term.axis}: {reference}", None
+                    target += term.factor * next(iter(reference.values()))
+                if not 0 < target <= 1000:
+                    return "failed", f"impossible measured target {target:g} m", None
+                return _size_check(Exact(id=item.id, kind="exact", axis=item.axis, part=item.part,
+                                         meters=target, tolerance_m=item.tolerance_m), values)
+            return _size_check(item, values)
+        if isinstance(item, Forbidden):
+            parts = (item.part,) if item.part is not None else self.by_part
+            if item.part is not None and item.part not in self.by_part:
+                return "failed", f"part {item.part!r} has no placed instances", None
+            patterns = {}
+            for part in parts:
+                texture = self.scene.parts[part].material.get("texture")
+                patterns[part] = texture["pattern"]["op"] if texture else "uniform"
+            failed = item.pattern in patterns.values()
+            return ("failed" if failed else "ok"), f"forbidden {item.pattern}; measured {patterns}", None
+        if isinstance(item, Count) and item.part is None:
             count = len(self.bounds)
             return ("ok" if count == item.count else "failed"), (
                 f"assembly: expected {item.count}, measured {count} instances"
@@ -194,14 +306,42 @@ class _Evidence:
         assert item.part is not None
 
         instances = self.by_part.get(item.part, ())
-        if isinstance(item, _Count):
+        if not instances:
+            return "failed", f"part {item.part!r} has no placed instances", None
+        if isinstance(item, Count):
             ok = len(instances) == item.count
             detail = f"{item.part}: expected {item.count}, measured {len(instances)} instances"
-        elif not instances:
-            return "failed", f"part {item.part!r} has no placed instances", None
-        elif isinstance(item, _Size):
+        elif isinstance(item, (_SectionSpan, _Clearance)):
             axis = "xyz".index(item.axis)
-            return _size_check(item, {key: _spans(self.bounds[key])[axis] for key in instances})
+            faces = self.scene.parts[item.part].geometry["faces"]
+            spans: dict[str, float] = {}
+            for key in instances:
+                lo, hi = self.bounds[key]
+                if isinstance(item, _SectionSpan):
+                    plane = lo[axis] + item.fraction * (hi[axis] - lo[axis])
+                    spans[key] = _section_span(self.points[key], faces, axis, plane, "xyz".index(item.across))
+                else:
+                    u, v = (n for n in range(3) if n != axis)
+                    cx, cy = (lo[u] + hi[u]) / 2, (lo[v] + hi[v]) / 2
+                    spans[key] = _clearance([(p[u] - cx, p[v] - cy) for p in self.points[key]], faces)
+            if isinstance(item, _SectionSpan):
+                return _size_check(item, spans)
+            ok = all(radius + 1e-9 >= item.min_radius_m for radius in spans.values())
+            return ("ok" if ok else "failed"), f"clear radii {spans} m; minimum {item.min_radius_m:g} m", {
+                "axis": item.axis, "radii_m": spans, "min_radius_m": item.min_radius_m,
+            }
+        elif isinstance(item, _Texture):
+            material = self.scene.parts[item.part].material
+            texture = material.get("texture")
+            if texture is None:
+                return "failed", f"{item.part}: no texture", None
+            base, tint = (bytes.fromhex(color[1:]) for color in (material["base_color"], texture["color"]))
+            contrast = max(abs(a - b) for a, b in zip(base, tint, strict=True))
+            relief = texture["relief_m"]
+            ok = contrast >= item.min_rgb_delta and relief >= item.min_relief_m
+            return ("ok" if ok else "failed"), f"{item.part}: RGB delta {contrast}, relief {relief:g} m", {
+                "rgb_delta": contrast, "relief_m": relief,
+            }
         elif isinstance(item, _ThinAxis):
             axis = "xyz".index(item.axis)
             measured = {key: _spans(self.bounds[key]) for key in instances}
@@ -297,13 +437,8 @@ class _Evidence:
         ratios: list[float] = []
         details: list[str] = []
         for instance_id in instances:
-            instance = next(entry for entry in self.scene.instances if entry.id == instance_id)
-            part = next(part for part in self.scene.plan.parts if part.id == instance.part)
-            pose = Transform(instance.location, instance.rotation)
-            center = (part.size_m[0] / 2, part.size_m[1] / 2, part.size_m[2] / 2)
-            geometry = self.scene.parts[instance.part].geometry
-            local = geometry["vertices_m"]
-            points = [pose.apply((x - center[0], y - center[1], z - center[2])) for x, y, z in local]
+            geometry = self.scene.parts[item.part].geometry
+            points = self.points[instance_id]
             side_vertices: set[int] = set()
             samples: list[Vec3] = []
             for a, b, c in geometry["faces"]:
@@ -359,32 +494,77 @@ class _Evidence:
         return ("ok" if matches else "failed"), "; ".join(measured), None
 
 
-def _size_check(item: _Size, measured: dict[str, float]) -> tuple[CheckStatus, str, dict[str, Any]]:
+def _size_check(
+    item: _Size | _SectionSpan | Exact, measured: dict[str, float],
+) -> tuple[CheckStatus, str, dict[str, Any]]:
     deltas = {key: value - item.meters for key, value in measured.items()}
     ok = all(abs(delta) <= item.tolerance_m + 1e-9 for delta in deltas.values())
     values = ", ".join(f"{key}={value:.6g}" for key, value in measured.items())
-    detail = f"world {item.axis}: expected {item.meters:g} ± {item.tolerance_m:g} m; measured {values} m"
+    axis = item.across if isinstance(item, _SectionSpan) else item.axis
+    detail = f"world {axis}: expected {item.meters:g} ± {item.tolerance_m:g} m; measured {values} m"
     return ("ok" if ok else "failed"), detail, {
-        "axis": item.axis, "target_m": item.meters, "tolerance_m": item.tolerance_m,
+        "axis": axis, "target_m": item.meters, "tolerance_m": item.tolerance_m,
         "measured_m": {key: round(value, 9) for key, value in measured.items()},
         "delta_m": {key: round(delta, 9) for key, delta in deltas.items()},
     }
 
 
-def evaluate_requirements(scene: AssemblyScene | None, requirements: AssemblyRequirements | None) -> dict[str, Any]:
+def bind_roles(requirements: AssemblyRequirements, role_map: dict[str, str]) -> AssemblyRequirements:
+    """Resolve only declared aliases; do not infer identity from appearance, order or dimensions."""
+    if not role_map:
+        return requirements
+    data = requirements.model_dump(mode="json")
+    for item in data["checks"]:
+        for node in [item, *item.get("terms", [])]:
+            for key in ("part", "a", "b", "by"):
+                if node.get(key) in role_map:
+                    node[key] = role_map[node[key]]
+    return AssemblyRequirements.model_validate(data)
+
+
+def evaluate_requirements(
+    scene: AssemblyScene | None, requirements: AssemblyRequirements | None, *, role_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    return _evaluate(_Evidence(scene) if scene else None, requirements, role_map or {})
+
+
+def evaluate_design(
+    scene: AssemblyScene | None, constraints: AssemblyRequirements | None,
+    requirements: AssemblyRequirements | None, role_map: dict[str, str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """One immutable measurement pass; project and independent verdicts never share a check list."""
     evidence = _Evidence(scene) if scene else None
+    return _evaluate(evidence, constraints, role_map), _evaluate(evidence, requirements, role_map)
+
+
+def _evaluate(
+    evidence: _Evidence | None, requirements: AssemblyRequirements | None, role_map: dict[str, str],
+) -> dict[str, Any]:
+    scene = evidence.scene if evidence else None
     result: dict[str, Any] = {"status": "unverified", "checks": []}
+    checks = result["checks"]
+    if role_map:
+        result["role_map"] = role_map
+    if evidence is not None:
+        available = sorted(evidence.by_part)
+        result["available_designs"] = available
+        for role, design in role_map.items():
+            if design not in available or (role != design and role in available):
+                checks.append({"id": f"binding:{role}", "kind": "binding", "status": "failed",
+                               "detail": f"missing or ambiguous role {role!r} -> {design!r}; available: {available}"})
     if requirements is None:
         result["reason"] = "no requirements supplied"
+        if checks:
+            result["status"] = "failed"
     else:
-        checks = result["checks"]
-        for item in requirements.checks:
+        mapped = bind_roles(requirements, role_map)
+        for item in mapped.checks:
             status, detail, size = evidence.check(item) if evidence else ("unverified", "no assembled scene", None)
-            check = {"id": item.id, "kind": item.kind, "status": status, "detail": detail}
+            check: dict[str, Any] = {"id": item.id, "kind": item.kind, "status": status, "detail": detail}
             if size is not None:
                 check["measurement"] = size
             checks.append(check)
-        statuses = {check["status"] for check in checks}
+        statuses = {check["status"] for check in checks if check["kind"] != "preference"} or {"unverified"}
         result["requirements"] = requirements.model_dump(mode="json")
         result["status"] = "failed" if "failed" in statuses else "unverified" if "unverified" in statuses else "ok"
     if evidence is not None:

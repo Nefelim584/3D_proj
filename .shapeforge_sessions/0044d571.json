@@ -1,0 +1,25 @@
+{
+  "type": "plan",
+  "session_id": "0044d571",
+  "user_prompt": "A round wooden handle, 6 cm diameter and 50 cm long.",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "0044d571_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "failed",
+      "result": null,
+      "error": "assembly replay request mismatch at call 1",
+      "started_at": "2026-12-14T11:09:10.011916",
+      "completed_at": "2026-12-14T11:09:10.012064"
+    }
+  ],
+  "created_at": "2026-12-14T11:09:10.010771",
+  "metadata": {
+    "assembly_stage": "compose"
+  }
+}

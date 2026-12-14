@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {
+      "kind": "support",
+      "id": "below",
+      "part": "bar",
+      "by": "stem"
+    },
+    {
+      "id": "stem-color",
+      "kind": "surface",
+      "part": "stem",
+      "base_color": "#cc2222",
+      "rgb_tolerance": 10
+    },
+    {
+      "id": "bar-color",
+      "kind": "surface",
+      "part": "bar",
+      "base_color": "#2244cc",
+      "rgb_tolerance": 10
+    }
+  ]
+}

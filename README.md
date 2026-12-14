@@ -494,6 +494,59 @@ are recorded for each part. A final size that differs from the planned
 envelope is reported as a warning in `assembly_scene.json`, not treated as a
 failure: warning text is trace evidence, while bounds inconsistency is a bug.
 
+#### User design brief (F02)
+
+`make a4 BRIEF=project.json` or `shapeforge assembly-compose --brief project.json "A desk sign"`
+adds design instructions to the original request on every planning pass. The
+file is optional. It is **visible to the model**; keep acceptance data in the
+separate `--requirements` file. For example:
+
+```json
+{
+  "schema_version": 1,
+  "language": "en",
+  "purpose": "Desk sign",
+  "composition": ["one base", "one panel"],
+  "relations": ["panel stands on the base"],
+  "style": "Art Deco",
+  "detail_priorities": ["silhouette", "fine grain"],
+  "surfaces": {"sign": "satin walnut"},
+  "view_distance_m": "75 cm",
+  "role_map": {"sign": "panel"},
+  "constraints": [
+    {"id": "width", "kind": "exact", "axis": "x", "meters": "400 mm", "tolerance_m": "1 mm"},
+    {"id": "depth", "kind": "range", "axis": "y", "min_m": "8 cm", "max_m": "12 cm"},
+    {"id": "stack", "kind": "relative", "axis": "z",
+     "terms": [{"part": "sign", "axis": "z"}, {"part": "base", "axis": "z"}]},
+    {"id": "copies", "kind": "count", "part": "sign", "count": 1},
+    {"id": "finish", "kind": "forbidden", "part": "sign", "pattern": "weave"},
+    {"id": "edges", "kind": "preference", "detail": "slightly rounded edges"}
+  ]
+}
+```
+
+Bare lengths are metres. `exact` and `relative` default to zero tolerance;
+`range` includes both endpoints. A relative target is the sum of the reference
+spans times their `factor` (default 1), plus `offset_m` (default 0). All spans
+come from placed meshes. Copies with different reference spans leave the
+equation unverified. `forbidden` excludes a material pattern on a present
+design, not an absent ID. Preferences are advisory. Explicit whole-object
+dimensions and total counts in English or Russian are checked for conflicts
+before generation. Unclear prose is not a source of numeric tolerances.
+
+`role_map` maps a stable role to one exact planner design ID, e.g. `sign` →
+`panel`, for both files. Omit it for matching names. Mapping alone does not
+change a replay's model requests. Unknown or ambiguous names fail; there is
+no matching by colour, shape or size. `assembly_report.json` records the
+original and normalized input (`design_brief`), identifiers and sources
+(`design_record`), and `brief_validation`. Mandatory violations prevent
+publication even if the independent checks pass. `verdicts` separates
+technical completion, independent conformance and final visual assessment.
+A layout preview is not a review of the final render: visual remains
+`unverified` even for a technically accepted export.
+
+#### Independent checks
+
 Pass `--requirements requirements.json` to check independently specified
 requirements against the placed meshes and assigned PBR recipes. Without
 that file, the CLI checks unambiguous overall dimensions it can extract
@@ -528,7 +581,14 @@ hide. `support` checks that the specified `by` parts are joined below the
 supported parts at touching bounds, or checks ground contact if `by` is `null`.
 It does not certify stability. `surface` checks the assigned base color and/or
 pattern (`uniform`, `noise`, `bands`, `weave`), not lighting or rendered
-appearance. Use `unverified` with a `detail` for requirements needing visual
+appearance. `section_span` measures a mesh cut at `fraction` of the placed
+part's world `axis` extent along a different `across` axis. `clearance`
+checks the minimum clear radius through a part along its centered world axis,
+including obstructions inside the opening. `texture` requires both a minimum
+base-to-tint difference in at least one sRGB byte channel (`min_rgb_delta`)
+and a minimum configured relief (`min_relief_m`). It does not certify the
+visibility of the baked pattern under specific lighting.
+Use `unverified` with a `detail` for requirements needing visual
 review. Requirements do not select a family, supply geometry, or change the
 model's plan.
 
@@ -568,10 +628,27 @@ python -m benchmarks.run_assembly live --case plaque-single --seed 42 --output o
 python -m benchmarks.run_assembly replay --case plaque-single --recording PATH --output out/assembly-a11
 ```
 
-Use `--baseline PATH` to compare matching cases and configuration. The report
-separates deviation from explicit dimensions from deviation from the planner's
-estimate. Peak process-tree RSS is sampled, not a hard memory limit. Fixed
-seeds do not guarantee identical outputs across binaries or model versions.
+The [evaluation protocol](benchmarks/assembly_v1/protocol.json) reserves a
+holdout before any live run. Fixed candidates exercise both splits. Live
+and replay runs default to development; `live --split holdout` requires
+the entire reserved set and its registered seeds. Do not tune prompts
+against these cases. `experiment.json` records selection, exclusion reasons,
+views and the independent checks (lengths and tolerances in metres, RGB
+tolerance in byte values, roundness as a relative error) before sampling.
+The descriptive review notes do not count as machine-verified checks.
+
+Use `--baseline PATH` to compare matching cases and configuration. Preserve
+`ASSEMBLY_VISUAL_REVIEW=1` for replay if it was set when recording. Compare
+`baseline.json` reports within a mode, not across live and recorded replies.
+`first_pass_fraction` counts accepted or offline-verified runs without retry
+calls over all selected runs, including failures. Stage summaries exclude
+reused and skipped steps from their denominators. A missing token count is
+unknown, not zero. Artifact bytes come from the publication manifest; GLB
+texels count stored base-level images, not instances or color channels.
+Step RSS snapshots are cumulative process high-water marks at the end of
+each step, not isolated allocations. Peak process-tree RSS is sampled
+separately, not a hard memory limit. Fixed seeds do
+not guarantee identical outputs across binaries or model versions.
 
 To re-verify a past run without another model call:
 

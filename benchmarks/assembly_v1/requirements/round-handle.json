@@ -8,6 +8,20 @@
       "meters": 0.5
     },
     {
+      "id": "diameter-x",
+      "kind": "size",
+      "axis": "x",
+      "meters": 0.06,
+      "tolerance_m": 0.001
+    },
+    {
+      "id": "diameter-y",
+      "kind": "size",
+      "axis": "y",
+      "meters": 0.06,
+      "tolerance_m": 0.001
+    },
+    {
       "id": "round-section",
       "kind": "round",
       "part": "handle",

@@ -24,8 +24,10 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
+from .assembly_constraints import Constraint, Count, Exact, Preference
 from .assembly_limits import MAX_PART_LENGTH_M, check_prompt_budget
 from .assembly_quality import AssemblyRequirements
+from .units import parse_length
 from .wire_json import read_json_object
 
 __all__ = [
@@ -270,19 +272,13 @@ def _confined_path(value: object, base: Path, label: str) -> Path:
 # finish, texture and joint placement become explicit ``unverified`` checks
 # instead of criteria a generator could satisfy by accident.
 
-_UNIT_METERS: dict[str, float] = {
-    "mm": 0.001,
-    "millimetre": 0.001,
-    "millimeter": 0.001,
-    "cm": 0.01,
-    "centimetre": 0.01,
-    "centimeter": 0.01,
-    "m": 1.0,
-    "metre": 1.0,
-    "meter": 1.0,
+_UNIT_NAMES = {
+    "millimetre": "mm", "millimeter": "mm", "мм": "mm",
+    "centimetre": "cm", "centimeter": "cm", "см": "cm",
+    "metre": "m", "meter": "m", "м": "m",
 }
-_UNIT_ALT = r"(?:millimet(?:re|er)s?|centimet(?:re|er)s?|met(?:re|er)s?|mm|cm|m)"
-_NUMBER = r"\d+(?:\.\d+)?"
+_UNIT_ALT = r"(?:millimet(?:re|er)s?|centimet(?:re|er)s?|met(?:re|er)s?|mm|cm|m|мм|см|м)"
+_NUMBER = r"\d+(?:[.,]\d+)?"
 
 _SIZE_SUFFIX = re.compile(
     rf"(?P<value>{_NUMBER})\s*(?P<unit>{_UNIT_ALT})\s*(?:-|\s)?\s*"
@@ -290,14 +286,15 @@ _SIZE_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 _SIZE_PREFIX = re.compile(
-    rf"\b(?:overall\s+)?(?P<axis>width|depth|height)\s*(?:of|is|equals|=|:)?\s*"
+    rf"\b(?:(?:overall|общая|габаритная)\s+)?(?P<axis>width|depth|height|ширина|глубина|высота)"
+    rf"\s*(?:of|is|equals|=|:)?\s*"
     rf"(?P<value>{_NUMBER})\s*(?P<unit>{_UNIT_ALT})\b",
     re.IGNORECASE,
 )
 _TRIPLE_SIZE = re.compile(
-    rf"\b(?:size|dimensions?)\s*(?:of|is|equals|=|:)?\s*"
-    rf"(?P<a>{_NUMBER})\s*(?P<ua>{_UNIT_ALT})?\s*(?:x|×)\s*"
-    rf"(?P<b>{_NUMBER})\s*(?P<ub>{_UNIT_ALT})?\s*(?:x|×)\s*"
+    rf"\b(?:size|dimensions?|размеры|габариты)\s*(?:of|is|equals|=|:)?\s*"
+    rf"(?P<a>{_NUMBER})\s*(?P<ua>{_UNIT_ALT})?\s*[xх×]\s*"
+    rf"(?P<b>{_NUMBER})\s*(?P<ub>{_UNIT_ALT})?\s*[xх×]\s*"
     rf"(?P<c>{_NUMBER})\s*(?P<uc>{_UNIT_ALT})\b",
     re.IGNORECASE,
 )
@@ -309,13 +306,18 @@ _AXIS_FOR_WORD = {
     "tall": "z",
     "high": "z",
     "height": "z",
+    "ширина": "x",
+    "глубина": "y",
+    "высота": "z",
 }
-_GLOBAL_MARKER = re.compile(r"\b(?:overall|total|in total|whole|entire|footprint|envelope)\b", re.IGNORECASE)
-_NEGATION = re.compile(r"\b(?:not|never|without|no longer|excluding|exclude)\b", re.IGNORECASE)
+_GLOBAL_MARKER = re.compile(
+    r"\b(?:overall|total|in total|whole|entire|footprint|envelope|общая|общие|габаритная|габариты)\b", re.IGNORECASE,
+)
+_NEGATION = re.compile(r"\b(?:not|never|without|no longer|excluding|exclude|не|без|кроме)\b", re.IGNORECASE)
 _HEDGE = re.compile(
     r"\b(?:about|approximately|approx\.?|roughly|around|circa|nearly|almost|nominal(?:ly)?|"
     r"at least|at most|no more than|no less than|up to|minimum|maximum|between|or so|"
-    r"plus or minus)\b|[±~]",
+    r"plus or minus|примерно|около|приблизительно|слегка|минимум|максимум|от|до)\b|[±~≈]",
     re.IGNORECASE,
 )
 _RANGE_TAIL = re.compile(r"\d\s*(?:-|–|—|to|through)\s*$", re.IGNORECASE)
@@ -429,9 +431,8 @@ def requirements_from_prompt(prompt: str) -> AssemblyRequirements | None:
     texture, joint placement, profile dimensions) are likewise
     ``unverified``.
 
-    English units and keywords only. A prompt in another language yields no
-    size checks (or ``None``), never a guess; callers report that as
-    ``unverified``.
+    Recognizes English and explicitly marked Russian overall dimensions.
+    Unrecognized descriptions never become guessed numeric constraints.
 
     Returns ``None`` when the prompt yields no check. The result is advisory
     and must never be used to satisfy strict acceptance without a file.
@@ -522,6 +523,50 @@ def requirements_from_prompt(prompt: str) -> AssemblyRequirements | None:
     return AssemblyRequirements.model_validate({"schema_version": 1, "checks": checks})
 
 
+_QUANTITY = re.compile(
+    r"(?<![\d.,])\b(?P<count>one|two|three|four|five|six|seven|eight|nine|ten|\d{1,4})\s+"
+    r"(?P<noun>parts|pieces|instances|детал(?:и|ей|ь)|экземпляр(?:а|ов)?|[a-z]{3,}s|[а-яё]{3,})\b", re.I,
+)
+_TOTAL_NOUN = re.compile(r"parts|pieces|instances|детал(?:и|ей|ь)|экземпляр(?:а|ов)?", re.I)
+_ALTERNATIVE = re.compile(r"\b(?:or|either|или|либо)\b", re.I)
+
+
+def prompt_constraints(prompt: str) -> list[tuple[Constraint, str]]:
+    """Only explicit overall spans and quantities have an unambiguous measurement target."""
+    checks: list[tuple[Constraint, str]] = []
+    quantities: dict[str, int] = {}
+    for sentence in _sentences(prompt):
+        if _ALTERNATIVE.search(sentence):
+            checks.append((Preference(id=f"text-{len(checks)}", kind="preference", detail=sentence.strip()[:400]),
+                           sentence))
+            continue
+        problems: list[str] = []
+        for mention in _sentence_mentions(sentence, problems):
+            checks.append((Exact.model_validate({
+                "id": f"text-{len(checks)}", "kind": "exact", "axis": mention.axis, "meters": mention.meters,
+            }), mention.text))
+        if problems:
+            checks.append((Preference(id=f"text-{len(checks)}", kind="preference", detail=_join(problems)), sentence))
+        for match in _QUANTITY.finditer(sentence):
+            noun = match["noun"].lower()
+            prefix = _clause_prefix(sentence, match.start())
+            if noun in _COUNT_NOUN_STOP or _HEDGE.search(prefix) or _NEGATION.search(prefix):
+                continue
+            raw = match["count"].lower()
+            count = int(raw) if raw.isdigit() else _COUNT_WORDS.get(raw, 1)
+            if _TOTAL_NOUN.fullmatch(noun):
+                checks.append((Count(id=f"text-{len(checks)}", kind="count", count=count), match[0]))
+            elif re.match(r"\s*(?:[,;.]|$|and\b|и\b)", sentence[match.end():], re.I):
+                # Repeated, identical nouns only. Do not invent a singular ID or bind it to a mesh.
+                prior = quantities.setdefault(noun, count)
+                if prior != count:
+                    raise ValueError(f"conflicting counts for {noun}: {prior} and {count}; "
+                                     "specify a single count or name the separate groups")
+                detail = f"quantity without an explicit design ID: {match[0][:300]}"
+                checks.append((Preference(id=f"text-{len(checks)}", kind="preference", detail=detail), match[0]))
+    return checks
+
+
 def _size_mentions(prompt: str) -> tuple[list[_SizeMention], list[str]]:
     mentions: list[_SizeMention] = []
     problems: list[str] = []
@@ -547,7 +592,8 @@ def _sentence_mentions(sentence: str, problems: list[str]) -> list[_SizeMention]
             or bool(_GLOBAL_MARKER.search(raw.text))
             or (not _part_words(raw.tail) and bool(_GLOBAL_MARKER.search(raw.tail)))
         )
-        if _HEDGE.search(raw.prefix) or _HEDGE.search(raw.tail) or _RANGE_TAIL.search(raw.prefix):
+        if (_HEDGE.search(raw.prefix) or _HEDGE.search(raw.tail) or _RANGE_TAIL.search(raw.prefix)
+                or re.match(r"\s*(?:[-–—]|to\b|through\b|до\b)", raw.tail, re.IGNORECASE)):
             _remember(problems, f"hedged or ranged size {raw.text!r}")
             previous, previous_whole = raw, False
             continue
@@ -630,7 +676,7 @@ _STRUCTURAL = frozenset(
         "meters",
     }
 )
-_WORD = re.compile(r"[A-Za-z]+")
+_WORD = re.compile(r"[A-Za-zА-Яа-яЁё]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -714,13 +760,7 @@ def _to_meters(value: str, unit: str) -> float | None:
     key = unit.lower()
     if key.endswith("s"):
         key = key[:-1]
-    factor = _UNIT_METERS.get(key)
-    if factor is None:
-        return None
-    try:
-        meters = float(value) * factor
-    except ValueError:
-        return None
+    meters = round(parse_length(value.replace(",", ".") + _UNIT_NAMES.get(key, key)), 12)
     return meters if meters > 0 else None
 
 
@@ -731,7 +771,7 @@ def _repeated_counts(prompt: str) -> list[str]:
         if noun in _COUNT_NOUN_STOP:
             continue
         raw = match.group("count").lower()
-        if raw not in _COUNT_WORDS and not (raw.isdigit() and 2 <= int(raw) <= 10):
+        if raw not in _COUNT_WORDS and not (raw.isdigit() and len(raw) <= 2 and 2 <= int(raw) <= 10):
             continue
         if _NEGATION.search(_clause_prefix(prompt, match.start())):
             continue

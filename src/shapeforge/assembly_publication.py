@@ -85,8 +85,11 @@ def _publication_status(report: dict[str, Any]) -> PublicationStatus:
     if report["status"] != "ok" or report["acceptance"]["status"] != "ok":
         return "failed"
     conformance = report["conformance"]["status"]
-    if conformance == "failed":
+    brief = report.get("brief_validation", {})
+    if conformance == "failed" or brief.get("status") == "failed":
         return "rejected"
+    if brief.get("mandatory") and brief["status"] != "ok":
+        return "unverified"
     if conformance != "ok" or report["export"]["status"] != "ok":
         return "unverified"
     return "accepted"
@@ -142,10 +145,19 @@ class AssemblyAttempt:
                 report.update(status="failed", failed_step="Assembly export validation", error=error)
                 report["export"].update(status="failed", error=error)
         status = _publication_status(report)
+        # A strict CLI exit is not a technical failure, and a zero-roll layout is not the final render.
+        technical = "ok" if report["export"]["status"] == "ok" else "unverified"
+        report["verdicts"] = {
+            "technical": "failed" if status == "failed" else technical,
+            "independent": (report["conformance"]["status"]
+                            if report["conformance"].get("source") == "file" else "unverified"),
+            "visual": "unverified",
+        }
         if strict and status != "accepted" and report["status"] == "ok":
             detail = ", ".join(
                 f"{key}={report[key]['status']}"
-                for key in ("export", "acceptance", "conformance") if report[key]["status"] != "ok"
+                for key in ("export", "acceptance", "conformance", "brief_validation")
+                if key in report and report[key]["status"] != "ok"
             )
             report.update(status="failed", failed_step="Assembly acceptance", error=detail)
         bucket = self.root / ("accepted" if status == "accepted" else "diagnostics")

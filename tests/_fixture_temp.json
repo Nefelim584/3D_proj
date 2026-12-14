@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "case_id": "f01_defect_1_extra_radial_points",
+  "kind": "known_negative",
+  "scene": {
+    "parts": [
+      {
+        "id": "handle",
+        "purpose": "round wooden handle",
+        "size_m": [
+          0.04,
+          0.04,
+          0.25
+        ],
+        "up": "+z",
+        "front": "-y",
+        "surface": {
+          "description": "карандашная ручка, круглый профиль",
+          "visible_pattern": false
+        },
+        "anchors": [
+          {
+            "id": "a0",
+            "position": [
+              0.5,
+              0.5,
+              0.0
+            ],
+            "normal": "-z"
+          }
+        ]
+      }
+    ],
+    "joints": [
+      {
+        "parent": {
+          "instance": "head",
+          "anchor": "a0"
+        },
+        "child": {
+          "instance": "handle",
+          "anchor": "a0"
+        }
+      }
+    ]
+  },
+  "expected": {
+    "status": "failed",
+    "checks": {
+      "geometry_per_part": "failed",
+      "model_chosen_construction": "failed"
+    }
+  }
+}

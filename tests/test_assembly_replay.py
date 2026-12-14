@@ -83,6 +83,11 @@ def test_recorded_model_replies_reach_the_same_checks_without_a_provider(tmp_pat
         assert after["metrics"]["model_calls"] == 4
         assert after["metrics"]["prompt_tokens"] == 48
         assert after["metrics"]["completion_tokens"] == 28
+        steps = after["metrics"]["steps"]
+        assert sum(step["model_calls"] for step in steps) == 4
+        assert sum(step["prompt_tokens"] for step in steps) == 48
+        assert sum(step["completion_tokens"] for step in steps) == 28
+        assert steps[-1]["status"] == "skipped" and steps[-1]["model_calls"] == 0
         assert after["conformance"]["planner_size_delta_m"] == [0, 0, 0]
 
 

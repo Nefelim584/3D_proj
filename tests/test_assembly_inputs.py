@@ -218,7 +218,9 @@ def test_extraction_rejects_non_string_and_oversized_prompts() -> None:
 def test_corpus_has_the_versioned_size_and_shape() -> None:
     corpus = load_corpus(_CORPUS)
     assert corpus.schema_version == 1
-    assert 8 <= len(corpus.cases) <= 12
+    assert {"tee-finish", "open-bore", "organic-neck", "cushion-seam", "relief-pattern", "inverted-support"} <= {
+        case.id for case in corpus.cases
+    }
     for case in corpus.cases:
         assert case.prompt.strip()
         assert case.expected_verdict in {"ok", "failed", "unverified"}

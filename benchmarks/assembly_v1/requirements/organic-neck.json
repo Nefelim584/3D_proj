@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {
+      "id": "waist",
+      "kind": "section_span",
+      "part": "body",
+      "axis": "z",
+      "across": "x",
+      "fraction": 0.5,
+      "meters": 0.05,
+      "tolerance_m": 0.001
+    },
+    {
+      "id": "lower",
+      "kind": "section_span",
+      "part": "body",
+      "axis": "z",
+      "across": "x",
+      "fraction": 0.05,
+      "meters": 0.098,
+      "tolerance_m": 0.003
+    },
+    {
+      "id": "upper",
+      "kind": "section_span",
+      "part": "body",
+      "axis": "z",
+      "across": "x",
+      "fraction": 0.95,
+      "meters": 0.098,
+      "tolerance_m": 0.003
+    },
+    {
+      "id": "smooth",
+      "kind": "unverified",
+      "detail": "Review continuity of the organic silhouette between sections."
+    }
+  ]
+}

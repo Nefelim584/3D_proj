@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -45,13 +47,14 @@ class ReplayAssemblyClient(LLMClient):
         data = read_json_object(path, max_bytes=MAX_REPLAY_BYTES)
         self.model = data.get("model")
         self.supports_json_schema = data.get("json_schema")
-        self.calls = data.get("calls")
+        calls = data.get("calls")
         if (
             type(data.get("schema_version")) is not int or data["schema_version"] != REPLAY_VERSION
             or not isinstance(self.model, str) or type(self.supports_json_schema) is not bool
-            or not isinstance(self.calls, list) or not 1 <= len(self.calls) <= _MAX_REPLAY_CALLS
+            or not isinstance(calls, list) or not 1 <= len(calls) <= _MAX_REPLAY_CALLS
         ):
             raise ValueError("invalid or empty assembly replay")
+        self.calls = calls
         for entry in self.calls:
             if (
                 not isinstance(entry, dict) or not isinstance(entry.get("request_sha256"), str)
@@ -99,6 +102,28 @@ class MeasuredAssemblyClient(LLMClient):
         self._transcript: list[dict[str, Any]] = []
         self._bytes = 1024  # framing and metadata budget
         self._incomplete = False
+        self._steps: list[dict[str, Any]] = []
+
+    @contextmanager
+    def measure_step(self, stage: str) -> Iterator[dict[str, Any]]:
+        """Attribute sequential A4 calls, including failed attempts and cached steps."""
+        started = time.perf_counter()
+        calls, reported = self.model_calls, self.token_calls
+        sent, received = self.prompt_tokens, self.completion_tokens
+        step: dict[str, Any] = {"stage": stage}
+        try:
+            yield step
+        finally:
+            total = self.model_calls - calls
+            with_usage = self.token_calls - reported
+            step.update(
+                elapsed_s=round(time.perf_counter() - started, 6), model_calls=total,
+                calls_with_token_usage=with_usage,
+                prompt_tokens=self.prompt_tokens - sent if with_usage == total else None,
+                completion_tokens=self.completion_tokens - received if with_usage == total else None,
+                rss_high_water_at_end=_peak_rss(),
+            )
+            self._steps.append(step)
 
     async def chat_with_functions(
         self, messages: list[dict[str, Any]], functions: list[dict[str, Any]],
@@ -150,10 +175,11 @@ class MeasuredAssemblyClient(LLMClient):
         return {
             "elapsed_s": round(time.perf_counter() - self.started, 6),
             "model_s": round(self.model_seconds, 6),
+            "steps": self._steps,
             "model_calls": self.model_calls,
             "calls_with_token_usage": self.token_calls,
-            "prompt_tokens": self.prompt_tokens if self.token_calls else None,
-            "completion_tokens": self.completion_tokens if self.token_calls else None,
+            "prompt_tokens": self.prompt_tokens if self.token_calls == self.model_calls else None,
+            "completion_tokens": self.completion_tokens if self.token_calls == self.model_calls else None,
             **_peak_rss(),
         }
 
@@ -207,8 +233,9 @@ def _launcher_metadata() -> dict[str, Any]:
     except ValueError:
         return {}
     result: dict[str, Any] = {}
-    if isinstance(digest := data.get("model_sha256"), str) and _SHA256.fullmatch(digest):
-        result["model_sha256"] = digest
+    for key in ("model_sha256", "projector_sha256"):
+        if isinstance(digest := data.get(key), str) and _SHA256.fullmatch(digest):
+            result[key] = digest
     if isinstance(label := data.get("llama_server_version"), str) and len(label) <= 256:
         result["llama_server_version"] = label
     return result
@@ -227,6 +254,13 @@ def assembly_configuration(
         "mode": "replay" if replay_sha256 else "live",
         "replay_sha256": replay_sha256,
         "model_sha256": None,
+        "projector_sha256": None,
+        "machine": {
+            "system": platform.system(), "release": platform.release(), "architecture": platform.machine(),
+            "logical_cpus": os.cpu_count(), "python": platform.python_version(),
+            "ram_bytes": os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+            if hasattr(os, "sysconf_names") and "SC_PHYS_PAGES" in os.sysconf_names else None,
+        },
         "llama_server_version": None,
         **(_launcher_metadata() if not replay_sha256 else {}),
     }

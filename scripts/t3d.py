@@ -15,12 +15,14 @@ import sys
 import time
 from pathlib import Path
 from tempfile import mkdtemp
+from typing import Any
 
 import httpx
 
+from shapeforge.assembly_brief import build_design_brief, read_project
 from shapeforge.assembly_inputs import read_requirements
 from shapeforge.assembly_limits import MAX_PROMPT_BYTES
-from shapeforge.assembly_quality import AssemblyRequirements
+from shapeforge.assembly_quality import bind_roles
 from shapeforge.llm_clients import LOCAL_LLAMA_CONTEXT_TOKENS
 from shapeforge.wire_json import decode_json_object, read_json_object
 
@@ -32,7 +34,7 @@ ASSEMBLY_COMMANDS = {
 }
 USAGE = (
     "Использование: scripts/t3d.py [generative|a1|a2|a3] "
-    "или scripts/t3d.py a4 [--requirements JSON] [--strict-acceptance] "
+    "или scripts/t3d.py a4 [--brief JSON] [--requirements JSON] [--strict-acceptance] "
     "[--seed N] [--record-replay] [--output DIR]"
 )
 RUNTIME_ENV = "SHAPEFORGE_ASSEMBLY_RUNTIME"
@@ -213,12 +215,13 @@ def runtime_payload(runtime: dict[str, str] | None) -> str | None:
     """Serialize the whitelisted runtime fields into one bounded environment value."""
     if not runtime:
         return None
-    digest = runtime.get("model_sha256")
     version = runtime.get("llama_server_version")
     model_path = runtime.get("model_path")
     cleaned: dict[str, str] = {}
-    if isinstance(digest, str) and _DIGEST.fullmatch(digest):
-        cleaned["model_sha256"] = digest
+    for key in ("model_sha256", "projector_sha256"):
+        digest = runtime.get(key)
+        if isinstance(digest, str) and _DIGEST.fullmatch(digest):
+            cleaned[key] = digest
     if isinstance(version, str) and version.strip():
         cleaned["llama_server_version"] = version.strip()[:200]
     if isinstance(model_path, str) and model_path and "\x00" not in model_path:
@@ -241,6 +244,7 @@ def run_command(
     *,
     api_key: str | None = None,
     requirements: Path | None = None,
+    brief: Path | None = None,
     strict: bool = False,
     seed: int | None = None,
     record_replay: bool = False,
@@ -262,6 +266,8 @@ def run_command(
             str(output),
         ]
         if mode == "a4":
+            if brief is not None:
+                command += ["--brief", str(brief)]
             if requirements is not None:
                 command += ["--requirements", str(requirements)]
             if strict:
@@ -293,10 +299,10 @@ def run_command(
     env = None
     if api_key is not None or (mode == "a4" and runtime):
         env = dict(os.environ)
-    if api_key is not None:
-        env["SHAPEFORGE_LLAMA_API_KEY"] = api_key
-    if mode == "a4" and (payload := runtime_payload(runtime)):
-        env[RUNTIME_ENV] = payload
+        if api_key is not None:
+            env["SHAPEFORGE_LLAMA_API_KEY"] = api_key
+        if mode == "a4" and (payload := runtime_payload(runtime)):
+            env[RUNTIME_ENV] = payload
     return subprocess.run([*command, "--", prompt], env=env)
 
 
@@ -408,7 +414,9 @@ def env_controls() -> argparse.Namespace:
     values verbatim; the bare names serve direct invocation. Make expands the
     bare names before exporting them, so they cannot carry a literal ``$(...)``.
     """
-    options = argparse.Namespace(requirements=None, strict=False, seed=None, output=None)
+    options = argparse.Namespace(brief=None, requirements=None, strict=False, seed=None, output=None)
+    if raw := _env("T3D_BRIEF", "BRIEF"):
+        options.brief = Path(raw)
     if raw := _env("T3D_REQUIREMENTS", "REQUIREMENTS"):
         options.requirements = Path(raw)
     options.strict = _flag(_env("T3D_STRICT_ACCEPTANCE", "STRICT_ACCEPTANCE"), "STRICT_ACCEPTANCE")
@@ -436,6 +444,7 @@ def parse_launcher_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
         description="Compose an assembly with strict acceptance controls.",
         allow_abbrev=False,
     )
+    parser.add_argument("--brief", type=Path, metavar="JSON", help="User design inputs shared with the planner")
     parser.add_argument("--requirements", metavar="JSON", help="Independently authored requirements file")
     parser.add_argument(
         "--strict-acceptance",
@@ -450,6 +459,7 @@ def parse_launcher_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
     parser.add_argument("--output", metavar="DIR", help="Parent for this run's exclusive run-* directory")
     options = parser.parse_args(rest)
     defaults = env_controls()
+    options.brief = options.brief or defaults.brief
     options.requirements = Path(options.requirements) if options.requirements is not None else defaults.requirements
     options.strict = options.strict or defaults.strict
     options.seed = defaults.seed if options.seed is None else options.seed
@@ -457,15 +467,14 @@ def parse_launcher_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
     return mode, options
 
 
-def snapshot_requirements(requirements: AssemblyRequirements, output: Path) -> Path:
+def _snapshot(data: dict[str, Any], output: Path, name: str) -> Path:
     """Freeze the validated file so later edits to the original cannot reach the CLI."""
     directory = output / "launcher"
-    directory.mkdir(mode=0o700)
-    path = directory / "requirements.json"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / name
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(requirements.model_dump(mode="json"), stream, indent=2, sort_keys=True)
-        stream.write("\n")
+        json.dump(data, stream, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return path
 
 
@@ -503,16 +512,27 @@ def main(argv: list[str] | None = None) -> int:
         pass
     mode, options = parse_launcher_args(sys.argv[1:] if argv is None else argv)
     requirements = None
+    project = None
     if mode == "a4":
         try:
             requirements = read_requirements(options.requirements, strict=options.strict)
+            if options.brief:
+                project = read_project(options.brief)
         except (OSError, ValueError) as exc:
             raise SystemExit(f"Требования не приняты: {exc}") from None
     prompt = read_prompt(mode)
     if not prompt:
         raise SystemExit("Промпт не введён.")
+    if mode == "a4":
+        try:
+            brief = build_design_brief(prompt, project)
+            if requirements:
+                bind_roles(requirements, brief.project.role_map)
+        except ValueError as exc:
+            raise SystemExit(f"Противоречие или ошибка в параметрах проекта: {exc}") from None
     output = _run_root(options.output if mode == "a4" else None)
-    snapshot = snapshot_requirements(requirements, output) if requirements is not None else None
+    snapshot = _snapshot(requirements.model_dump(mode="json"), output, "requirements.json") if requirements else None
+    brief_snapshot = _snapshot(project, output, "brief.json") if project is not None else None
     log = output / "llm.log"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -560,6 +580,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         model = wait_for_model(server, base_url, log, api_key=api_key)
         runtime = discover_runtime(base_url, api_key=api_key) if mode == "a4" else None
+        if runtime is not None and (projector := env.get("LLAMA_ARG_MMPROJ")):
+            path = _model_file(str(Path(projector).absolute()))
+            if path is not None and (digest := _file_sha256(path)):
+                runtime["projector_sha256"] = digest
         result = run_command(
             mode,
             prompt,
@@ -568,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
             model,
             api_key=api_key,
             requirements=snapshot,
+            brief=brief_snapshot,
             strict=options.strict,
             seed=options.seed,
             record_replay=options.record_replay,

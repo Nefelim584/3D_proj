@@ -866,6 +866,8 @@
     "status": "failed",
     "checks": {
       "handle-length": "ok",
+      "diameter-x": "ok",
+      "diameter-y": "failed",
       "round-section": "failed"
     }
   }

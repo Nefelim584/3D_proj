@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import MISSING
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from .assembly_acceptance import verify_assembly_acceptance
+from .assembly_brief import DesignBrief, build_design_brief, design_record, read_project
 from .assembly_export import (
     AssemblyScene,
     AssemblySceneError,
@@ -33,7 +34,7 @@ from .assembly_inputs import read_requirements, requirements_from_prompt
 from .assembly_limits import MAX_SCENE_BYTES, check_artifact_size, check_prompt_budget
 from .assembly_measurements import REPLAY_NAME, MeasuredAssemblyClient, ReplayAssemblyClient, assembly_configuration
 from .assembly_publication import AssemblyAttempt, stage_assembly_attempt
-from .assembly_quality import AssemblyRequirements, evaluate_requirements
+from .assembly_quality import AssemblyRequirements, bind_roles, evaluate_design, evaluate_requirements
 from .assets import AssetDatabase, AssetError
 from .core import REGISTRY, StructureError
 from .llm_clients import (
@@ -959,7 +960,7 @@ def _build_assembly_report(
 
 async def _run_assembly(
     args: argparse.Namespace, output_dir: Path, orchestrator: Orchestrator, *, stage: _AssemblyStage,
-    requirements: AssemblyRequirements | None,
+    requirements: AssemblyRequirements | None, brief: DesignBrief | None,
     attempt: AssemblyAttempt | None = None,
 ) -> int:
     prompt = args.prompt
@@ -976,7 +977,7 @@ async def _run_assembly(
                 if getattr(args, "visual_review", False):
                     context["visual_review"] = True
                 execution = await orchestrator.run(
-                    prompt, branch=PipelineBranch.ASSEMBLY, context=context,
+                    brief.planner_prompt() if brief else prompt, branch=PipelineBranch.ASSEMBLY, context=context,
                 )
             else:
                 execution = await orchestrator.run(prompt, branch=PipelineBranch.ASSEMBLY)
@@ -1015,13 +1016,24 @@ async def _run_assembly(
         scene = None
         if geometry and report["status"] == "ok":
             if stage == "compose":
-                scene = await _export_assembly_composition(args, report, output_dir, orchestrator)
+                export_meter: AbstractContextManager[dict[str, Any]] = (
+                    measured.measure_step("export") if isinstance(measured, MeasuredAssemblyClient) else nullcontext({})
+                )
+                with export_meter as sample:
+                    scene = await _export_assembly_composition(args, report, output_dir, orchestrator)
+                    sample["status"] = report["export"]["status"]
             else:
                 await _preview_assembly_parts(args, report, output_dir, orchestrator)
         if attempt is not None:
             report["acceptance"] = verify_assembly_acceptance(report)
+            assert brief is not None
+            report["design_brief"] = brief.report()
+            report["design_record"] = design_record(report, brief)
             inferred = requirements_from_prompt(prompt) if requirements is None else None
-            report["conformance"] = evaluate_requirements(scene, requirements or inferred)
+            report["brief_validation"], report["conformance"] = evaluate_design(
+                scene, brief.checks(), requirements or inferred, brief.bindings(),
+            )
+            report["brief_validation"]["mandatory"] = any(item.kind != "preference" for item in brief.constraints)
             report["conformance"]["source"] = "file" if requirements is not None else "prompt" if inferred else "none"
             if inferred is not None and report["conformance"]["status"] == "ok":
                 report["conformance"].update(
@@ -1078,6 +1090,12 @@ async def _run_assembly(
         print(f"Assembly: {report['assembly']['status']}")
         print(f"Export: {export['status']}{export_reason}")
         print(f"Pipeline checks: {report['acceptance']['status']}")
+        print(f"Design brief: {report['brief_validation']['status']}")
+        print(f"Final visual assessment: {report['verdicts']['visual']}")
+        for verdict in (report["brief_validation"], conformance):
+            for item in verdict["checks"]:
+                if item["status"] == "failed":
+                    print(f"{item['id']}: {item['detail']}")
         print(f"Requirements: {conformance['status']}" + (f" ({reason})" if reason else ""))
         print(f"Publication: {report['publication']['status']}")
         if "repair" in report:
@@ -1145,11 +1163,15 @@ def _start_assembly(
     args: argparse.Namespace, output_dir: Path, stage: _AssemblyStage, attempt: AssemblyAttempt | None,
 ) -> int:
     requirements = None
+    brief = None
     try:
         if attempt is not None:
+            brief = build_design_brief(args.prompt, read_project(args.brief))
             requirements = read_requirements(
                 Path(args.requirements) if args.requirements is not None else None, strict=args.strict_acceptance,
             )
+            if requirements:
+                bind_roles(requirements, brief.project.role_map)
         orchestrator = _build_assembly_orchestrator(args)
     except (OSError, ValueError, LLMError) as exc:
         report = _build_assembly_report(args.prompt, None, output_dir, setup_error=str(exc), stage=stage)
@@ -1157,6 +1179,8 @@ def _start_assembly(
         if attempt is not None:
             report["acceptance"] = verify_assembly_acceptance(report)
             report["conformance"] = evaluate_requirements(None, requirements)
+            if brief:
+                report["design_brief"] = brief.report()
             report, report_path = attempt.publish(report, strict=args.strict_acceptance, secrets=secrets)
         else:
             report = redact_content(report, secrets=secrets)
@@ -1164,7 +1188,8 @@ def _start_assembly(
         print(f"Error: {report['error']}\nReport: {report_path}", file=sys.stderr)
         return 2
     return asyncio.run(
-        _run_assembly(args, output_dir, orchestrator, stage=stage, requirements=requirements, attempt=attempt),
+        _run_assembly(args, output_dir, orchestrator, stage=stage, requirements=requirements,
+                      brief=brief, attempt=attempt),
     )
 
 
@@ -1852,6 +1877,7 @@ def main(argv: list[str] | None = None) -> int:
         blender.add_argument("--blender", help="Blender executable for preview exports (default: autodetect)")
         blender.add_argument("--no-blender", action="store_true", help="Write JSON only, without preview exports")
         if command == "assembly-compose":
+            p.add_argument("--brief", type=Path, metavar="JSON", help="User design inputs shared with the planner")
             p.add_argument(
                 "--visual-review", action="store_true",
                 help="Review renders of the generated meshes with a vision-capable model before composition",

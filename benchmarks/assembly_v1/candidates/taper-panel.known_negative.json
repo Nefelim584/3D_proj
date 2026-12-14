@@ -1,0 +1,220 @@
+{
+  "schema_version": 1,
+  "case_id": "taper-panel",
+  "kind": "known_negative",
+  "source": "authored",
+  "scene": {
+    "schema_version": 1,
+    "prompt": "An asymmetric panel with a straight left edge, tapering from 60 cm wide at the bottom to 30 cm at the top.",
+    "plan": {
+      "name": "fixture",
+      "size_m": [
+        0.6,
+        0.03,
+        0.3
+      ],
+      "root": "panel",
+      "parts": [
+        {
+          "id": "panel",
+          "purpose": "panel",
+          "size_m": [
+            0.6,
+            0.03,
+            0.3
+          ],
+          "up": "+z",
+          "front": "-y",
+          "anchors": []
+        }
+      ],
+      "instances": [
+        {
+          "id": "panel",
+          "part": "panel"
+        }
+      ],
+      "joints": []
+    },
+    "parts": [
+      {
+        "part_id": "panel",
+        "geometry": {
+          "method": "mesh",
+          "vertices_m": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0.6,
+              0,
+              0
+            ],
+            [
+              0.6,
+              0.03,
+              0
+            ],
+            [
+              0,
+              0.03,
+              0
+            ],
+            [
+              0,
+              0,
+              0.3
+            ],
+            [
+              0.6,
+              0,
+              0.3
+            ],
+            [
+              0.6,
+              0.03,
+              0.3
+            ],
+            [
+              0,
+              0.03,
+              0.3
+            ]
+          ],
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        },
+        "material": {
+          "base_color": "#ad9475",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      }
+    ],
+    "instances": [
+      {
+        "id": "panel",
+        "part": "panel",
+        "location": [
+          0,
+          0,
+          0.15
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ]
+      }
+    ],
+    "bounds": {
+      "min": [
+        -0.3,
+        -0.015,
+        0
+      ],
+      "max": [
+        0.3,
+        0.015,
+        0.3
+      ]
+    },
+    "size_m": [
+      0.6,
+      0.03,
+      0.3
+    ],
+    "warnings": [],
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 1200,
+        "resolution_y": 800,
+        "samples": 128,
+        "denoise": true
+      },
+      "camera": {
+        "direction": [
+          0.35,
+          -0.5,
+          0.95
+        ],
+        "focal_length": 50.0
+      },
+      "lighting": {
+        "rig": "THREE_POINT",
+        "params": {}
+      }
+    }
+  },
+  "expected": {
+    "status": "failed",
+    "checks": {
+      "quarter": "failed",
+      "upper": "failed",
+      "offset": "unverified"
+    }
+  }
+}

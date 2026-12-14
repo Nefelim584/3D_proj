@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "case_id": "relief-pattern",
+  "kind": "known_negative",
+  "source": "authored",
+  "scene": {
+    "schema_version": 1,
+    "prompt": "A tile with a contrasting woven pattern and fine surface relief of at least 0.3 mm.",
+    "plan": {
+      "name": "fixture",
+      "size_m": [
+        0.2,
+        0.15,
+        0.02
+      ],
+      "root": "tile",
+      "parts": [
+        {
+          "id": "tile",
+          "purpose": "tile",
+          "size_m": [
+            0.2,
+            0.15,
+            0.02
+          ],
+          "up": "+z",
+          "front": "-y",
+          "anchors": []
+        }
+      ],
+      "instances": [
+        {
+          "id": "tile",
+          "part": "tile"
+        }
+      ],
+      "joints": []
+    },
+    "parts": [
+      {
+        "part_id": "tile",
+        "geometry": {
+          "method": "mesh",
+          "vertices_m": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0.2,
+              0,
+              0
+            ],
+            [
+              0.2,
+              0.15,
+              0
+            ],
+            [
+              0,
+              0.15,
+              0
+            ],
+            [
+              0,
+              0,
+              0.02
+            ],
+            [
+              0.2,
+              0,
+              0.02
+            ],
+            [
+              0.2,
+              0.15,
+              0.02
+            ],
+            [
+              0,
+              0.15,
+              0.02
+            ]
+          ],
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        },
+        "material": {
+          "base_color": "#ad9475",
+          "roughness": 0.6,
+          "metallic": 0.0,
+          "texture": {
+            "pattern": {
+              "op": "weave",
+              "axis": "z",
+              "spacing_m": 0.003
+            },
+            "color": "#ad9475",
+            "roughness": 0.6,
+            "relief_m": 0
+          }
+        }
+      }
+    ],
+    "instances": [
+      {
+        "id": "tile",
+        "part": "tile",
+        "location": [
+          0,
+          0,
+          0.01
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ]
+      }
+    ],
+    "bounds": {
+      "min": [
+        -0.1,
+        -0.075,
+        0
+      ],
+      "max": [
+        0.1,
+        0.075,
+        0.02
+      ]
+    },
+    "size_m": [
+      0.2,
+      0.15,
+      0.02
+    ],
+    "warnings": [],
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 1200,
+        "resolution_y": 800,
+        "samples": 128,
+        "denoise": true
+      },
+      "camera": {
+        "direction": [
+          0.35,
+          -0.5,
+          0.95
+        ],
+        "focal_length": 50.0
+      },
+      "lighting": {
+        "rig": "THREE_POINT",
+        "params": {}
+      }
+    }
+  },
+  "expected": {
+    "status": "failed",
+    "checks": {
+      "woven": "ok",
+      "contrast": "failed"
+    }
+  }
+}

@@ -29,6 +29,7 @@ from shapeforge.assembly_agent import (
     plan_assembly,
     review_assembly_layout,
 )
+from shapeforge.assembly_measurements import MeasuredAssemblyClient
 from shapeforge.assets import AssetDatabase, default_asset_database
 from shapeforge.blender.client import BlenderDaemonClient
 from shapeforge.function_schemas import get_schemas_by_category
@@ -1354,7 +1355,17 @@ class Orchestrator:
 
             # Execute ready steps (could be parallelized)
             for step in ready_steps:
-                await self._execute_step(step, context)
+                if assembly_geometry and isinstance(self.llm_client, MeasuredAssemblyClient):
+                    with self.llm_client.measure_step(step.function) as sample:
+                        await self._execute_step(step, context)
+                        trace = _step_evidence(step, step.params, context, step.result, include_content=False)
+                        detail = trace.get("trace", {})
+                        sample.update(name=step.name, status=step.status.value, reused="reused_from_round" in detail,
+                                      retries=max(0, detail.get("attempts", 0) - 1))
+                        if errors := detail.get("validation_errors"):
+                            sample["first_error"] = errors[0]
+                else:
+                    await self._execute_step(step, context)
                 settled += 1
                 if step.status == StepStatus.COMPLETED:
                     completed.add(step.id)
