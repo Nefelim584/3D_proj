@@ -227,6 +227,15 @@ def _file_sha256(path: Path) -> str:
 
 
 @cache
+def code_identity() -> dict[str, Any]:
+    """Hashes of the code, schemas and prompts that can change an artifact.
+
+    Public because the cache needs the same identity: a result written by an
+    older builder must not be reused as though the executor were unchanged.
+    """
+    return _code_identity()
+
+
 def _code_identity() -> dict[str, Any]:
     sources = {
         str(path.relative_to(_ROOT)): _file_sha256(path)

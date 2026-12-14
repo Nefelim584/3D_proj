@@ -43,6 +43,11 @@ class PipelineStep:
     error: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    # Assembly DAG metadata (F05). Defaults keep other branches unchanged.
+    pass_name: str | None = None
+    key: str | None = None
+    executor: str | None = None
+    outcome: str | None = None
 
 
 @dataclass

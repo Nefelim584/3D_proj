@@ -169,8 +169,10 @@ def test_pipeline_adds_a_composition_step_after_every_material() -> None:
     ]
     steps = {step["name"]: step for step in execution.metadata["steps"]}
     composition_step = steps["Assembly Composition"]
-    assert len(composition_step["depends_on"]) == 2
-    assert all(dep.endswith(("_material_base", "_material_panel")) for dep in composition_step["depends_on"])
+    # Composition waits for both materials and both placement checks (F05).
+    assert len(composition_step["depends_on"]) == 4
+    assert all(dep.endswith(("_material_base", "_material_panel", "_placement_base", "_placement_panel"))
+               for dep in composition_step["depends_on"])
     assert all(dep.startswith(execution.session_id) for dep in composition_step["depends_on"])
     artifact = next(value for value in execution.artifacts.values() if "composition" in value)
     assert artifact["settings"] == {"joints": [{"child": "panel", "roll_deg": 0}]}

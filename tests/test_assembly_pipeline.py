@@ -76,12 +76,15 @@ def test_assembly_fans_out_once_per_design_with_only_neighbor_interfaces(monkeyp
     orch = Orchestrator(llm_client=model)
     result = asyncio.run(orch.run("Design a hand coffee grinder", branch=PipelineBranch.ASSEMBLY))
     assert "error" not in result.metadata
-    planner, *steps = result.metadata["steps"]
+    planner, blockout, *steps = result.metadata["steps"]
     assert planner["depends_on"] == []
+    # The blockout fixes proportions before any design work (F05).
+    assert blockout["name"] == "Assembly Blockout" and blockout["status"] == "completed"
+    assert blockout["depends_on"] == [planner["id"]]
     assert {s["name"] for s in steps} == {
         "Part Design: body", "Part Design: crank", "Part Design: knob", "Part Design: pad",
     }
-    assert all(s["status"] == "completed" and s["depends_on"] == [planner["id"]] for s in steps)
+    assert all(s["status"] == "completed" and s["depends_on"] == [blockout["id"]] for s in steps)
     assert model.requests[0] == {"prompt": "Design a hand coffee grinder"}
     assert len(model.requests) == 5
     requests = {ask["part"]["id"]: ask for ask in model.requests[1:]}
@@ -92,7 +95,8 @@ def test_assembly_fans_out_once_per_design_with_only_neighbor_interfaces(monkeyp
     assert "pad" not in json.dumps(requests["knob"])
     persisted = orch.session_store.load_plan(result.session_id)
     assert persisted is not None
-    assert {s.result["brief"]["part"] for s in persisted.steps[1:]} == set(requests)
+    design_steps = [s for s in persisted.steps if s.function == "assembly_part_design"]
+    assert {s.result["brief"]["part"] for s in design_steps} == set(requests)
 
 
 def test_invalid_assembly_plan_cannot_dispatch_part_calls(monkeypatch, tmp_path) -> None:
