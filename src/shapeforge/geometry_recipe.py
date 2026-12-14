@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections import Counter
-from collections.abc import Callable, Mapping
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, Literal, cast
 
@@ -29,9 +29,11 @@ from .deformations import (
     prepare_warp,
     refine_extrusion,
 )
+from .face_mesh import Solid as FaceSolid
+from .face_mesh import bevel_region, extrude_faces, inset, solidify
 from .geometry import Vec3
-from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
-from .path3d import PathFrames, cross, sub
+from .mesh_spec import Face, fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
+from .path3d import PathFrames, cross, dot, sub
 from .profile2d import Profile2D, SampledProfile, sample_profile
 from .quality_profile import active_profile
 from .recipe_types import RecipeModel
@@ -150,6 +152,35 @@ class Round(Bevel):
     steps: int = Field(ge=2, le=8)
 
 
+class SurfaceEdit(RecipeModel):
+    """Shared by inset, extrude_faces, solidify and region edge treatment."""
+    label: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,30}$")]
+    steps: int = Field(default=1, ge=1, le=8)
+    protect_seat: bool = True
+
+
+class Inset(SurfaceEdit):
+    amount_m: Length
+
+
+SignedLength = Annotated[float, Field(gt=-MAX_PART_LENGTH_M, lt=MAX_PART_LENGTH_M)] | Fraction | Parameter
+
+
+class ExtrudeFaces(SurfaceEdit):
+    distance_m: SignedLength  # negative sinks the region: a pocket
+    axis: Axis | None = None  # absent: face-region normal
+
+
+class Solidify(SurfaceEdit):
+    thickness_m: Length
+    direction: Literal["inward", "outward", "symmetric"] = "inward"
+    open_labels: list[Patch] = Field(default_factory=list, max_length=8)
+
+
+class FacesBevel(SurfaceEdit):
+    amount_m: Length
+
+
 class Tag(RecipeModel):
     tag: Identifier
 
@@ -171,7 +202,11 @@ class Region(RecipeModel):
     region: Identifier
 
 
-Patch = Annotated[str, Field(pattern=r"^(?:(?:hole|step):[0-9]{1,3}|feature:[a-z][a-z0-9_-]{0,39}:[0-9]{1,2})$")]
+# A region edit names its result `<label>:<source surface>`, e.g. rim_inset:cap:end.
+Patch = Annotated[str, Field(
+    pattern=r"^(?:(?:hole|step):[0-9]{1,3}|feature:[a-z][a-z0-9_-]{0,39}:[0-9]{1,2}"
+            r"|(?:cap|wall|hole|step|cut)(?::[a-z0-9]{1,24}){1,3}"
+            r"|[a-z][a-z0-9_]{0,30}:(?:cap|wall|hole|step|cut)(?::[a-z0-9]{1,24}){1,3})$")]
 Selector = (Literal["cap:start", "cap:end", "wall:outer", "wall:inner", "cut:start", "cut:end", "floor", "rim"]
             | Patch | Creator | Contact | Band | Tag)
 
@@ -210,6 +245,7 @@ class GeometryRecipe(RecipeModel):
     parameters: dict[Identifier, Positive | Fraction] = Field(default_factory=dict, max_length=16)
     inputs: dict[Identifier, Profile] = Field(default_factory=dict, max_length=4)
     free_anchors_m: dict[Identifier, Triple] | None = Field(default=None, max_length=16)
+    smooth_deg: float = Field(default=0, ge=0, le=180)
     regions: dict[Identifier, Selector] = Field(default_factory=dict, max_length=8)
     operations: list[Operation] = Field(min_length=1, max_length=MAX_NODES)
     output: Identifier
@@ -252,6 +288,10 @@ class Shape:
     deformation: PathFrames | None = None
     levels: tuple[float, ...] = ()
     modified: bool = False
+    seats: tuple[str, ...] = ()
+    inset_limit_m: float | None = None
+    smoothing: float = 0
+    measured_thickness_m: float | None = None
     csg: bool = False
 
 
@@ -271,6 +311,7 @@ class Mesh:
     grid: Grid | None = None
     markers: dict[str, Vec3] = field(default_factory=dict)
     boolean_report: dict[str, Any] | None = None
+    report: dict[str, Any] | None = None
 
 
 Points = tuple[tuple[float, float], ...]
@@ -475,6 +516,45 @@ def _boolean(inst: Instruction, values: dict[str, Value]) -> Mesh:
     return Mesh(result.vertices, result.faces, labels, markers=body.markers, boolean_report=result.report)
 
 
+REGION_EDITS = ("inset", "extrude_faces", "solidify", "edge_bevel")
+
+
+def _surface_edit(node: Operation, p: dict[str, Any], source: Shape | None,
+                  selected: tuple[str, ...]) -> Shape:
+    """Region edits never exceed the operative ceiling; reserve the full slot."""
+    params = node.params
+    assert source is not None and isinstance(params, SurfaceEdit)
+    if isinstance(params, Solidify):
+        nv, nf = procedural_limit("solidify")
+        kept = {name: surface for name, surface in source.surfaces.items()
+                if name not in params.open_labels}
+        inner = {f"{name}:inner": replace(surface, tags=(*surface.tags, "inner"))
+                 for name, surface in kept.items()}
+        surfaces = {**kept, **inner, params.label: Surface(node.id, (params.label, "rim_band"))}
+        return replace(source, vertices=nv, triangles=nf, limit_kind="solidify", modified=True,
+                       surfaces=surfaces, selection=tuple(params.open_labels))
+    if isinstance(params, Solidify):
+        names = set(params.open_labels)
+    else:
+        names = set(selected)
+    for name in names:
+        if name not in source.surfaces:
+            raise ValueError(f"selector: {name} is not a known surface")
+        if name.endswith(":inner") or ":inner" in name:
+            raise ValueError(f"selector: {name} is an inner shell surface and cannot be edited")
+        if params.protect_seat and name in source.seats:
+            raise ValueError(f"selector: {name} is a seating plane protected from editing")
+    if isinstance(params, ExtrudeFaces) and params.axis is not None:
+        if params.axis != source.axis:
+            raise ValueError(f"axis: region {sorted(names)} is normal to {source.axis}")
+    nv, nf = procedural_limit(node.op)
+    surfaces = source.surfaces.copy()
+    for name in names:
+        surfaces[f"{params.label}:{name}"] = Surface(node.id, (params.label,))
+    return replace(source, vertices=nv, triangles=nf, limit_kind=node.op, modified=True,
+                   surfaces=surfaces, selection=selected)
+
+
 def _direct(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
     vertices = p["vertices_m"]
     if any(max(face) >= len(vertices) for face in p["faces"]):
@@ -643,6 +723,46 @@ def _updated_grid(grid: Grid, vertices: list[Vec3]) -> Grid:
     return replace(grid, distances=tuple(distances))
 
 
+def _face_edit(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    node = inst.node
+    declared = node.params
+    resolved = inst.params
+    body = values[node.inputs["body"]]
+    assert isinstance(body, Mesh)
+    solid = FaceSolid(body.vertices, body.faces, body.labels or _face_labels(body, inst.shape))
+    region = set()
+    if not isinstance(declared, Solidify):
+        for name in inst.shape.selection:
+            region |= solid.by_label().get(name, set())
+        if not region:
+            raise ValueError(f"selector: {sorted(inst.shape.selection)} has no surviving faces")
+    assert isinstance(declared, SurfaceEdit)
+    original = solid.labels[min(region)] if region else declared.label
+    limit = None
+    measured = None
+    if isinstance(declared, Inset):
+        result, limit = inset(solid, region, resolved["amount_m"], f"{declared.label}:{original}")
+    elif isinstance(declared, ExtrudeFaces):
+        axis = declared.axis
+        distance = resolved["distance_m"]
+        if axis is None:
+            direction: Vec3 = (0.0, 0.0, distance)
+        else:
+            index = "xyz".index(axis)
+            direction = (distance if index == 0 else 0.0, distance if index == 1 else 0.0,
+                         distance if index == 2 else 0.0)
+        result = extrude_faces(solid, region, direction, f"{declared.label}:{original}")
+    elif isinstance(declared, Solidify):
+        result, measured = solidify(solid, resolved["thickness_m"], declared.direction, declared.label,
+                                    opened=declared.open_labels)
+    else:
+        assert isinstance(declared, FacesBevel)
+        result, limit = bevel_region(solid, region, resolved["amount_m"], declared.steps,
+                                     f"{declared.label}:{original}")
+    return Mesh(result.vertices, result.faces, result.labels, markers=body.markers,
+                report={"limit_m": limit} if limit is not None else {"measured_thickness_m": measured})
+
+
 def _check_mesh(inst: Instruction, value: Value) -> None:
     assert isinstance(value, Mesh)
     if isinstance(inst.node.params, Intersection) and inst.node.params.allow_empty and not value.vertices:
@@ -712,6 +832,14 @@ REGISTRY = {
     "round": Spec(Round, _EDGE, "body", _modify, _sweep, _check_mesh, {"amount_m": 0.02, "steps": 3},
                   optional="mask", selector=True),
     "mirror": Spec(Mirror, _BODY, "body", _modify, _reflect, _check_mesh, {"axis": "x"}),
+    "inset": Spec(Inset, _BODY, "body", _surface_edit, _face_edit, _check_mesh,
+                  {"label": "rim:inset", "amount_m": .01}, selector=True),
+    "extrude_faces": Spec(ExtrudeFaces, _BODY, "body", _surface_edit, _face_edit, _check_mesh,
+                          {"label": "wall:pocket", "distance_m": -.01}, selector=True),
+    "solidify": Spec(Solidify, _BODY, "body", _surface_edit, _face_edit, _check_mesh,
+                     {"label": "shell", "thickness_m": .003, "direction": "inward"}),
+    "edge_bevel": Spec(FacesBevel, _BODY, "body", _surface_edit, _face_edit, _check_mesh,
+                       {"label": "rim:fillet", "amount_m": .005, "steps": 3}, selector=True),
 }
 
 
@@ -819,6 +947,39 @@ def _select(selector: Selector, shape: Shape, part: dict[str, Any], basis: str) 
     return tuple(names)
 
 
+def _surface_normals(surfaces: dict[str, Any], body: Mesh, faces: Sequence[Face], order: list[int],
+                     smooth_deg: float, labels: list[str]) -> None:
+    """Export per-triangle normals, and mark only edges below the threshold smooth.
+
+    A sharp crease stays separate, so shading cannot imply a fillet the
+    silhouette does not have.
+    """
+    normals = [cross(sub(body.vertices[b], body.vertices[a]), sub(body.vertices[c], body.vertices[a]))
+               for a, b, c in faces]
+    thresholds = math.cos(math.radians(smooth_deg))
+    smooth_edges: set[tuple[int, int]] = set()
+    by_edge: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for index, (a, b, c) in enumerate(faces):
+        for p, q in ((a, b), (b, c), (c, a)):
+            by_edge[min(p, q), max(p, q)].append(index)
+    for edge, owners in by_edge.items():
+        if len(owners) == 2:
+            first, second = owners
+            left, right = normals[first], normals[second]
+            if (dot(left, right) >= thresholds * math.hypot(*left) * math.hypot(*right)
+                    and labels[first] == labels[second]):
+                smooth_edges.add(edge)
+    for index, name in enumerate(labels):
+        normal = normals[index]
+        length = math.hypot(*normal)
+        entry = surfaces[name]
+        entry.setdefault("normals", []).append([normal[i] / length for i in order])
+        entry.setdefault("smooth_edges", []).append([
+            [edge[0], edge[1]] for edge in by_edge
+            if index in by_edge[edge] and edge in smooth_edges
+        ])
+
+
 def _resolve(node: Operation, recipe: GeometryRecipe, part: dict[str, Any]) -> dict[str, Any]:
     def dimension(value: float | Fraction | Parameter, name: str) -> float:
         if isinstance(value, Parameter):
@@ -831,7 +992,7 @@ def _resolve(node: Operation, recipe: GeometryRecipe, part: dict[str, Any]) -> d
 
     raw = node.params
     params = raw.model_dump(mode="json", exclude_none=True, exclude={"profile2d", "profile", "inner_profile"})
-    for name in ("depth_m", "reverse_m", "amount_m", "thickness_m"):
+    for name in ("depth_m", "reverse_m", "amount_m", "thickness_m", "distance_m"):
         if name in params:
             params[name] = dimension(getattr(raw, name), name)
     if isinstance(raw, Revolve):
@@ -869,14 +1030,21 @@ def _preflight(recipe: GeometryRecipe, part: dict[str, Any]) -> list[Instruction
                     raise ValueError(f"selector.region: unknown region {selector.region}")
                 selector = recipe.regions[selector.region]
             has_mask = "mask" in node.inputs
-            if int(has_mask) + int(selector is not None) != int(spec.selector):
+            needs = spec.selector and not isinstance(node.params, Solidify)
+            if int(has_mask) + int(selector is not None) != int(needs):
                 raise ValueError("selector: give exactly one selector or mask only for selection operations")
             if has_mask:
                 selection = shapes[node.inputs["mask"]].selection
             elif selector is not None and source is not None:
                 selection = _select(selector, source, part, recipe.basis)
-            typed = isinstance(node.params, (Sweep, AdvancedLoft, Influence, Boolean))
-            params = {} if typed else _resolve(node, recipe, part)
+            params = _resolve(node, recipe, part)
+            if source is not None and part.get("anchors") and node.op in REGION_EDITS:
+                # Only the caps an anchor actually rests on are seating planes.
+                # An anchor rests on one cap: the sweep axis names it, the sign
+                # names the side. An anchor on a side wall seats nothing here.
+                seats = ["cap:start" if a["normal"][0] == "-" else "cap:end"
+                         for a in part.get("anchors", ()) if a["normal"][1] == source.axis]
+                source = replace(source, seats=tuple(sorted(set(seats) & set(source.surfaces))))
             shape = spec.estimate(node, params, source, selection)
             direct = recipe_caps().direct
             limits = ((direct.vertices, direct.triangles) if shape.limit_kind == "mesh"
@@ -916,7 +1084,11 @@ def compile_recipe(value: object, part: dict[str, Any]) -> tuple[GeometryRecipe,
     check_graph(recipe.operations, recipe.output, recipe.inputs)
     if recipe.free_anchors_m and set(recipe.free_anchors_m).intersection(a["id"] for a in part["anchors"]):
         raise ValueError("free_anchors_m cannot override locked assembly anchors")
-    return recipe, _preflight(recipe, part)
+    instructions = _preflight(recipe, part)
+    if recipe.smooth_deg and instructions:
+        instructions[-1] = replace(instructions[-1], shape=replace(
+            instructions[-1].shape, smoothing=recipe.smooth_deg))
+    return recipe, instructions
 
 
 def _curve_coordinates(mesh: Mesh, indices: list[int]) -> dict[str, Any]:
@@ -1046,6 +1218,8 @@ def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = F
                 raise ValueError(f"inputs.{name}.outline: {exc}") from None
     for inst in instructions:
         node, shape = inst.node, inst.shape
+        if shape.seats:
+            pass
         spec = REGISTRY[node.op]
         try:
             if shape.csg and spec.selector and node.selector is not None:
@@ -1074,6 +1248,8 @@ def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = F
             actual = {"vertices": len(result) if node.result == "profile" else 0, "triangles": 0}
         costs[node.id] = {"version": spec.version, "estimated": {"vertices": shape.vertices,
                                                                 "triangles": shape.triangles}, "actual": actual}
+        if isinstance(node.params, SurfaceEdit) and isinstance(result, Mesh) and result.report:
+            costs[node.id].update(result.report)
         if isinstance(node.params, Boolean):
             assert isinstance(result, Mesh)
             costs[node.id]["boolean"] = result.boolean_report
@@ -1114,12 +1290,8 @@ def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = F
         costs[recipe.output]["free_anchors_m"] = {
             k: [v[i] - offset for i, offset in zip(order, offsets)] for k, v in body.markers.items()
         }
-    if shape.modified or body.grid:
-        for index, (a, b, c) in enumerate(faces):
-            p, q, r = body.vertices[a], body.vertices[b], body.vertices[c]
-            normal = cross(sub(q, p), sub(r, p))
-            length = math.hypot(*normal)
-            surfaces[body.labels[index]].setdefault("normals", []).append([normal[i]/length for i in order])
+    if shape.modified or body.grid or shape.smoothing:
+        _surface_normals(surfaces, body, faces, order, shape.smoothing, _face_labels(body, shape))
     return {"method": "recipe", "recipe": recipe.model_dump(mode="json", exclude_none=True),
             "vertices_m": vertices, "faces": [list(face) for face in faces],
             "surfaces": surfaces, "costs": costs}

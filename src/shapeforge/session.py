@@ -45,6 +45,17 @@ def _reference(value: Any) -> Any:
     return {"$reference": "cache", "type": type(value).__name__, "bytes": len(encoded)}
 
 
+def _dereference(value: Any) -> Any:
+    """Drop reference markers: the payload is owned by the cache, not the checkpoint."""
+    if isinstance(value, dict):
+        if "$reference" in value:
+            return None
+        return {name: _dereference(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_dereference(item) for item in value]
+    return value
+
+
 
 class DataclassJSONEncoder(json.JSONEncoder):
     """JSON encoder that handles dataclasses and common types."""
@@ -308,16 +319,18 @@ class SessionStore:
             return None
 
         try:
-            data = json.loads(checkpoint_path.read_text())
-            ctx_data = data.get("context", {})
+            data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            # F06 writes the resumable keys at the top level; an older
+            # checkpoint nested them under "context". Read both, never payloads.
+            ctx_data = data.get("context", data)
             return ExecutionContext(
-                session_id=ctx_data["session_id"],
-                user_prompt=ctx_data["user_prompt"],
-                branch=PipelineBranch(ctx_data["branch"]),
-                variables=ctx_data.get("variables", {}),
-                artifacts=ctx_data.get("artifacts", {}),
+                session_id=str(ctx_data["session_id"]),
+                user_prompt=str(ctx_data.get("user_prompt", "")),
+                branch=PipelineBranch(ctx_data.get("branch", "generative")),
+                variables=_dereference(ctx_data.get("variables", {})),
+                artifacts=_dereference(ctx_data.get("artifacts", {})),
                 step_results=ctx_data.get("step_results", {}),
-                metadata=ctx_data.get("metadata", {}),
+                metadata=_dereference(ctx_data.get("metadata", {})),
             )
         except Exception as e:
             logger.error(f"Failed to load checkpoint: {e}")
