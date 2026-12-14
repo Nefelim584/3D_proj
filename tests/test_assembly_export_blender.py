@@ -225,18 +225,21 @@ def test_offline_rebuild_exports_a_curved_handle_with_two_joints(tmp_path: Path)
     assert glb["accessors"][primitive["indices"]]["count"] > 36
 
 
-def test_offline_rebuild_keeps_both_faces_of_the_panel_cutout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("linked_tool", [False, True], ids=["profile", "boolean"])
+def test_offline_rebuild_keeps_both_faces_of_the_panel_cutout(tmp_path: Path, linked_tool: bool) -> None:
+    from tests.test_recipe_booleans import window
     from tests.test_recipe_profiles import panel_recipe
 
     assert BLENDER is not None
     scene = _document()
-    scene["parts"][0]["geometry"] = {"method": "recipe", "recipe": panel_recipe()}
+    scene["parts"][0]["geometry"] = {"method": "recipe", "recipe": window() if linked_tool else panel_recipe()}
     source = tmp_path / "panel.json"
     source.write_text(json.dumps(scene), encoding="utf-8")
     output = tmp_path / "rebuilt"
     assert main(["assembly-rebuild", str(source), "-o", str(output), "--blender", BLENDER]) == 0
     glb, binary = _glb_document(output / "assembly.glb")
     base = next(n for n in glb["nodes"] if n["name"] == "inst_base")
+    assert {n["name"] for n in glb["nodes"] if "mesh" in n} == {"inst_base", "inst_panel"}
 
     def read_array(index):
         accessor = glb["accessors"][index]

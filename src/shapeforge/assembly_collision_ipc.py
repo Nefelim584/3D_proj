@@ -60,6 +60,20 @@ class CollisionDesign:
     vertices: np.ndarray
     faces: np.ndarray
 
+    def native_solid(self, *, first_face: int | None = None) -> Any:
+        """Worker only. Preserve source triangle IDs when a recipe needs provenance."""
+        import manifold3d
+
+        if first_face is None:
+            return manifold3d.Manifold(manifold3d.Mesh64(self.vertices, self.faces))
+        native = manifold3d.Mesh64(
+            self.vertices, self.faces,
+            run_index=np.array([0, self.faces.size], dtype=np.uint64),
+            run_original_id=np.array([manifold3d.Manifold.reserve_ids(1)], dtype=np.uint32),
+            face_id=np.arange(first_face, first_face + len(self.faces), dtype=np.uint64),
+        )
+        return manifold3d.Manifold(native)
+
 
 @dataclass(frozen=True, slots=True)
 class CollisionInstance:

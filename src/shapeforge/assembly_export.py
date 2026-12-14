@@ -565,7 +565,7 @@ def _parse_recipe_geometry(
     from .geometry_recipe import build_recipe
 
     try:
-        regenerated = build_recipe(geometry["recipe"], part.model_dump(mode="json"))
+        regenerated = build_recipe(geometry["recipe"], part.model_dump(mode="json"), require_solid=True)
     except ValueError as exc:
         raise AssemblySceneError(f"recipe for part {part_id!r} is invalid: {exc}") from None
     if not isinstance(regenerated, dict) or set(regenerated) != _RECIPE_GEOMETRY_KEYS:

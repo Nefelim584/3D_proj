@@ -136,7 +136,8 @@ the original request for missing details, and the interfaces for contact surface
 When review_feedback is provided, correct the specific mesh discrepancy it describes.
 For a profile with holes/arcs, a hollow, stepped or partial turn, a bent handle or multiple features, return ONLY
 a feature graph. Use sweep for curved paths, advanced_loft for changing profiles, bend, taper, twist or curve_deform
-to modify a body:
+to modify a body. For union, difference or intersection link inputs body and tool (earlier solids).
+For circular holes use difference with only body; a series of holes is one feature. Example graph:
 {"part":"given ID","method":"features","operations":[
 {"id":"core","op":"extrude","inputs":{},"result":"body"},
 {"id":"lip","op":"round","inputs":{"body":"core"},"result":"body"}],"output":"lip"}.
@@ -715,7 +716,7 @@ def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[st
     method = payload.get("method")
     keys = set(payload)
     if method == "recipe" and keys == {"part", "method", "recipe"}:
-        return build_recipe(payload["recipe"], part)
+        return build_recipe(payload["recipe"], part, require_solid=True)
     if method == "mesh" and keys == {"part", "method", "vertices", "faces"}:
         raw_vertices, raw_faces = payload["vertices"], payload["faces"]
         max_vertices, max_triangles = DIRECT_LIMIT
@@ -851,6 +852,9 @@ profile2d centered about [0,0] or a linked profile; path has nodes with point_m 
 normal for local x perpendicular to the first tangent. Use join=corner for sharp corners; omit duplicate seam nodes.
 Sweep sections use at=0..1 by length, scale=[x,y], roll_deg. Modifiers use axis, optional range_m, fixed=both,
 start, end or none. Preserve attachment faces. All final coordinates are in meters, minimum zero on every axis.
+Booleans: name the feature, place linked tool by offset_m in local XYZ. Difference without tool needs bore:
+mode through or blind, surface +z/-z etc., centers_m in the extrusion plane, diameter_m, positive margin_m,
+depth_m only when blind. Set min_wall_m for residual material. Touching without volume never cuts a hole.
 Use numbers or {"fraction":0.1,"of":"x"} for dimensions.
 Copy no sample dimensions unless they fit. No code, file paths or input changes. Or return {"refusal":"reason"}."""
 
@@ -864,12 +868,15 @@ async def _generate_features(
     trace["features"] = fragments
     trace["model_calls"] = trace["attempts"]
     axes = request["part"]["revolve_axes"]
-    deforming = any(op.op in {"bend", "twist", "taper", "curve_deform"} for op in plan.operations)
+    changing_span = {"bend", "twist", "taper", "curve_deform", "union", "difference", "intersection"}
+    deforming = any(op.op in changing_span for op in plan.operations)
     for feature in plan.operations:
         spec = REGISTRY[feature.op]
         example = spec.example
         if "profile" in feature.inputs:
             example = {k: v for k, v in example.items() if k not in {"outline", "profile2d"}}
+        if "tool" in feature.inputs:
+            example = {k: v for k, v in example.items() if k != "bore"}
         task = {"prompt": request["prompt"], "part": request["part"], "feature": feature.model_dump(),
                 "example_params": example, "needs_selector": spec.selector and "mask" not in feature.inputs,
                 "previous": [
@@ -897,7 +904,7 @@ async def _generate_features(
                 )})
             recipe = validate_fragment([*built, node], part, deforming=deforming)
             if feature.id == plan.output:
-                return build_recipe(recipe, part)
+                return build_recipe(recipe, part, require_solid=True)
             built.append(node)
             return node.model_dump(mode="json", exclude_none=True)
 

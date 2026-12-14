@@ -487,6 +487,38 @@ still touch the finished solid. Optional recipe `free_anchors_m` maps names
 to local XYZ points; transformed positions appear in the output node's
 `costs`. Surface normals follow the order of each patch's triangles.
 
+For holes in a plate, add a `difference` feature after the plate body.
+This single cutter series drills from the +Z side. The cutter extends past
+both extremes of the body by `margin_m`. To make a pocket instead, change
+`mode` to `blind` and specify `depth_m` from the first surface hit.
+
+```json
+{
+  "id":"drill","op":"difference","inputs":{"body":"core"},"result":"body",
+  "params":{
+    "feature":"mount","min_wall_m":0.008,
+    "bore":{"mode":"through","surface":"+z","centers_m":[[0.1,0.2],[0.5,0.2]],
+            "diameter_m":0.06,"margin_m":0.005,"segments":16}
+  }
+}
+```
+
+Centers are in XY for ±Z, YZ for ±X, ZX for ±Y. Use `feature:mount:0` to
+select the first cut. `costs.drill.boolean` records the measured volume,
+openings and blind depths. Edit `diameter_m` in the recipe-only geometry
+(`method` and `recipe`) and run `assembly-rebuild` without an LLM. Do not
+keep old cached arrays alongside a changed recipe.
+
+For a shaped tool, make a second solid in the same local meters and pass
+`inputs:{"body":"core","tool":"die"}` to `difference`, `union` or
+`intersection`. Set `params.feature` and, if needed, `offset_m:[x,y,z]`
+on the tool. `material_from` selects `body` (default) or `tool` as the
+source for new patches. Only the result becomes a visible part. The
+default `components:"single"` rejects fragments; `"largest"` explicitly
+keeps the unique largest piece and reports discarded volumes. A face
+contact can join solids but never counts as a cut. `allow_empty:true`
+is for standalone intersection queries only, not assembly parts.
+
 `assembly_geometry.json` stores the validated triangles in local meters,
 including the operation list for procedural parts. `parts.blend` lays out
 one mesh per unique design for inspection; it is **not** the assembled object.

@@ -254,7 +254,7 @@ def _code_identity() -> dict[str, Any]:
             "model_schema_sha256": hashlib.sha256(_encoded([
                 _file_sha256(_ROOT / name)
                 for name in ("assembly.py", "assembly_schema.py", "geometry_recipe.py", "profile2d.py",
-                             "recipe_types.py", "path3d.py", "section_mesh.py", "deformations.py",
+                             "recipe_types.py", "path3d.py", "section_mesh.py", "deformations.py", "boolean_ops.py",
                              "part_materials.py", "assembly_agent.py")
             ])).hexdigest(),
         },

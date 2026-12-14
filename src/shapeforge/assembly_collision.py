@@ -257,7 +257,15 @@ def _failure_error(failure: WorkerFailure) -> MeshCollisionError:
 
 
 def _run_worker(payload: bytes) -> WorkerResult:
-    """Run the isolated worker with a hard deadline and always clean up."""
+    data = run_native_worker(payload, result_limit=MAX_RESULT_BYTES)
+    try:
+        return parse_result(_decode(data))
+    except CollisionProtocolError as exc:
+        raise MeshCollisionError(f"collision worker returned an invalid result: {exc}") from exc
+
+
+def run_native_worker(payload: bytes, *, result_limit: int) -> bytes:
+    """Run a bounded collision or modeling request. Never accept output after an abnormal exit."""
     workspace = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX))
     try:
         profile = isolation_profile(workspace)
@@ -288,7 +296,7 @@ def _run_worker(payload: bytes) -> WorkerResult:
                 f"collision check did not finish within {_WORKER_DEADLINE_SECONDS:g}s; "
                 "the worker was killed"
             )
-        data = _read_bounded(stdout_path)
+        data = _read_bounded(stdout_path, result_limit)
         if data is None:
             raise MeshCollisionError(
                 "collision worker wrote an oversized result" + (f": {stderr_text}" if stderr_text else "")
@@ -298,15 +306,11 @@ def _run_worker(payload: bytes) -> WorkerResult:
                 f"collision worker exited with code {process.returncode} and no result"
                 + (f": {stderr_text}" if stderr_text else "")
             )
-        try:
-            result = parse_result(_decode(data))
-        except CollisionProtocolError as exc:
-            raise MeshCollisionError(f"collision worker returned an invalid result: {exc}") from exc
-        if process.returncode != 0 and result.failure is None:
+        if process.returncode != 0:
             raise MeshCollisionError(
                 f"collision worker exited with code {process.returncode} after reporting a verdict"
             )
-        return result
+        return data
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
@@ -355,13 +359,13 @@ def _terminate(process: subprocess.Popen[bytes]) -> None:
             process.wait(timeout=5)
 
 
-def _read_bounded(path: Path) -> bytes | None:
+def _read_bounded(path: Path, limit: int) -> bytes | None:
     try:
         with path.open("rb") as handle:
-            data = handle.read(MAX_RESULT_BYTES + 1)
+            data = handle.read(limit + 1)
     except OSError:
         return b""
-    return None if len(data) > MAX_RESULT_BYTES else data
+    return None if len(data) > limit else data
 
 
 def _tail(path: Path) -> str:

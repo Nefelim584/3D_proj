@@ -15,6 +15,9 @@ from . import part_operations as kernels
 from .assembly import Identifier
 from .assembly_budget import DIRECT_LIMIT, procedural_limit, recipe_caps, revolve_profile_limit
 from .assembly_limits import MAX_PART_LENGTH_M
+from .boolean_checks import patch_counts
+from .boolean_ipc import Operator
+from .boolean_ops import Boolean, Difference, Intersection, Operand, evaluate_boolean, plan_boolean
 from .deformations import (
     Bend,
     CurveDeform,
@@ -168,7 +171,7 @@ class Region(RecipeModel):
     region: Identifier
 
 
-Patch = Annotated[str, Field(pattern=r"^(?:hole|step):[0-9]{1,3}$")]
+Patch = Annotated[str, Field(pattern=r"^(?:(?:hole|step):[0-9]{1,3}|feature:[a-z][a-z0-9_-]{0,39}:[0-9]{1,2})$")]
 Selector = (Literal["cap:start", "cap:end", "wall:outer", "wall:inner", "cut:start", "cut:end", "floor", "rim"]
             | Patch | Creator | Contact | Band | Tag)
 
@@ -223,6 +226,8 @@ class FeaturePlan(RecipeModel):
 class Surface:
     creator: str
     tags: tuple[str, ...] = ()
+    material_from: str | None = None
+    tool: str | None = None
 
 
 @dataclass(frozen=True)
@@ -247,6 +252,7 @@ class Shape:
     deformation: PathFrames | None = None
     levels: tuple[float, ...] = ()
     modified: bool = False
+    csg: bool = False
 
 
 @dataclass(frozen=True)
@@ -264,6 +270,7 @@ class Mesh:
     curves: dict[str, list[int]] = field(default_factory=dict)
     grid: Grid | None = None
     markers: dict[str, Vec3] = field(default_factory=dict)
+    boolean_report: dict[str, Any] | None = None
 
 
 Points = tuple[tuple[float, float], ...]
@@ -433,6 +440,41 @@ def _deformation(node: Operation, p: dict[str, Any], source: Shape | None, selec
                    deformation=path, levels=levels, modified=True, limit_kind=node.op)
 
 
+def _boolean_shape(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    params = node.params
+    assert source and isinstance(params, Boolean)
+    count = plan_boolean(params, "tool" in node.inputs)
+    surfaces = source.surfaces.copy()
+    for i in range(count):
+        name = f"feature:{params.feature}:{i}"
+        if name in surfaces:
+            raise ValueError(f"duplicate target feature {params.feature}")
+        surfaces[name] = Surface(node.id, (params.feature,), node.inputs[params.material_from],
+                                 node.inputs.get("tool", f"{node.id}:bore:{i}"))
+    # Intersection topology is data-dependent. Reserve a hard slot in the
+    # graph budget and enforce the same slot before the worker serializes it.
+    nv, nf = procedural_limit(node.op)
+    return Shape(nv, nf, source.axis, source.low, source.high, surfaces, edges=source.edges,
+                 limit_kind=node.op, csg=True)
+
+
+def _boolean(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    node = inst.node
+    params = node.params
+    body = values[node.inputs["body"]]
+    assert isinstance(body, Mesh) and isinstance(params, Boolean)
+    tool = None
+    if "tool" in node.inputs:
+        other = values[node.inputs["tool"]]
+        assert isinstance(other, Mesh)
+        tool = Operand(other.vertices, other.faces)
+    result = evaluate_boolean(cast(Operator, node.op), params, Operand(body.vertices, body.faces), tool)
+    inherited = _face_labels(body, inst.shape)
+    labels = [inherited[index] if not owner else f"feature:{params.feature}:{owner-1}"
+              for owner, index in zip(result.owners, result.source_faces, strict=True)]
+    return Mesh(result.vertices, result.faces, labels, markers=body.markers, boolean_report=result.report)
+
+
 def _direct(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
     vertices = p["vertices_m"]
     if any(max(face) >= len(vertices) for face in p["faces"]):
@@ -445,13 +487,13 @@ def _direct(node: Operation, p: dict[str, Any], source: Shape | None, selected: 
 def _modify(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
     assert source is not None
     if node.op == "select":
-        return Shape(0, 0, selection=selected)
+        return Shape(0, 0, selection=selected, csg=source.csg)
     surfaces = source.surfaces.copy()
     if node.op == "tag":
         for name in selected:
             surface = surfaces[name]
             surfaces[name] = replace(surface, tags=(*surface.tags, p["tag"]))
-        return replace(source, surfaces=surfaces)
+        return replace(source, surfaces=surfaces, selection=selected)
     if node.op == "mirror":
         if source.axis == p["axis"]:
             surfaces = {_flip(name): surface for name, surface in surfaces.items()}
@@ -603,6 +645,8 @@ def _updated_grid(grid: Grid, vertices: list[Vec3]) -> Grid:
 
 def _check_mesh(inst: Instruction, value: Value) -> None:
     assert isinstance(value, Mesh)
+    if isinstance(inst.node.params, Intersection) and inst.node.params.allow_empty and not value.vertices:
+        return
     if not value.faces or len(value.vertices) > inst.shape.vertices or len(value.faces) > inst.shape.triangles:
         raise ValueError("result: mesh outside estimated cost")
 
@@ -615,6 +659,7 @@ def _check_selection(inst: Instruction, value: Value) -> None:
 _SQUARE = [[0, 0], [1, 0], [1, 1], [0, 1]]
 _BODY: dict[str, Kind] = {"body": "body"}
 _EDGE: dict[str, Kind] = {"body": "body", "mask": "mask"}
+_BOOLEAN: dict[str, Kind] = {"body": "body", "tool": "body"}
 REGISTRY = {
     "profile": Spec(Profile, {}, "profile", _profile, _make_profile, _check_selection, {"outline": _SQUARE}),
     "extrude": Spec(Extrude, {"profile": "profile"}, "body", _extrusion, _make_extrusion, _check_mesh,
@@ -647,6 +692,13 @@ REGISTRY = {
         "axis": "z", "path": {"nodes": [{"point_m": [.5, .5, 0]}, {"point_m": [.55, .5, 1]}],
                                "normal": [1, 0, 0]},
     }),
+    "union": Spec(Boolean, _BOOLEAN, "body", _boolean_shape, _boolean, _check_mesh, {"feature": "boss"}),
+    "intersection": Spec(Intersection, _BOOLEAN, "body", _boolean_shape, _boolean, _check_mesh,
+                         {"feature": "overlap"}),
+    "difference": Spec(Difference, _BOOLEAN, "body", _boolean_shape, _boolean, _check_mesh, {
+        "feature": "mount", "bore": {"mode": "through", "surface": "+z", "centers_m": [[.25, .5], [.75, .5]],
+                                     "diameter_m": .1, "margin_m": .01},
+    }, optional="tool"),
     "mesh": Spec(Direct, {}, "body", _direct, _make_direct, _check_mesh, {
         "vertices_m": [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
         "faces": [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
@@ -695,6 +747,8 @@ def check_graph(operations: list[Feature] | list[Operation], output: str,
         spec = available_operations("build_primary", ports).get(node.op)
         if spec is None:
             raise ValueError(f"{node.id}.inputs: incompatible ports {ports} for {node.op}")
+        if "tool" in ports and node.inputs["tool"] == node.inputs["body"]:
+            raise ValueError(f"{node.id}.inputs.tool: expected a distinct body")
         if node.result != spec.result:
             raise ValueError(f"{node.id}.result: {node.op} returns {spec.result}, not {node.result}")
         if node.op in ("bevel", "round") and node.inputs["body"] not in extrusions:
@@ -760,7 +814,7 @@ def _select(selector: Selector, shape: Shape, part: dict[str, Any], basis: str) 
         names = [selector]
     if not names or any(name not in surfaces for name in names):
         raise ValueError(f"selector: empty selection {selector}")
-    if len(names) != 1 and selector != "rim":
+    if len(names) != 1 and selector != "rim" and not shape.csg:
         raise ValueError(f"selector: ambiguous selection {names}")
     return tuple(names)
 
@@ -821,7 +875,8 @@ def _preflight(recipe: GeometryRecipe, part: dict[str, Any]) -> list[Instruction
                 selection = shapes[node.inputs["mask"]].selection
             elif selector is not None and source is not None:
                 selection = _select(selector, source, part, recipe.basis)
-            params = {} if isinstance(node.params, (Sweep, AdvancedLoft, Influence)) else _resolve(node, recipe, part)
+            typed = isinstance(node.params, (Sweep, AdvancedLoft, Influence, Boolean))
+            params = {} if typed else _resolve(node, recipe, part)
             shape = spec.estimate(node, params, source, selection)
             direct = recipe_caps().direct
             limits = ((direct.vertices, direct.triangles) if shape.limit_kind == "mesh"
@@ -910,8 +965,14 @@ def _surface_map(mesh: Mesh, shape: Shape) -> dict[str, Any]:
             spans.append([index, index + 1])
     result: dict[str, Any] = {
         name: {"created_by": surface.creator, "tags": list(surface.tags), "face_ranges": runs[name]}
-        for name, surface in shape.surfaces.items()
+        for name, surface in shape.surfaces.items() if not shape.csg or runs[name]
     }
+    if shape.csg:
+        for name, count in patch_counts(mesh.faces, mesh.labels).items():
+            surface = shape.surfaces[name]
+            result[name]["components"] = count
+            if surface.tool:
+                result[name].update(tool=surface.tool, material_from=surface.material_from)
     if mesh.grid:
         grid = mesh.grid
         offset = 0
@@ -958,7 +1019,21 @@ def _validate_intermediate(mesh: Mesh, shape: Shape) -> None:
         raise ValueError(_path_error(mesh, exc)) from None
 
 
-def build_recipe(value: object, part: dict[str, Any]) -> dict[str, Any]:
+def _resolve_patches(inst: Instruction, body: Mesh, recipe: GeometryRecipe) -> Instruction:
+    """Preflight only knows possible provenance. Resolve it against surviving connected patches."""
+    selector = inst.node.selector
+    if isinstance(selector, Region):
+        selector = recipe.regions[selector.region]
+    counts = patch_counts(body.faces, body.labels)
+    selected = tuple(name for name in inst.shape.selection if name in counts)
+    if not selected or (selector == "rim" and len(selected) != 2):
+        raise ValueError(f"selector: region disappeared after boolean: {inst.shape.selection}")
+    if any(counts[name] != 1 for name in selected) or (len(selected) > 1 and selector != "rim"):
+        raise ValueError(f"selector: ambiguous after boolean: {selected}")
+    return replace(inst, shape=replace(inst.shape, selection=selected))
+
+
+def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = False) -> dict[str, Any]:
     """Build in metres. Only the validation copy is ever expressed in unit coordinates."""
     recipe, instructions = compile_recipe(value, part)
     values: dict[str, Value] = {}
@@ -973,6 +1048,10 @@ def build_recipe(value: object, part: dict[str, Any]) -> dict[str, Any]:
         node, shape = inst.node, inst.shape
         spec = REGISTRY[node.op]
         try:
+            if shape.csg and spec.selector and node.selector is not None:
+                source = values[node.inputs["body"]]
+                assert isinstance(source, Mesh)
+                inst = _resolve_patches(inst, source, recipe)
             result = spec.execute(inst, values)
             spec.postcondition(inst, result)
             if (isinstance(result, Mesh) and (result.grid or shape.modified)
@@ -995,6 +1074,14 @@ def build_recipe(value: object, part: dict[str, Any]) -> dict[str, Any]:
             actual = {"vertices": len(result) if node.result == "profile" else 0, "triangles": 0}
         costs[node.id] = {"version": spec.version, "estimated": {"vertices": shape.vertices,
                                                                 "triangles": shape.triangles}, "actual": actual}
+        if isinstance(node.params, Boolean):
+            assert isinstance(result, Mesh)
+            costs[node.id]["boolean"] = result.boolean_report
+            if not result.faces:
+                if require_solid or node.id != recipe.output or part["anchors"] or recipe.free_anchors_m:
+                    raise ValueError(f"{node.id}: empty intersection cannot supply a solid part or attachment")
+                return {"method": "recipe", "recipe": recipe.model_dump(mode="json", exclude_none=True),
+                        "vertices_m": [], "faces": [], "surfaces": {}, "costs": costs}
         if shape.sampled and shape.sampled.changes and node.op in ("profile", "extrude"):
             costs[node.id]["changes"] = list(shape.sampled.changes)
     body = values[recipe.output]

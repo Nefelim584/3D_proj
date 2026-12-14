@@ -239,6 +239,21 @@ def fragment_schema(feature: Feature, revolve_axes: list[str]) -> dict[str, Any]
     properties = params["properties"]
     if "segments" in properties:
         properties["segments"] = {"enum": list(recipe_caps().segments)}
+    if feature.op == "difference":
+        if "tool" in feature.inputs:
+            del properties["bore"], definitions["Bore"]
+        else:
+            params = _require_variant(params, "bore", "offset_m")
+            params["properties"]["material_from"] = {"const": "body"}
+            bore = definitions["Bore"]
+            bore["properties"]["segments"] = {"enum": list(recipe_caps().segments)}
+            through = {**bore, "properties": {k: v for k, v in bore["properties"].items() if k != "depth_m"}}
+            through["properties"]["mode"] = {"const": "through"}
+            blind = _require_variant(bore, "depth_m")
+            blind["properties"]["mode"] = {"const": "blind"}
+            definitions["Bore"] = {"anyOf": [through, blind]}
+    if feature.op == "intersection":
+        properties.pop("allow_empty")
     if feature.op == "sweep":
         if "profile" in feature.inputs:
             del properties["profile2d"]
