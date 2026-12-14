@@ -69,7 +69,16 @@ The solver aligns the anchors with opposite normals and can only roll around tha
 uv is two fractions in [0,1] on that face: +/-x uses [y,z], +/-y uses [x,z], +/-z uses [x,y].
 The normal supplies the third coordinate (0 for minus, 1 for plus). Space attachments by their full footprints.
 Use lowercase ASCII IDs starting with a letter. For one instance use empty joints and the same output keys.
-Do not return meshes, code, shader or catalog IDs. If impossible, return {"refusal":"reason"}."""
+Do not return meshes, code, shader or catalog IDs. If impossible, return {"refusal":"reason"}.
+
+Also return "silhouette": a reading of the request, not of your plan.
+{"description":"one sentence on the overall outline",
+ "construction_groups":["the few groups a person would name"],
+ "repetition":["what repeats and how many times"],
+ "proportions":["the characteristic ratio worth keeping, e.g. 'seat four times longer than deep'"],
+ "negative_space":["an opening the shape must keep, e.g. 'open under the seat'"]}.
+Describe what is seen and asked for. Do not invent small construction details that the request
+does not imply, and do not repeat coordinates or vertex counts."""
 
 _PLAN_REPAIR = """
 The request includes repair.previous_plan and repair.conflict. Use the diagnostic and affected instances to
@@ -342,6 +351,40 @@ def _conflict_signature(plan: dict[str, Any]) -> str:
     return json.dumps(structural, sort_keys=True, separators=(",", ":"))
 
 
+def _check_silhouette(payload: Mapping[str, Any], plan: AssemblyPlan) -> None:
+    """Reject a silhouette reading that contradicts the decomposition it came with.
+
+    The reading is cheap to validate and expensive to get wrong: a group the
+    outline names but no design covers means the model described one object and
+    sized another. Missing readings are allowed; false ones are not.
+    """
+    reading = payload.get("silhouette")
+    if reading is None:
+        return
+    if not isinstance(reading, Mapping):
+        raise ValueError("silhouette must be an object with description and construction_groups")
+    groups = reading.get("construction_groups")
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("silhouette.construction_groups must list at least one group")
+    purposes = " ".join(part.purpose.lower() for part in plan.parts)
+    known = {part.id.lower() for part in plan.parts}
+    uncovered: list[str] = []
+    for group in groups:
+        if not isinstance(group, str) or not group.strip():
+            raise ValueError("every silhouette group must be a non-empty string")
+        words = [word for word in group.lower().replace("-", " ").split() if len(word) > 3]
+        if not words:
+            continue
+        if any(word in purposes or word in known for word in words):
+            continue
+        uncovered.append(group)
+    if uncovered and len(uncovered) == len(groups):
+        raise ValueError(
+            f"silhouette names groups {uncovered} that no part purpose or design ID covers; "
+            "either the reading or the decomposition is describing a different object"
+        )
+
+
 async def plan_assembly(
     client: LLMClient | None, prompt: str, trace: dict[str, Any], *, repair: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -381,6 +424,7 @@ async def plan_assembly(
                 trace["axis_constraints"] = [pair.model_dump() for pair in constraints]
                 if proof := _locked_axis_conflict(candidate, joint_roll_frames(candidate), constraints):
                     raise ValueError(proof[1])
+            _check_silhouette(payload, candidate)
             plan = candidate.model_dump(mode="json")
             if repair is not None and not repair["conflict"].get("geometry_only") and (
                 _conflict_signature(plan) == _conflict_signature(repair["plan"])

@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from shapeforge.assembly import AssemblyPlan
 from shapeforge.assembly_agent import (
     compose_assembly,
     design_assembly_part,
@@ -32,6 +33,7 @@ from shapeforge.assembly_agent import (
     plan_assembly,
     review_assembly_layout,
 )
+from shapeforge.assembly_blockout import BlockoutError, build_blockout
 from shapeforge.assembly_cache import AssemblyCache, CacheError, Identity, Record
 from shapeforge.assembly_measurements import MeasuredAssemblyClient, code_identity
 from shapeforge.assembly_passes import (
@@ -532,27 +534,46 @@ class GenerativeAgent(ToolAgent):
         """
         planner = context.get_artifact(params["planner"])
         assembly = planner["assembly_plan"]
-        designs = {part["id"]: part for part in assembly["parts"]}
-        boxes = []
-        for placement in instance_placements(assembly):
-            design = designs[placement["design"]]
-            boxes.append({"instance": placement["instance"], "design": design["id"],
-                          "size_m": list(design["size_m"])})
-        problems = []
-        for part in assembly["parts"]:
-            if any(value <= 0 for value in part["size_m"]):
-                problems.append(f"design {part['id']!r} has a non-positive size")
-        if not assembly["instances"]:
-            problems.append("the plan places no instances")
+        try:
+            blockout = build_blockout(AssemblyPlan.model_validate(assembly))
+        except (BlockoutError, ValueError) as exc:
+            raise GenerativeError(f"blockout cannot be built: {exc}") from exc
+        report = blockout.report()
+        # A proxy is never the artifact: the record says so and the export path
+        # only accepts a validated mesh, so a draft cannot leak into a release.
+        assert report["can_publish"] is False
         gates = dict(context.metadata.get("gates") or {})
-        gates["silhouette"] = "ok" if not problems else "rejected"
-        gates.setdefault("solid", "ok")
+        gates["silhouette"] = "ok" if blockout.verdict.accepted else "rejected"
+        # Only a proven violation is a structural refusal here; a proxy overlap
+        # is a candidate the precise pass resolves, so it cannot stop the plan.
+        gates["solid"] = "rejected" if blockout.verdict.proven else "ok"
         context.metadata["gates"] = gates
-        trace = {"boxes": boxes, "problems": problems, "gates": gates}
+        # The revision must be accepted before the second pass. A clean blockout is
+        # accepted automatically; a revision with candidates waits for the gate
+        # decision so a human or the F09 step can change it first.
+        accepted = blockout.verdict.accepted
+        if accepted and not blockout.accepted:
+            blockout = blockout.accept(note="clean first pass")
+            report = blockout.report()
+        trace = {
+            "status": blockout.verdict.status,
+            "accepted": accepted,
+            "revision": report["revision"],
+            "acceptance_note": report["acceptance_note"],
+            "proxies": report["proxies"], "poses": report["poses"],
+            "proven": list(blockout.verdict.proven),
+            "possible": list(blockout.verdict.possible),
+            "advisory": list(blockout.verdict.advisory),
+            "tasks": [item.task for item in blockout.conflicts if item.task],
+            "size_m": report["size_m"], "gates": gates,
+        }
         context.metadata["blockout"] = trace
-        if problems:
-            raise GenerativeError("blockout rejected the plan: " + "; ".join(problems))
-        return {"boxes": boxes, "gates": gates, "designs": len(designs)}
+        if blockout.verdict.proven:
+            raise GenerativeError(
+                "blockout rejected the plan: " + "; ".join(blockout.verdict.proven)
+            )
+        return {"status": blockout.verdict.status, "gates": gates,
+                "designs": len(blockout.proxies), "size_m": report["size_m"]}
 
     async def _assembly_part_detail(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         """Refine one design's geometry. Only reached when the detail gates pass."""
