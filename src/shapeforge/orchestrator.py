@@ -64,6 +64,7 @@ from shapeforge.generative import (
 )
 from shapeforge.kitbash import AssetRetriever, KitbashError, SceneComposer, SceneValidator
 from shapeforge.llm_clients import LLMClient, LLMError
+from shapeforge.primary_acceptance import accept_composition, briefs_from_plan
 from shapeforge.quality_profile import ProfileError, resolve_profile, use_profile
 from shapeforge.session import SessionStore
 from shapeforge.tool_validation import ToolValidationError, validate_arguments
@@ -641,7 +642,27 @@ class GenerativeAgent(ToolAgent):
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
             raise
+        self._accept_primary(result, geometries, context, planner["assembly_plan"])
         return result
+
+    def _accept_primary(self, composition: Any, geometries: dict[str, Any],
+                        context: ExecutionContext, plan: dict[str, Any] | None = None) -> None:
+        """Publish the F16 verdict from the real placed meshes.
+
+        Without this the ``primary`` gate has no producer and every tracked run
+        would block the detail pass forever. A rejected shape is recorded as a
+        verdict, not raised: the caller decides whether to stop or re-plan.
+        """
+        # The planner's own text is the brief source. A missing brief for a
+        # design yields "unverified", never a silent pass.
+        briefs = context.metadata.get("primary_briefs") or briefs_from_plan(plan or {})
+        verdict = accept_composition(composition, geometries, briefs)
+        gates = dict(context.metadata.get("gates") or {})
+        gates["primary"] = verdict["verdict"]
+        context.metadata["gates"] = gates
+        context.metadata["primary_acceptance"] = verdict
+        if verdict["locks"]:
+            context.metadata["primary_locks"] = verdict["locks"]
 
     async def _headboard_detail(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         trace: dict[str, Any] = {}

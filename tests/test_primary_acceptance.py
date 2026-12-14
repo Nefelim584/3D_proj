@@ -55,7 +55,7 @@ def brief(**overrides):
 
 def test_tapered_round_shaft_passes_and_square_fails():
     shaft = ring_mesh(.05, .2, taper=.5)
-    round_brief = brief(silhouette=[SurfaceNeed(name="shaft", kind="round", axis="z", tolerance_m=.02)])
+    round_brief = brief(silhouette=[SurfaceNeed(name="shaft", kind="round", axis="z")])
     assert accept_primary(shaft, round_brief) == []
     assert circularity(shaft, 2, .5) == pytest.approx(1.0, abs=.01)
     square = box(.1, .1, .2, name="pin")
@@ -69,7 +69,7 @@ def test_stretched_circle_is_not_a_round_section(taper):
     stretched = ring_mesh(.05, .2, taper=taper)
     stretched = Placed(stretched.part, [(x * 2, y, z) for x, y, z in stretched.vertices],
                        stretched.faces, stretched.labels)
-    round_brief = brief(silhouette=[SurfaceNeed(name="shaft", kind="round", axis="z", tolerance_m=.02)])
+    round_brief = brief(silhouette=[SurfaceNeed(name="shaft", kind="round", axis="z")])
     assert any(item.rule == "round" for item in accept_primary(stretched, round_brief))
 
 
@@ -176,8 +176,165 @@ def test_no_decorative_pass_starts_before_the_primary_shape_is_accepted():
     from shapeforge.assembly_passes import Pass, gate_blocks
 
     accepted = {"silhouette": "ok", "solid": "ok"}
-    assert gate_blocks(Pass.DETAIL, checks=accepted, strict=True) == "primary was not accepted"
+    missing = {"silhouette": "ok", "solid": "ok"}
+    assert gate_blocks(Pass.DETAIL, checks=missing, strict=True) == "primary was not accepted"
     assert gate_blocks(Pass.DETAIL, checks={**accepted, "primary": "failed"}, strict=True)
     assert gate_blocks(Pass.DETAIL, checks={**accepted, "primary": "ok"}, strict=True) is None
     # The legacy untracked order is unchanged: no gate was declared at all.
     assert gate_blocks(Pass.DETAIL, checks={}, strict=True) is None
+
+
+def _cylinder(radius=.05, height=.2, segments=32):
+    vertices, faces = [], []
+    for level in range(2):
+        for i in range(segments):
+            angle = math.tau * i / segments
+            vertices.append((radius * math.cos(angle), radius * math.sin(angle), height * level))
+    for i in range(segments):
+        j = (i + 1) % segments
+        faces.extend(((i, j, segments + i), (j, segments + j, segments + i)))
+    return {"vertices_m": vertices, "faces": faces,
+            "surfaces": {"wall:outer": {"face_ranges": [[0, len(faces)]]}}}
+
+
+def _scene(part="pin"):
+    from shapeforge.composition import Composition, PlacedInstance
+
+    return Composition((PlacedInstance("a", part, (0, 0, 0), (0, 0, 0),
+                                       ((1, 0, 0), (0, 1, 0), (0, 0, 1))),),
+                       (0, 0, 0), (.1, .1, .2), (.1, .1, .2), ())
+
+
+def test_composition_gate_publishes_a_verdict_from_placed_meshes():
+    from shapeforge.primary_acceptance import accept_composition
+
+    round_brief = brief(silhouette=[SurfaceNeed(name="shaft", kind="round", axis="z")])
+    accepted = accept_composition(_scene(), {"pin": _cylinder()}, {"pin": round_brief})
+    assert accepted["verdict"] == "ok" and accepted["violations"] == []
+    assert accepted["locks"]["a"]["surfaces"] == ["wall:outer"]
+    square = {**_cylinder(), "vertices_m": [
+        (-.05, -.05, 0), (.05, -.05, 0), (.05, .05, 0), (-.05, .05, 0),
+        (-.05, -.05, .2), (.05, -.05, .2), (.05, .05, .2), (-.05, .05, .2)]}
+    square["faces"] = box().faces
+    square["surfaces"] = {"wall:outer": {"face_ranges": [[0, 12]]}}
+    rejected = accept_composition(_scene(), {"pin": square}, {"pin": round_brief})
+    assert rejected["verdict"] == "rejected"
+    assert {v["rule"] for v in rejected["violations"]} == {"round"}
+    # A missing brief is "unverified", never a silent pass: otherwise a planner
+    # that forgets to emit one would disable shape acceptance entirely.
+    missing = accept_composition(_scene(), {"pin": _cylinder()}, {})
+    assert missing["verdict"] == "unverified" and missing["unverified"] == ["pin"]
+    assert missing["checked"] == 0
+    assert accept_composition(_scene(), {}, {})["verdict"] == "rejected"
+
+
+def test_gate_verdict_controls_whether_detail_may_start():
+    from shapeforge.assembly_passes import Pass, gate_blocks
+
+    accepted = {"silhouette": "ok", "solid": "ok", "primary": "ok"}
+    rejected = {**accepted, "primary": "rejected"}
+    assert gate_blocks(Pass.DETAIL, checks=accepted, strict=True) is None
+    assert gate_blocks(Pass.DETAIL, checks=rejected, strict=True) == "primary is rejected"
+
+
+def test_orchestrator_publishes_the_primary_gate_from_a_real_composition(monkeypatch):
+    """The gate has a producer: composition writes the verdict DETAIL reads."""
+    import asyncio
+
+    import shapeforge.orchestrator as module
+    from shapeforge.assembly_passes import Pass, gate_blocks
+    from shapeforge.orchestrator import GenerativeAgent
+    from shapeforge.types import ExecutionContext, PipelineBranch
+
+    composition = _scene()
+    monkeypatch.setattr(module, "compose_assembly", lambda *a, **k: _async(composition))
+    agent = object.__new__(GenerativeAgent)
+    agent.llm_client = None
+    context = ExecutionContext(session_id="s", user_prompt="p", branch=PipelineBranch.ASSEMBLY)
+    context.metadata["gates"] = {"silhouette": "ok", "solid": "ok"}
+    # No explicit briefs: the orchestrator derives them from the planner text.
+    context.metadata["assembly_planning"] = {"axis_constraints": []}
+    context.set_artifact("plan", {"assembly_plan": {
+        "name": "x", "size_m": [.1, .1, .2], "root": "a",
+        "instances": [{"id": "a", "part": "pin"}], "joints": [],
+        "parts": [{"id": "pin", "purpose": "Round wooden handle", "size_m": [.1, .1, .2],
+                   "revolve_axes": ["z"]}]}})
+    context.set_artifact("geo", {"part_id": "pin", "geometry": _cylinder()})
+    asyncio.run(agent._assembly_compose({"planner": "plan"}, context))
+    assert context.metadata["gates"]["primary"] == "ok"
+    assert context.metadata["primary_acceptance"]["checked"] == 1
+    assert gate_blocks(Pass.DETAIL, checks=context.metadata["gates"], strict=True) is None
+
+
+async def _async(value):
+    return value
+
+
+def test_orchestrator_stops_detail_on_a_rejected_shape():
+    from shapeforge.assembly_passes import Pass, gate_blocks
+    from shapeforge.primary_acceptance import accept_composition
+
+    square = {"vertices_m": [(-.05, -.05, 0), (.05, -.05, 0), (.05, .05, 0), (-.05, .05, 0),
+                             (-.05, -.05, .2), (.05, -.05, .2), (.05, .05, .2), (-.05, .05, .2)],
+              "faces": box().faces,
+              "surfaces": {"wall:outer": {"face_ranges": [[0, 12]]}}}
+    verdict = accept_composition(_scene(), {"pin": square},
+                                 {"pin": brief(silhouette=[
+                                     SurfaceNeed(name="shaft", kind="round", axis="z")])})
+    gates = {"silhouette": "ok", "solid": "ok", "primary": verdict["verdict"]}
+    assert gate_blocks(Pass.DETAIL, checks=gates, strict=True) == "primary is rejected"
+
+
+def test_derived_briefs_only_demand_what_the_planner_wrote():
+    from shapeforge.primary_acceptance import briefs_from_plan
+
+    round_part = briefs_from_plan({"parts": [{"id": "pin", "purpose": "Round wooden handle",
+                                              "size_m": [.05, .05, .2], "revolve_axes": ["z"]}]})
+    assert [need.kind for need in round_part["pin"].silhouette] == ["round"]
+    assert round_part["pin"].chosen == "recipe"
+    plain = briefs_from_plan({"parts": [{"id": "plate", "purpose": "Rectangular mounting plate",
+                                         "size_m": [.3, .2, .01]}]})
+    assert plain["plate"].silhouette == [] and plain["plate"].chosen == "mesh"
+    tapered = briefs_from_plan({"parts": [{"id": "leg", "purpose": "Tapered round leg",
+                                           "size_m": [.04, .04, .4]}]})
+    assert {need.kind for need in tapered["leg"].silhouette} == {"round", "taper"}
+    assert tapered["leg"].silhouette[0].axis == "z"
+
+
+def test_orchestrator_records_unverified_when_a_design_has_no_brief(monkeypatch):
+    import asyncio
+
+    import shapeforge.orchestrator as module
+    from shapeforge.orchestrator import GenerativeAgent
+    from shapeforge.types import ExecutionContext, PipelineBranch
+
+    composition = _scene()
+    monkeypatch.setattr(module, "compose_assembly", lambda *a, **k: _async(composition))
+    agent = object.__new__(GenerativeAgent)
+    agent.llm_client = None
+    context = ExecutionContext(session_id="s", user_prompt="p", branch=PipelineBranch.ASSEMBLY)
+    context.metadata["gates"] = {"silhouette": "ok", "solid": "ok"}
+    context.metadata["assembly_planning"] = {"axis_constraints": []}
+    # The plan names no part, so no brief can be derived for the placed design.
+    context.set_artifact("plan", {"assembly_plan": {"name": "x", "size_m": [.1, .1, .2],
+                                                    "root": "a", "instances": [{"id": "a", "part": "pin"}],
+                                                    "parts": [], "joints": []}})
+    context.set_artifact("geo", {"part_id": "pin", "geometry": _cylinder()})
+    asyncio.run(agent._assembly_compose({"planner": "plan"}, context))
+    assert context.metadata["gates"]["primary"] == "unverified"
+    assert context.metadata["primary_acceptance"]["unverified"] == ["pin"]
+
+
+def test_gate_reads_the_serialized_composition_the_orchestrator_actually_has():
+    """compose_assembly publishes a dict; the gate must not assume a dataclass."""
+    from shapeforge.primary_acceptance import accept_composition
+
+    serialized = _scene().to_dict()
+    round_brief = brief(silhouette=[SurfaceNeed(name="shaft", kind="round", axis="z")])
+    verdict = accept_composition(serialized, {"pin": _cylinder()}, {"pin": round_brief})
+    assert verdict["verdict"] == "ok" and verdict["checked"] == 1
+    square = {**_cylinder(), "faces": box().faces, "surfaces": {"wall:outer": {"face_ranges": [[0, 12]]}}}
+    square["vertices_m"] = [(-.05, -.05, 0), (.05, -.05, 0), (.05, .05, 0), (-.05, .05, 0),
+                            (-.05, -.05, .2), (.05, -.05, .2), (.05, .05, .2), (-.05, .05, .2)]
+    rejected = accept_composition(serialized, {"pin": square}, {"pin": round_brief})
+    assert rejected["verdict"] == "rejected"

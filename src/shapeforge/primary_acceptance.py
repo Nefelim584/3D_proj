@@ -28,7 +28,11 @@ class SurfaceNeed(RecipeModel):
     name: Tag
     kind: Literal["round", "taper", "boss", "opening", "flat"]
     axis: Axis
+    #: Metric slack for a taper/boss: how far a measurement may drift.
     tolerance_m: Tolerance = 0.002
+    #: Dimensionless roundness: min radius over max radius in a slice. A regular
+    #: polygon at 48 segments is ~0.998, a square is ~0.71, an ellipse lower.
+    roundness: Annotated[float, Field(gt=0, le=1)] = 0.99
 
 
 class Mask(RecipeModel):
@@ -240,10 +244,11 @@ def accept_primary(part: Placed, brief: PrimaryBrief, lock: PrimaryLock | None =
                 value = circularity(part, axis, fraction)
                 # A tessellated circle stays near 1; a square is ~0.71 and an
                 # ellipse spreads its radii. The need's tolerance sets the gate.
-                if value < 1 - need.tolerance_m:
+                if value < need.roundness:
                     violations.append(Violation(
                         "round", f"{need.name}: {part.part} is {value:.3f} circular at "
-                                  f"{fraction:.2f} of {need.axis}", "primary_brief"))
+                                  f"{fraction:.2f} of {need.axis}, needs {need.roundness:.3f}",
+                        "primary_brief"))
         elif need.kind == "taper":
             means = taper_profile(part, axis)
             if means != sorted(means, reverse=True) and means != sorted(means):
@@ -353,3 +358,111 @@ def silhouette_mismatch(reference: Placed, candidate: Placed, tolerance_m: float
         if abs(projection_area(candidate, axis) - projection_area(reference, axis)) > tolerance_m * spans[axis]:
             problems.append(f"projection along {'xyz'[axis]} changed")
     return problems
+
+
+class _InstanceView:
+    """Minimal read-only view over a serialized placement."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self.id = str(data.get("id", ""))
+        self.part = str(data.get("part", ""))
+        self.location = tuple(data.get("location", (0.0, 0.0, 0.0)))
+        self.rotation = tuple(data.get("rotation", (0.0, 0.0, 0.0)))
+
+
+def placed_world(part: dict[str, Any], instance: Any, name: str) -> Placed:
+    """Place a recipe mesh into world space using a solved instance transform.
+
+    The acceptance must read the same triangles Blender will export, so this is
+    the only place a part's local metres become world metres for the gate.
+    """
+    from .core import Transform
+
+    vertices = [tuple(v) for v in part["vertices_m"]]
+    faces = [tuple(f) for f in part["faces"]]
+    transform = Transform(location=tuple(instance.location), rotation=tuple(instance.rotation))
+    placed = [transform.apply(vertex) for vertex in vertices]
+    labels: list[str] = []
+    for surface, frame in (part.get("surfaces") or {}).items():
+        for start, end in frame.get("face_ranges", []):
+            labels.extend([surface] * (end - start))
+    if len(labels) != len(faces):
+        labels = labels or ["wall:outer"] * len(faces)
+    return Placed(name, placed, faces, labels)
+
+
+def accept_composition(
+    composition: Any, geometries: dict[str, dict[str, Any]], briefs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run the F16 gate over every placed instance and publish one verdict."""
+    problems: list[dict[str, str]] = []
+    locks: dict[str, Any] = {}
+    unverified: list[str] = []
+    checked = 0
+    # compose_assembly publishes a plain dict; the solver keeps a dataclass.
+    # Accept either so the gate reads the same placements Blender receives.
+    instances = (composition.instances if hasattr(composition, "instances")
+                 else [_InstanceView(item) for item in composition.get("instances", ())])
+    for instance in instances:
+        geometry = geometries.get(instance.part)
+        if not geometry or not geometry.get("vertices_m"):
+            problems.append({"rule": "missing_geometry", "detail": f"{instance.part} has no mesh",
+                             "route": "design"})
+            continue
+        placed = placed_world(geometry, instance, instance.id)
+        brief = (briefs or {}).get(instance.part)
+        if brief is None:
+            # A missing brief is not a pass. Without declared silhouette needs
+            # nothing was checked, and reporting "ok" here would turn the whole
+            # gate into a no-op whenever the planner forgot to emit a brief.
+            unverified.append(instance.part)
+            locks[instance.id] = {"bounds_m": [list(placed.bounds()[0]), list(placed.bounds()[1])],
+                                  "surfaces": sorted(set(placed.labels))}
+            continue
+        for violation in accept_primary(placed, brief):
+            problems.append(violation.to_dict())
+        checked += 1
+        locks[instance.id] = {"bounds_m": [list(placed.bounds()[0]), list(placed.bounds()[1])],
+                              "surfaces": sorted(set(placed.labels))}
+    if problems:
+        verdict = "rejected"
+    elif unverified:
+        # No design was rejected, but the shape was not actually verified.
+        verdict = "unverified"
+    else:
+        verdict = "ok"
+    return {"verdict": verdict, "checked": checked, "unverified": sorted(unverified),
+            "violations": problems, "locks": locks}
+
+
+def briefs_from_plan(plan: dict[str, Any]) -> dict[str, PrimaryBrief]:
+    """Derive a brief per design from the planner's own words.
+
+    The planner already states each part's purpose and its allowed revolve
+    axes. A silhouette need is only declared when that text asks for it, so the
+    gate stays silent on a plain box instead of inventing a requirement.
+    """
+    briefs: dict[str, PrimaryBrief] = {}
+    for part in plan.get("parts", ()):
+        lowered = str(part.get("purpose", "")).lower()
+        needs: list[SurfaceNeed] = []
+        axis = _length_axis(part)
+        if any(word in lowered for word in ("round", "circular", "cylind", "кругл", "цилиндр", "круг")) and axis:
+            needs.append(SurfaceNeed(name="section", kind="round", axis=axis))
+        if any(word in lowered for word in ("taper", "tapered", "conical", "сужа", "конус")) and axis:
+            needs.append(SurfaceNeed(name="profile", kind="taper", axis=axis))
+        available = ["mesh", "procedural", "recipe"]
+        chosen = "recipe" if part.get("revolve_axes") or needs else "mesh"
+        rejected = {name: "no authored silhouette requirement" for name in available if name != chosen}
+        briefs[part["id"]] = PrimaryBrief(part=part["id"], available=available, chosen=chosen,
+                                          rejected=rejected, silhouette=needs)
+    return briefs
+
+
+def _length_axis(part: dict[str, Any]) -> Literal["x", "y", "z"] | None:
+    """The longest declared extent names the natural axis for round sections."""
+    size = part.get("size_m")
+    if not size or len(size) != 3:
+        return None
+    axis = "xyz"[max(range(3), key=lambda i: size[i])]
+    return "x" if axis == "x" else "y" if axis == "y" else "z"
