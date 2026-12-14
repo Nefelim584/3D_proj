@@ -545,6 +545,30 @@ technical completion, independent conformance and final visual assessment.
 A layout preview is not a review of the final render: visual remains
 `unverified` even for a technically accepted export.
 
+#### Quality profiles and resource budget (F03)
+
+`make a4 QUALITY=standard` (or `--quality` on `assembly-compose`) selects a
+versioned `QualityProfile`. `preview` is byte-for-byte the historical limits:
+8,192 assembly triangles, 128/252 direct-mesh vertices/triangles, 512/1,020
+procedural, 8–64 ring segments, three recipe operations, 12 designs and a
+512² bake. Profiles are resolved once per run and may only **lower** the caps
+that freshly leave the profile module. `standard` and `high` currently record
+their larger targets in the `deferred` list and run with the preview caps:
+their ceilings stay disabled until F04 (binary scene format), F16 (validators)
+and F32 (measurements) accept them. A scene records only the enforced caps;
+`assembly-rebuild` re-resolves the named profile and a tampered scene fails to
+parse instead of silently raising the executor limit.
+
+The run also carries one `RunBudget`: model calls, retries, tokens, seconds,
+triangles, texels and bytes. Each LLM call reserves two slots before reaching
+the provider and settles real usage afterwards; export charges the placed
+triangles and a textured part charges one baked map set. Cancellation and
+partial settlement release the unused reservation. Exhaustion stops the step
+with `budget_exceeded`, naming the resource, remaining amount and options
+such as a coarser profile; the report keeps `budget.used`, `budget.reserved`
+and `budget.elapsed_s` next to `metrics`. Array counts, subdivision depth and
+whole texture sets are rejected by pre-flight checks before allocation.
+
 #### Independent checks
 
 Pass `--requirements requirements.json` to check independently specified

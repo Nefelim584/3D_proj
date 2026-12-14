@@ -388,7 +388,11 @@ def _validate_export(params: dict[str, Any], *, assembly: bool, root: Path | Non
 
 
 def _validate_part_export(params: dict[str, Any], *, assembly: bool, root: Path | None) -> None:
-    _keys(params, "export_part_materials_glb", {"path", "objects"})
+    _keys(params, "export_part_materials_glb", {"path", "objects", "resolution"})
+    resolution = params.get("resolution", 512)
+    # The daemon cannot raise the executor ceiling from any scene or request field.
+    if isinstance(resolution, bool) or not isinstance(resolution, int) or not 1 <= resolution <= 512:
+        raise ProfileError("bake resolution must be an integer between 1 and 512")
     confined_path(params.get("path"), "path", root)
     objects = params.get("objects")
     if not isinstance(objects, list) or not objects:

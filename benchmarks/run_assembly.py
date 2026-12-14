@@ -188,7 +188,7 @@ def _execute(
     peak = None
     timed_out = False
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith("LANGFUSE_") and key not in {"BRIEF", "T3D_BRIEF"}}
+           if not key.startswith("LANGFUSE_") and key not in {"BRIEF", "T3D_BRIEF", "QUALITY", "T3D_QUALITY"}}
     with (directory / "stdout.log").open("wb") as stdout, (directory / "stderr.log").open("wb") as stderr:
         process = subprocess.Popen(
             command, cwd=_ROOT, start_new_session=True, stdout=stdout, stderr=stderr,

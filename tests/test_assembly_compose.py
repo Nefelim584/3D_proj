@@ -959,7 +959,7 @@ def test_compose_cli_writes_the_offline_scene_without_blender(
 
     assert code == 0
     assert orchestrator.calls == [
-        ("plaque", PipelineBranch.ASSEMBLY, {"assembly_stage": "compose"}),
+        ("plaque", PipelineBranch.ASSEMBLY, {"assembly_stage": "compose", "quality_profile": "preview"}),
     ]
     assert not daemon.started
     report = _published_report(output, "diagnostics")

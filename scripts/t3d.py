@@ -245,6 +245,7 @@ def run_command(
     api_key: str | None = None,
     requirements: Path | None = None,
     brief: Path | None = None,
+    quality: str | None = None,
     strict: bool = False,
     seed: int | None = None,
     record_replay: bool = False,
@@ -276,6 +277,8 @@ def run_command(
                 command += ["--seed", str(seed)]
             if record_replay:
                 command.append("--record-replay")
+            if quality is not None:
+                command += ["--quality", quality]
         if mode == "a4" and os.environ.get("ASSEMBLY_VISUAL_REVIEW") == "1":
             command.append("--visual-review")
     else:
@@ -414,9 +417,13 @@ def env_controls() -> argparse.Namespace:
     values verbatim; the bare names serve direct invocation. Make expands the
     bare names before exporting them, so they cannot carry a literal ``$(...)``.
     """
-    options = argparse.Namespace(brief=None, requirements=None, strict=False, seed=None, output=None)
+    options = argparse.Namespace(
+        brief=None, requirements=None, strict=False, seed=None, output=None, quality="preview",
+    )
     if raw := _env("T3D_BRIEF", "BRIEF"):
         options.brief = Path(raw)
+    if raw := _env("T3D_QUALITY", "QUALITY").strip():
+        options.quality = raw
     if raw := _env("T3D_REQUIREMENTS", "REQUIREMENTS"):
         options.requirements = Path(raw)
     options.strict = _flag(_env("T3D_STRICT_ACCEPTANCE", "STRICT_ACCEPTANCE"), "STRICT_ACCEPTANCE")
@@ -438,7 +445,9 @@ def parse_launcher_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
     if mode != "a4":
         if rest:
             raise SystemExit(f"Параметры поддерживаются только для a4. {USAGE}")
-        return mode, argparse.Namespace(requirements=None, strict=False, seed=None, output=None, record_replay=False)
+        return mode, argparse.Namespace(
+            requirements=None, strict=False, seed=None, output=None, record_replay=False, quality="preview",
+        )
     parser = argparse.ArgumentParser(
         prog="scripts/t3d.py a4",
         description="Compose an assembly with strict acceptance controls.",
@@ -452,6 +461,8 @@ def parse_launcher_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
         dest="strict",
         help="Exit nonzero unless a valid requirements file, export and checks pass",
     )
+    parser.add_argument("--quality", choices=("preview", "standard", "high"), default=None,
+                        help="Enforced tessellation and baking caps")
     parser.add_argument("--seed", type=seed_value, help="llama.cpp decoding seed (default: CLI default)")
     parser.add_argument(
         "--record-replay", action="store_true", help="Save model replies inside the private attempt for offline replay"
@@ -460,6 +471,7 @@ def parse_launcher_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
     options = parser.parse_args(rest)
     defaults = env_controls()
     options.brief = options.brief or defaults.brief
+    options.quality = options.quality or defaults.quality
     options.requirements = Path(options.requirements) if options.requirements is not None else defaults.requirements
     options.strict = options.strict or defaults.strict
     options.seed = defaults.seed if options.seed is None else options.seed
@@ -596,6 +608,7 @@ def main(argv: list[str] | None = None) -> int:
             strict=options.strict,
             seed=options.seed,
             record_replay=options.record_replay,
+            quality=options.quality,
             runtime=runtime,
         )
         if mode == "a4":

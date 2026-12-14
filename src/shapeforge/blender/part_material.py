@@ -33,6 +33,7 @@ from shapeforge.part_materials import PartMaterial, PartMaterialError, parse_par
 # costing ~1 MiB per RGBA map and only seconds per object on the CPU.
 BAKE_RESOLUTION = 512
 BAKE_MARGIN_PX = 4
+BAKE_MAX_SIDE = 512  # Executor ceiling; a recorded scene may only lower it.
 UV_ISLAND_MARGIN = 0.02
 UV_LAYER_PREFIX = "__sf_bake_uv_"
 _UV_PADDING = 0.01
@@ -404,11 +405,13 @@ def _normalize_uvs(obj: bpy.types.Object, layer: bpy.types.MeshUVLoopLayer) -> N
         )
 
 
-def _new_bake_image(obj: bpy.types.Object, suffix: str, colorspace: str) -> bpy.types.Image:
+def _new_bake_image(
+    obj: bpy.types.Object, suffix: str, colorspace: str, resolution: int = BAKE_RESOLUTION,
+) -> bpy.types.Image:
     image = bpy.data.images.new(
         f"__sf_bake_{obj.name}_{suffix}_{uuid.uuid4().hex[:6]}",
-        BAKE_RESOLUTION,
-        BAKE_RESOLUTION,
+        resolution,
+        resolution,
         alpha=False,
         float_buffer=False,
     )
@@ -546,6 +549,7 @@ def _bake_preview_material(
     obj: bpy.types.Object,
     source: bpy.types.Material,
     part: PartMaterial,
+    resolution: int = BAKE_RESOLUTION,
 ) -> tuple[bpy.types.Material, list[bpy.types.Image], str | None, str | None]:
     """Build one preview material, cleaning every component if baking fails."""
     images: list[bpy.types.Image] = []
@@ -565,17 +569,17 @@ def _bake_preview_material(
 
         uv_layer, previous_active = _ensure_bake_uvs(obj)
 
-        base_image = _new_bake_image(obj, "basecolor", "sRGB")
+        base_image = _new_bake_image(obj, "basecolor", "sRGB", resolution)
         images.append(base_image)
         _bake(obj, source, base_image, "EMIT", emission_socket="Base Color")
 
-        roughness_image = _new_bake_image(obj, "roughness", "Non-Color")
+        roughness_image = _new_bake_image(obj, "roughness", "Non-Color", resolution)
         images.append(roughness_image)
         _bake(obj, source, roughness_image, "EMIT", emission_socket="Roughness")
 
         normal_image = None
         if part.texture.relief_m > 0.0:
-            normal_image = _new_bake_image(obj, "normal", "Non-Color")
+            normal_image = _new_bake_image(obj, "normal", "Non-Color", resolution)
             images.append(normal_image)
             _bake(obj, source, normal_image, "NORMAL")
 
@@ -713,13 +717,18 @@ def _gltf_image_format() -> str:
     return "AUTO"
 
 
-def export_part_materials_glb(path: str | Path, object_names: Sequence[str]) -> dict[str, Any]:
+def export_part_materials_glb(
+    path: str | Path, object_names: Sequence[str], *, resolution: int = BAKE_RESOLUTION,
+) -> dict[str, Any]:
     """Export a selected set of part meshes as a self-contained preview GLB.
 
-    Textured parts get 512x512 baked base color, roughness and, when relief is
-    non-zero, tangent-space normals. Uniform parts export constant PBR factors
-    without a bake. Original procedural materials are restored after export.
+    Textured parts get baked base color, roughness and, when relief is non-zero,
+    tangent-space normals at ``resolution`` (at most ``BAKE_MAX_SIDE``). Uniform
+    parts export constant PBR factors without a bake. Original procedural
+    materials are restored after export.
     """
+    if isinstance(resolution, bool) or not isinstance(resolution, int) or not 1 <= resolution <= BAKE_MAX_SIDE:
+        raise ValueError(f"bake resolution must be an integer between 1 and {BAKE_MAX_SIDE}")
     destination = Path(path)
     names = list(object_names)
     if not names:
@@ -762,7 +771,7 @@ def export_part_materials_glb(path: str | Path, object_names: Sequence[str]) -> 
 
         for obj, part in zip(objects, parts):
             source = next(material for material in obj.data.materials if material is not None)
-            preview, images, uv_layer, previous_active = _bake_preview_material(obj, source, part)
+            preview, images, uv_layer, previous_active = _bake_preview_material(obj, source, part, resolution)
             previews.append(preview)
             created_images.extend(images)
             uv_layers[obj.name] = (uv_layer, previous_active)
@@ -801,7 +810,7 @@ def export_part_materials_glb(path: str | Path, object_names: Sequence[str]) -> 
 
     return {
         "path": str(destination),
-        "resolution": BAKE_RESOLUTION,
+        "resolution": resolution,
         "object_ids": [obj.name for obj in objects],
         "objects": [
             {

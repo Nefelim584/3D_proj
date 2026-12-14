@@ -1144,8 +1144,11 @@ def export_part_materials_glb_op(params: dict[str, Any]) -> dict[str, Any]:
     if len(set(objects_value)) != len(objects_value):
         raise JsonRpcError(INVALID_PARAMETER, "objects must not contain duplicates")
 
+    resolution = params.get("resolution", 512)
+    if isinstance(resolution, bool) or not isinstance(resolution, int):
+        raise JsonRpcError(INVALID_PARAMETER, "resolution must be an integer")
     try:
-        result = export_part_materials_glb(path, objects_value)
+        result = export_part_materials_glb(path, objects_value, resolution=resolution)
     except ValueError as exc:
         raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
     except Exception as exc:

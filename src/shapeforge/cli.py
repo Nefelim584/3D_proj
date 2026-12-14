@@ -45,6 +45,16 @@ from .llm_clients import (
     create_llm_client,
 )
 from .orchestrator import Orchestrator
+from .quality_profile import (
+    BudgetExceeded,
+    ProfileResolution,
+    QualityProfile,
+    RunBudget,
+    resolution_from_scene,
+    resolve_profile,
+    scene_quality_report,
+    use_profile,
+)
 from .scene import Scene
 from .tracing import observation, redact_content, trace_pipeline
 from .types import ExecutionContext, PipelineBranch
@@ -889,7 +899,10 @@ def _build_assembly_orchestrator(args: argparse.Namespace) -> Orchestrator:
             model=args.model or "qwen2.5-coder:7b",
         )
     if getattr(args, "measure_assembly", False):
-        client = MeasuredAssemblyClient(client, capture=args.record_replay, secrets=_assembly_report_secrets(args))
+        client = MeasuredAssemblyClient(
+            client, capture=args.record_replay, secrets=_assembly_report_secrets(args),
+            budget=getattr(args, "budget", None),
+        )
     return Orchestrator(llm_client=client)
 
 
@@ -961,6 +974,7 @@ def _build_assembly_report(
 async def _run_assembly(
     args: argparse.Namespace, output_dir: Path, orchestrator: Orchestrator, *, stage: _AssemblyStage,
     requirements: AssemblyRequirements | None, brief: DesignBrief | None,
+    quality: ProfileResolution,
     attempt: AssemblyAttempt | None = None,
 ) -> int:
     prompt = args.prompt
@@ -973,7 +987,7 @@ async def _run_assembly(
     with trace_pipeline(prompt, secrets=secrets) as span:
         try:
             if geometry:
-                context: dict[str, Any] = {"assembly_stage": stage}
+                context: dict[str, Any] = {"assembly_stage": stage, "quality_profile": quality.effective.name}
                 if getattr(args, "visual_review", False):
                     context["visual_review"] = True
                 execution = await orchestrator.run(
@@ -991,6 +1005,7 @@ async def _run_assembly(
             except Exception as exc:
                 setup_error = setup_error or f"failed to close the LLM client: {exc}"
         report = _build_assembly_report(prompt, execution, output_dir, setup_error=setup_error, stage=stage)
+        report["quality"] = scene_quality_report(quality)
         for item in report.get("repair", {}).get("rounds", []):
             if (review := item.get("visual_review")) and (preview := review.pop("preview_png", None)):
                 output_dir.mkdir(parents=True, exist_ok=True)
@@ -1016,14 +1031,36 @@ async def _run_assembly(
         scene = None
         if geometry and report["status"] == "ok":
             if stage == "compose":
-                export_meter: AbstractContextManager[dict[str, Any]] = (
-                    measured.measure_step("export") if isinstance(measured, MeasuredAssemblyClient) else nullcontext({})
-                )
-                with export_meter as sample:
-                    scene = await _export_assembly_composition(args, report, output_dir, orchestrator)
-                    sample["status"] = report["export"]["status"]
+                # Instancing multiplies the placed cost even though the mesh is stored once.
+                faces = {part["part_id"]: len(part["geometry"]["faces"]) for part in report["part_geometries"]}
+                estimated = sum(faces[item["part"]] for item in report["plan"]["instances"])
+                # The baked-map cost is reserved inside the exporter, after the
+                # scene-only and missing-Blender paths have already returned:
+                # those runs never allocate a map and must not be rejected here.
+                try:
+                    args.budget.check_time()
+                    args.budget.charge("triangles", estimated)
+                except BudgetExceeded as exc:
+                    report.update(status="failed", failed_step="Assembly export", error=str(exc),
+                                  budget_exceeded=exc.detail())
+                    report["export"] = {"status": "skipped", "reason": "budget exceeded"}
+                else:
+                    export_meter: AbstractContextManager[dict[str, Any]] = (
+                        measured.measure_step("export") if isinstance(measured, MeasuredAssemblyClient)
+                        else nullcontext({})
+                    )
+                    try:
+                        with export_meter as sample:
+                            scene = await _export_assembly_composition(args, report, output_dir, orchestrator)
+                            sample["status"] = report["export"]["status"]
+                    except BudgetExceeded as exc:
+                        report.update(status="failed", failed_step="Assembly export", error=str(exc),
+                                      budget_exceeded=exc.detail())
+                        report["export"] = {"status": "skipped", "reason": "budget exceeded"}
             else:
                 await _preview_assembly_parts(args, report, output_dir, orchestrator)
+        if budget := getattr(args, "budget", None):
+            report["budget"] = budget.snapshot().to_dict()
         if attempt is not None:
             report["acceptance"] = verify_assembly_acceptance(report)
             assert brief is not None
@@ -1151,9 +1188,16 @@ def _cmd_assembly(args: argparse.Namespace, *, stage: _AssemblyStage) -> int:
     output_dir = _assembly_output_dir(args.output)
     try:
         check_prompt_budget(args.prompt)
+        quality = resolve_profile(getattr(args, "quality", "preview"))
+        if stage == "compose":
+            # One ledger spans every model call, retry, replan and export of this attempt.
+            args.budget = RunBudget(quality.effective.budget)
         context = stage_assembly_attempt(output_dir) if stage == "compose" else nullcontext()
         with context as attempt:
             return _start_assembly(args, attempt.staging if attempt else output_dir, stage, attempt)
+    except BudgetExceeded as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
@@ -1164,6 +1208,7 @@ def _start_assembly(
 ) -> int:
     requirements = None
     brief = None
+    quality = resolve_profile(getattr(args, "quality", "preview"))
     try:
         if attempt is not None:
             brief = build_design_brief(args.prompt, read_project(args.brief))
@@ -1189,7 +1234,7 @@ def _start_assembly(
         return 2
     return asyncio.run(
         _run_assembly(args, output_dir, orchestrator, stage=stage, requirements=requirements,
-                      brief=brief, attempt=attempt),
+                      brief=brief, quality=quality, attempt=attempt),
     )
 
 
@@ -1212,7 +1257,7 @@ async def _export_assembly_composition(
     try:
         document = build_scene_document(
             report["prompt"], report["plan"], report["part_geometries"], report["part_materials"],
-            composition["composition"],
+            composition["composition"], quality=report.get("quality"),
         )
         scene = parse_scene_document(document)
         scene_path = _write_report(output_dir, ASSEMBLY_SCENE_FILENAME, document)
@@ -1233,36 +1278,45 @@ async def _export_assembly_composition(
         except SystemExit:
             report["export"] = {"status": "skipped", "reason": "Blender not found"}
             return scene
-    with observation("Assembly composition export", {
-        "instances": len(document["instances"]),
-        "scene": str(scene_path),
-    }) as span:
-        try:
-            result = await export_scene(scene, output_dir, blender, orchestrator.daemon_client)
-        except Exception as exc:
-            report.update(status="failed", failed_step="Assembly export", error=f"Assembly export failed: {exc}")
-            report["export"] = {"status": "failed", "error": str(exc)}
-            report["export"]["isolation"] = orchestrator.daemon_client.isolation_status
-        else:
-            document["render_settings"] = {
-                **document["render_settings"],
-                "camera": dict(result["camera"]),
-            }
-            _write_report(output_dir, ASSEMBLY_SCENE_FILENAME, document)
-            report["outputs"].update(
-                render=result["render"], blend=result["blend"], glb=result["glb"],
-            )
-            report["export"] = {
-                "status": "ok", "render": result["render"],
-                "blend": result["blend"], "glb": result["glb"],
-                "blender_version": result["blender_version"],
-                "isolation": result["isolation"],
-                "exported_glb": result["exported_glb"],
-            }
-        if span is not None:
-            span.update(output=report["export"])
-            if report["status"] != "ok":
-                span.update(level="ERROR", status_message=report["error"])
+    # Only now is a bake certain to happen, so the cost is reserved immediately
+    # before Blender allocates any map; a shortfall stops the export here.
+    budget = getattr(args, "budget", None)
+    textured = sum(1 for item in report["part_materials"] if item["material"].get("texture"))
+    # The scene records the enforced profile, so the charge uses the caps a
+    # rebuild would resolve rather than whatever profile a caller hopes for.
+    baked = resolution_from_scene(report["quality"]).effective.bake
+    reservation = budget.reserve(texels=textured * baked.texels()) if budget else nullcontext({})
+    with reservation:
+        with observation("Assembly composition export", {
+            "instances": len(document["instances"]),
+            "scene": str(scene_path),
+        }) as span:
+            try:
+                result = await export_scene(scene, output_dir, blender, orchestrator.daemon_client)
+            except Exception as exc:
+                report.update(status="failed", failed_step="Assembly export", error=f"Assembly export failed: {exc}")
+                report["export"] = {"status": "failed", "error": str(exc)}
+                report["export"]["isolation"] = orchestrator.daemon_client.isolation_status
+            else:
+                document["render_settings"] = {
+                    **document["render_settings"],
+                    "camera": dict(result["camera"]),
+                }
+                _write_report(output_dir, ASSEMBLY_SCENE_FILENAME, document)
+                report["outputs"].update(
+                    render=result["render"], blend=result["blend"], glb=result["glb"],
+                )
+                report["export"] = {
+                    "status": "ok", "render": result["render"],
+                    "blend": result["blend"], "glb": result["glb"],
+                    "blender_version": result["blender_version"],
+                    "isolation": result["isolation"],
+                    "exported_glb": result["exported_glb"],
+                }
+            if span is not None:
+                span.update(output=report["export"])
+                if report["status"] != "ok":
+                    span.update(level="ERROR", status_message=report["error"])
     return scene
 
 
@@ -1275,12 +1329,14 @@ def cmd_assembly_rebuild(args: argparse.Namespace) -> int:
     try:
         document = read_json_object(Path(args.scene), max_bytes=MAX_SCENE_BYTES)
         scene = parse_scene_document(document)
+        resolution = resolution_from_scene(scene.quality) if scene.quality else resolve_profile("preview")
         blender = args.blender or find_blender()
     except (AssemblySceneError, OSError, ValueError, SystemExit) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     try:
-        result = asyncio.run(export_scene(scene, output_dir, blender))
+        with use_profile(resolution):
+            result = asyncio.run(export_scene(scene, output_dir, blender))
     except Exception as exc:
         path = _write_report(output_dir, "assembly_rebuild_report.json", {
             "status": "failed",
@@ -1321,6 +1377,7 @@ async def _export_parts_preview(
     output_dir: Path,
     blender_executable: str,
     materials: dict[str, dict[str, Any]] | None,
+    quality: QualityProfile,
 ) -> tuple[Path, Path | None]:
     """Export isolated meshes; preserve native nodes in BLEND before baking to GLB."""
     daemon = orchestrator.daemon_client
@@ -1355,7 +1412,8 @@ async def _export_parts_preview(
             check_artifact_size(candidate, "BLEND preview")
             if glb_candidate is not None:
                 await daemon.call(
-                    "export_part_materials_glb", {"path": str(glb_candidate), "objects": objects},
+                    "export_part_materials_glb", {"path": str(glb_candidate), "objects": objects,
+                                                  "resolution": quality.bake.side},
                 )
                 check_artifact_size(glb_candidate, "GLB preview")
         finally:
@@ -1379,6 +1437,7 @@ async def _preview_assembly_parts(
         except SystemExit:
             report["export"] = {"status": "skipped", "reason": "Blender not found"}
             return
+    quality = resolve_profile(getattr(args, "quality", "preview")).effective
     materials = None
     stage = "geometry"
     if "part_materials" in report:
@@ -1392,7 +1451,7 @@ async def _preview_assembly_parts(
     }) as span:
         try:
             path, glb = await _export_parts_preview(
-                orchestrator, report["part_geometries"], output_dir, blender, materials,
+                orchestrator, report["part_geometries"], output_dir, blender, materials, quality,
             )
         except Exception as exc:
             prefix = "Blend export failed" if materials is None else "Material preview export failed"
@@ -1878,6 +1937,8 @@ def main(argv: list[str] | None = None) -> int:
         blender.add_argument("--no-blender", action="store_true", help="Write JSON only, without preview exports")
         if command == "assembly-compose":
             p.add_argument("--brief", type=Path, metavar="JSON", help="User design inputs shared with the planner")
+            p.add_argument("--quality", choices=("preview", "standard", "high"), default="preview",
+                           help="Enforced tessellation and baking caps (default: preview)")
             p.add_argument(
                 "--visual-review", action="store_true",
                 help="Review renders of the generated meshes with a vision-capable model before composition",

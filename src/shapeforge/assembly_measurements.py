@@ -18,6 +18,7 @@ from typing import Any
 
 from .assembly_export import SCENE_SCHEMA_VERSION
 from .llm_clients import LLMClient, LLMError
+from .quality_profile import RunBudget
 from .tracing import redact_content
 from .wire_json import decode_json_object, read_json_object
 
@@ -87,8 +88,13 @@ class ReplayAssemblyClient(LLMClient):
 class MeasuredAssemblyClient(LLMClient):
     """Count actual calls and reported tokens; optionally keep a private bounded transcript."""
 
-    def __init__(self, client: LLMClient, *, capture: bool = False, secrets: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self, client: LLMClient, *, capture: bool = False, secrets: tuple[str, ...] = (),
+        budget: RunBudget | None = None, token_reservation: int = 16_384,
+    ) -> None:
         self.client = client
+        self.budget = budget
+        self.token_reservation = token_reservation
         self.model = getattr(client, "model", "unknown")
         self.supports_json_schema = bool(getattr(client, "supports_json_schema", False))
         self.capture = capture
@@ -130,6 +136,23 @@ class MeasuredAssemblyClient(LLMClient):
         function_call: str | dict[str, Any] | None = "auto", *, response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         started = time.perf_counter()
+        if self.budget is None:
+            return await self._call(messages, functions, function_call, response_format, started)
+        # Reserve both slots before the provider is reached; settle real usage afterwards.
+        with self.budget.reserve(model_calls=1, tokens=self.token_reservation) as settlement:
+            settlement["model_calls"] = 1.0
+            reply = await self._call(messages, functions, function_call, response_format, started)
+            usage = reply.get("usage")
+            if isinstance(usage, dict):
+                sent, received = usage.get("prompt_tokens"), usage.get("completion_tokens")
+                if type(sent) is int and type(received) is int and sent >= 0 and received >= 0:
+                    settlement["tokens"] = float(sent + received)
+            return reply
+
+    async def _call(
+        self, messages: list[dict[str, Any]], functions: list[dict[str, Any]],
+        function_call: str | dict[str, Any] | None, response_format: dict[str, Any] | None, started: float,
+    ) -> dict[str, Any]:
         self.model_calls += 1
         key = request_fingerprint(messages, functions, function_call, response_format) if self.capture else None
         try:

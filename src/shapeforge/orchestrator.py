@@ -15,6 +15,7 @@ import re
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
@@ -44,6 +45,7 @@ from shapeforge.generative import (
 )
 from shapeforge.kitbash import AssetRetriever, KitbashError, SceneComposer, SceneValidator
 from shapeforge.llm_clients import LLMClient, LLMError
+from shapeforge.quality_profile import ProfileError, resolve_profile, use_profile
 from shapeforge.session import SessionStore
 from shapeforge.tool_validation import ToolValidationError, validate_arguments
 from shapeforge.tracing import observation
@@ -787,6 +789,14 @@ class ArbitraryGeometryAgent(ToolAgent):
 # ─── Orchestrator ───────────────────────────────────────────────────────────
 
 
+def profile_from_context(context: dict[str, Any] | None) -> Any:
+    """One enforced profile per run; an invalid name must fail before any model call."""
+    name = (context or {}).get("quality_profile", "preview")
+    if not isinstance(name, str):
+        raise ProfileError("quality_profile must be a profile name")
+    return resolve_profile(name) if name != "preview" else None
+
+
 def _record_assembly_reuse(
     trace: dict[str, Any], cache: dict[str, Any], stage: str, part_id: str,
 ) -> None:
@@ -1502,6 +1512,15 @@ class Orchestrator:
         prompt: str,
         branch: PipelineBranch | None = None,
         context: dict[str, Any] | None = None,
+    ) -> ExecutionContext:
+        with use_profile(quality) if (quality := profile_from_context(context)) else nullcontext():
+            return await self._run_with_context(prompt, branch, context)
+
+    async def _run_with_context(
+        self,
+        prompt: str,
+        branch: PipelineBranch | None,
+        context: dict[str, Any] | None,
     ) -> ExecutionContext:
         """High-level run: use the LLM router when configured, else a plan."""
         if self.llm_client is not None and branch is None:

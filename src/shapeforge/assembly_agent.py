@@ -28,7 +28,13 @@ from .generative import GenerativeError
 from .llm_clients import LLMClient
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .part_materials import parse_part_material, part_material_schema
-from .part_operations import build_part_operations, prepare_assembly_operations
+from .part_operations import (
+    build_part_operations,
+    densify_operations,
+    prepare_assembly_operations,
+    tessellation_provenance,
+)
+from .quality_profile import active_profile
 from .tracing import trace_completion
 from .wire_json import decode_json_object
 
@@ -678,9 +684,15 @@ def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[st
         if "mirror" in payload:
             operations.append({"op": "mirror", "axis": payload["mirror"]})
         prepared = prepare_assembly_operations(operations)
+        # The policy adjusts ring counts on the real section radius; a fixed
+        # ``segments`` value stays an authored request the policy may exceed.
+        if base.get("op") in ("revolve", "loft"):
+            prepared = densify_operations(prepared, part["size_m"], active_profile().tessellation)
         raw_vertices, raw_faces = build_part_operations(prepared)
-        if base.get("op") == "revolve":
-            operations = prepared  # Persist the profile actually tessellated, without redundant caps.
+        if base.get("op") in ("revolve", "loft"):
+            # Persist the recipe actually tessellated, including the policy's ring count,
+            # so the saved operations describe the mesh beside them.
+            operations = prepared
         max_vertices, max_triangles = procedural_limit(base.get("op"))
     elif method == "procedural":
         _reject_wrong_geometry_keys(keys)
@@ -736,6 +748,11 @@ def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[st
             sizes = {"x": width, "y": depth, "z": height}
             if abs(sizes[section[0]] - sizes[section[1]]) > 1e-9:
                 result["fit"]["distorts_section"] = True
+        # A profile too large for its tolerance records the miss instead of
+        # letting the densest allowed ring count pass as the requested one.
+        if (provenance := tessellation_provenance(operations, part["size_m"],
+                                                  active_profile().tessellation)) is not None:
+            result["tessellation"] = provenance
     return result
 
 

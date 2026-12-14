@@ -28,6 +28,7 @@ from typing import Any
 
 from .assembly_budget import PROCEDURAL_LIMIT, RING_SEGMENTS, procedural_limit, revolve_profile_limit
 from .geometry import Mesh, Vec2, Vec3, extrude, lathe, polygon_area
+from .quality_profile import chord_error
 
 __all__ = [
     "MAX_OPERATIONS",
@@ -36,6 +37,8 @@ __all__ = [
     "MAX_VERTICES",
     "PartOperationsError",
     "build_part_operations",
+    "densify_operations",
+    "tessellation_provenance",
 ]
 
 MAX_VERTICES, MAX_TRIANGLES = PROCEDURAL_LIMIT
@@ -787,6 +790,81 @@ def prepare_assembly_operations(operations: list[dict[str, Any]]) -> list[dict[s
         )
     outline = [[(x - low_u) / span, (y - low_v) / span] for x, y in parsed]
     return [{**base, "outline": outline}, *operations[1:]]
+
+
+def densify_operations(
+    operations: list[dict[str, Any]], size_m: Sequence[float], tessellation: Any,
+) -> list[dict[str, Any]]:
+    """Let the profile's chord tolerance raise the ring count of a round recipe.
+
+    The radius is the real section radius in metres, not the normalized one, so
+    the tolerance means the same thing on a 6 cm handle and a 2 m column. A
+    recipe's own ``segments`` stays a floor: the policy may add rings, never
+    remove the density the author asked for. A count that would leave the
+    allowed set or exceed the part budget is reported rather than clamped, so a
+    silently coarser part cannot pass as the requested density.
+    """
+    if not tessellation.derive_from_chord or not operations:
+        return operations
+    base = operations[0]
+    if not isinstance(base, Mapping) or base.get("op") not in ("revolve", "loft"):
+        return operations
+    segments = base.get("segments")
+    if isinstance(segments, bool) or not isinstance(segments, int):
+        return operations
+    axis = _axis(base.get("axis"), f"{base['op']}.axis")
+    section = tuple(index for index, name in enumerate("xyz") if name != axis)
+    if len(section) != 2:
+        return operations
+    # A round section's largest real half-extent is the radius the tolerance applies to.
+    radius_m = 0.5 * max(size_m[index] for index in section)
+    chosen = max(segments, _rings_for(radius_m, tessellation))
+    if chosen not in RING_SEGMENTS:
+        raise PartOperationsError(
+            f"{base['op']} at {radius_m:.4f}m needs {chosen} rings for the "
+            f"{tessellation.chord_error_m}m tolerance, which the enforced profile does not allow"
+        )
+    return [{**base, "segments": chosen}, *operations[1:]]
+
+
+def _rings_for(radius_m: float, tessellation: Any) -> int:
+    """Densest allowed ring count meeting the tolerance; the densest allowed if none does.
+
+    A part too large for the tolerance cannot be drawn finer than the profile
+    allows, so the shortfall is returned as data by
+    :func:`tessellation_provenance` instead of silently passing as the target.
+    """
+    for candidate in tessellation.segments:
+        if chord_error(radius_m, candidate) <= tessellation.chord_error_m:
+            return candidate
+    return tessellation.segments[-1]
+
+
+def tessellation_provenance(
+    operations: list[dict[str, Any]], size_m: Sequence[float], tessellation: Any,
+) -> dict[str, Any] | None:
+    """Record what the policy achieved, so a missed tolerance is never invisible."""
+    if not tessellation.derive_from_chord or not operations:
+        return None
+    base = operations[0]
+    if not isinstance(base, Mapping) or base.get("op") not in ("revolve", "loft"):
+        return None
+    segments = base.get("segments")
+    if isinstance(segments, bool) or not isinstance(segments, int) or segments not in RING_SEGMENTS:
+        return None
+    axis = _axis(base.get("axis"), f"{base['op']}.axis")
+    section = tuple(index for index, name in enumerate("xyz") if name != axis)
+    if len(section) != 2:
+        return None
+    radius_m = 0.5 * max(size_m[index] for index in section)
+    achieved = chord_error(radius_m, segments)
+    result: dict[str, Any] = {
+        "segments": segments, "radius_m": radius_m,
+        "chord_error_m": achieved, "target_chord_error_m": tessellation.chord_error_m,
+    }
+    if achieved > tessellation.chord_error_m:
+        result["shortfall"] = True
+    return result
 
 
 def validate_assembly_operations(operations: list[dict[str, Any]]) -> str:

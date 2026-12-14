@@ -16,8 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .assembly_budget import DIRECT_LIMIT, PROCEDURAL_LIMIT, RING_SEGMENTS, revolve_profile_limit
-from .part_operations import MAX_OUTLINE_POINTS
+from .assembly_budget import DIRECT_LIMIT, procedural_limit, recipe_caps, revolve_profile_limit
 
 _MAX_CURVE_SEGMENTS = 16
 _MAX_CURVE_STEPS = 12
@@ -38,23 +37,23 @@ def outline_limit(steps: int | None) -> int:
 
     ``None`` is an unbeveled extrusion, which has two vertex rings.
     """
-    max_vertices, max_triangles = PROCEDURAL_LIMIT
+    max_vertices, max_triangles = procedural_limit("extrude")
     rings = 2 if steps is None else 2 * (steps + 1)
     # The builder checks rings*count vertices and 2*rings*count - 4 triangles.
-    return min(MAX_OUTLINE_POINTS, max_vertices // rings, (max_triangles + 4) // (2 * rings))
+    return min(recipe_caps().max_outline_points, max_vertices // rings, (max_triangles + 4) // (2 * rings))
 
 
 def _curve_budget(steps: int | None) -> int:
     """Sampled outline points an extrusion accepts at these rounding steps."""
-    max_vertices, max_triangles = PROCEDURAL_LIMIT
+    max_vertices, max_triangles = procedural_limit("curve_extrude")
     rings = 2 if steps is None else 2 * (steps + 1)
-    return min(_MAX_CURVE_POINTS, max_vertices // rings, (max_triangles + 4) // (2 * rings))
+    return min(recipe_caps().max_curve_points, max_vertices // rings, (max_triangles + 4) // (2 * rings))
 
 
 def loft_section_limit(segments: int) -> int:
     """Loft sections accepted at this ring count, matching the builder."""
-    max_vertices, max_triangles = PROCEDURAL_LIMIT
-    return min(_MAX_LOFT_SECTIONS, (max_vertices - 2) // segments, max_triangles // (2 * segments))
+    max_vertices, max_triangles = procedural_limit("loft")
+    return min(recipe_caps().max_loft_sections, (max_vertices - 2) // segments, max_triangles // (2 * segments))
 
 
 def _round(steps: int) -> dict[str, Any]:
@@ -94,7 +93,10 @@ def _curve_extrude(steps: int | None) -> dict[str, Any]:
     # product cannot be expressed in JSON Schema, so the curve count is capped
     # by the budget divided by the largest allowed step count: every reachable
     # product then fits, and no fitting recipe is hidden.
-    curves = max(2, min(_MAX_CURVE_SEGMENTS, _curve_budget(steps) // _MAX_CURVE_STEPS))
+    caps = recipe_caps()
+    if caps.max_curve_segments < 2:
+        raise ValueError("curve_extrude needs at least 2 curve segments in this profile")
+    curves = max(2, min(caps.max_curve_segments, _curve_budget(steps) // caps.max_curve_steps))
     return {
         "type": "object",
         "properties": {
@@ -105,7 +107,7 @@ def _curve_extrude(steps: int | None) -> dict[str, Any]:
                 "type": "array", "minItems": 2, "maxItems": curves,
                 "items": {"type": "array", "minItems": 3, "maxItems": 3, "items": _PAIR},
             },
-            "steps": {"type": "integer", "minimum": 2, "maximum": _MAX_CURVE_STEPS},
+            "steps": {"type": "integer", "minimum": 2, "maximum": caps.max_curve_steps},
         },
         "required": ["op", "axis", "start", "curves", "steps"],
         "additionalProperties": False,
@@ -217,8 +219,8 @@ def geometry_schema(part_id: str, *, revolve_axes: list[str] | None = None) -> d
         variants.append(variant(_curve_extrude(steps), _round(steps)))
     axes = list("xyz") if revolve_axes is None else revolve_axes
     if axes:
-        for segments in RING_SEGMENTS:
+        for segments in recipe_caps().segments:
             variants.append(variant(_revolve(segments, axes, evenly_spaced=True)))
             variants.append(variant(_revolve(segments, axes, evenly_spaced=False)))
-    variants.extend(variant(_loft(segments)) for segments in RING_SEGMENTS)
+    variants.extend(variant(_loft(segments)) for segments in recipe_caps().segments)
     return with_refusal({"anyOf": variants})

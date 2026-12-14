@@ -30,6 +30,7 @@ from .generative import fit_camera
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .part_materials import parse_part_material
 from .part_operations import validate_assembly_operations
+from .quality_profile import active_profile, validate_scene_quality
 
 SCENE_SCHEMA_VERSION = 1
 ASSEMBLY_BLEND_FILENAME = "assembly.blend"
@@ -81,6 +82,7 @@ class AssemblyScene:
     size_m: Vec3
     warnings: tuple[str, ...]
     settings: dict[str, Any]
+    quality: dict[str, Any] | None = None
 
     def to_document(self) -> dict[str, Any]:
         return {
@@ -108,6 +110,7 @@ class AssemblyScene:
             "size_m": list(self.size_m),
             "warnings": list(self.warnings),
             "render_settings": self.settings,
+            **({"quality": self.quality} if self.quality is not None else {}),
         }
 
 
@@ -118,6 +121,7 @@ def build_scene_document(
     materials: list[dict[str, Any]],
     composition: dict[str, Any],
     settings: dict[str, Any] | None = None,
+    quality: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the model-independent scene document from pipeline artifacts."""
     geometry_by_part = {artifact["part_id"]: artifact["geometry"] for artifact in geometries}
@@ -146,6 +150,7 @@ def build_scene_document(
         "size_m": composition["size_m"],
         "warnings": composition["warnings"],
         "render_settings": rendered_settings,
+        **({"quality": quality} if quality is not None else {}),
     }
     return parse_scene_document(document, settings).to_document()
 
@@ -157,7 +162,7 @@ def parse_scene_document(
     data = _object(value, "scene")
     allowed = {
         "schema_version", "prompt", "plan", "parts", "instances", "bounds", "size_m",
-        "warnings", "render_settings",
+        "warnings", "render_settings", "quality",
     }
     unexpected = set(data) - allowed
     if unexpected:
@@ -245,6 +250,10 @@ def parse_scene_document(
         raise AssemblySceneError("scene.warnings must contain at most 128 short strings")
 
     merged = _merge_settings(settings if settings is not None else data.get("render_settings"))
+    try:
+        quality = validate_scene_quality(data["quality"]) if "quality" in data else None
+    except ValueError as exc:
+        raise AssemblySceneError(str(exc)) from None
     return AssemblyScene(
         prompt=prompt,
         plan=plan,
@@ -255,7 +264,14 @@ def parse_scene_document(
         size_m=size_m,
         warnings=tuple(raw_warnings),
         settings=merged,
+        quality=quality,
     )
+
+
+def bake_side(scene: AssemblyScene) -> int:
+    """A scene cannot raise the executor cap; its recorded profile may only lower it."""
+    recorded = (scene.quality or {}).get("bake", {}).get("side", active_profile().bake.side)
+    return min(recorded, active_profile().bake.side)
 
 
 async def export_scene(
@@ -348,7 +364,8 @@ async def export_scene(
             check_artifact_size(blend_candidate, "BLEND")
             await client.call(
                 "export_part_materials_glb",
-                {"path": str(glb_candidate), "objects": object_names},
+                {"path": str(glb_candidate), "objects": object_names,
+                 "resolution": bake_side(scene)},
             )
             check_artifact_size(glb_candidate, "GLB")
         finally:
@@ -398,8 +415,7 @@ def _merge_settings(value: object) -> dict[str, Any]:
         **DEFAULT_RENDER_SETTINGS["lighting"],
         **_object(raw.get("lighting", {}), "render_settings.lighting"),
     }
-    _keys(render, "render_settings.render",
-          {"engine", "resolution_x", "resolution_y", "samples", "denoise"})
+    _keys(render, "render_settings.render", {"engine", "resolution_x", "resolution_y", "samples", "denoise"})
     camera_keys = {"direction", "focal_length"} | ({"location", "rotation"} & set(camera))
     _keys(camera, "render_settings.camera", camera_keys)
     if ("location" in camera) != ("rotation" in camera):
@@ -447,7 +463,7 @@ def _parse_geometry(value: object, part: Any, part_id: str) -> dict[str, Any]:
     # change: those metres remain the single source of truth. When recorded it
     # is checked against the declared size, so a future mapping cannot be
     # reintroduced silently or a stale artifact reinterpreted.
-    allowed = {"method", "vertices_m", "faces", "operations", "fit"}
+    allowed = {"method", "vertices_m", "faces", "operations", "fit", "tessellation"}
     unexpected = set(geometry) - allowed
     if unexpected:
         raise AssemblySceneError(f"geometry for {part_id!r} has unexpected field(s): {', '.join(sorted(unexpected))}")
@@ -508,7 +524,37 @@ def _parse_geometry(value: object, part: Any, part_id: str) -> dict[str, Any]:
         cleaned["operations"] = operations
     if "fit" in geometry:
         cleaned["fit"] = _check_fit(geometry["fit"], part, part_id, extents)
+    if "tessellation" in geometry:
+        cleaned["tessellation"] = _check_tessellation(geometry["tessellation"], part_id)
     return cleaned
+
+
+def _check_tessellation(value: object, part_id: str) -> dict[str, Any]:
+    """Validate the recorded density evidence against the mesh it describes."""
+    data = _object(value, f"tessellation for part {part_id!r}")
+    required = {"segments", "radius_m", "chord_error_m", "target_chord_error_m"}
+    allowed = required | {"shortfall"}
+    missing = required - set(data)
+    if missing:
+        raise AssemblySceneError(
+            f"tessellation for part {part_id!r} is missing {', '.join(sorted(missing))}")
+    unexpected = set(data) - allowed
+    if unexpected:
+        raise AssemblySceneError(
+            f"tessellation for part {part_id!r} has unexpected field(s): {', '.join(sorted(unexpected))}")
+    for name in ("radius_m", "chord_error_m", "target_chord_error_m"):
+        number = data[name]
+        if isinstance(number, bool) or not isinstance(number, (int, float)) or not math.isfinite(number) or number < 0:
+            raise AssemblySceneError(f"tessellation for part {part_id!r} has an invalid {name}")
+    segments = data["segments"]
+    if isinstance(segments, bool) or not isinstance(segments, int) or segments < 3:
+        raise AssemblySceneError(f"tessellation for part {part_id!r} has an invalid segment count")
+    achieved = data["chord_error_m"]
+    shortfall = achieved > data["target_chord_error_m"] + 1e-12
+    if bool(data.get("shortfall", False)) != shortfall:
+        raise AssemblySceneError(
+            f"tessellation for part {part_id!r} disagrees about whether the target tolerance was met")
+    return data
 
 
 def _check_fit(value: object, part: Any, part_id: str, extents: list[float]) -> dict[str, Any]:
