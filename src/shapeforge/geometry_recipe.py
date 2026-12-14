@@ -6,6 +6,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, Literal, cast
 
@@ -38,6 +39,7 @@ from .profile2d import Profile2D, SampledProfile, sample_profile
 from .quality_profile import active_profile
 from .recipe_types import RecipeModel
 from .section_mesh import AdvancedLoft, Grid, SectionPlan, Sweep, build_sections, check_strip, plan_loft, plan_sweep
+from .tessellation import TessellationPolicy
 from .turned_profile import TurnPlan, execute_turn, plan_turn
 
 Axis = Literal["x", "y", "z"]
@@ -246,6 +248,7 @@ class GeometryRecipe(RecipeModel):
     inputs: dict[Identifier, Profile] = Field(default_factory=dict, max_length=4)
     free_anchors_m: dict[Identifier, Triple] | None = Field(default=None, max_length=16)
     smooth_deg: float = Field(default=0, ge=0, le=180)
+    tessellation: TessellationPolicy | None = None
     regions: dict[Identifier, Selector] = Field(default_factory=dict, max_length=8)
     operations: list[Operation] = Field(min_length=1, max_length=MAX_NODES)
     output: Identifier
@@ -350,9 +353,20 @@ def _solid(node: Operation, count: int, axis: str, low: float, high: float, *,
     return Shape(count, 2 * count - 4, axis, low, high, surfaces, extrusion, limit_kind=node.op)
 
 
-def _profile_shape(profile: Profile | Extrude) -> Shape:
+_POLICY: ContextVar[TessellationPolicy | None] = ContextVar("recipe_tessellation", default=None)
+
+
+def _profile_shape(profile: Profile | Extrude, policy: TessellationPolicy | None = None) -> Shape:
+    policy = policy if policy is not None else _POLICY.get()
     if profile.profile2d is not None:
-        sampled = sample_profile(profile.profile2d, max_points=recipe_caps().max_curve_points)
+        # The recipe policy tightens the sketch's own bound; it never loosens it.
+        sketch = profile.profile2d
+        if policy is not None:
+            sketch = sketch.model_copy(update={
+                "chord_m": min(sketch.chord_m, policy.effective_chord_m),
+                "turn_deg": min(sketch.turn_deg, policy.normal_deg),
+            })
+        sampled = sample_profile(sketch, max_points=recipe_caps().max_curve_points)
         return Shape(sum(map(len, sampled.rings)), 0, sampled.axis, sampled=sampled)
     if profile.outline is None:
         raise ValueError("outline: missing contour")
@@ -380,7 +394,7 @@ def _extrusion(node: Operation, p: dict[str, Any], source: Shape | None, selecte
     assert isinstance(node.params, Extrude)
     if sum((source is not None, node.params.outline is not None, node.params.profile2d is not None)) != 1:
         raise ValueError("outline: supply exactly one of profile input, inline outline or profile2d")
-    contour = source or _profile_shape(node.params)
+    contour = source or _profile_shape(node.params, _POLICY.get())
     sample = contour.sampled
     if sample and sample.axis != p["axis"]:
         raise ValueError(f"axis must be normal to profile2d plane (expected {sample.axis})")
@@ -1014,7 +1028,7 @@ def _preflight(recipe: GeometryRecipe, part: dict[str, Any]) -> list[Instruction
     shapes = {}
     for name, profile in recipe.inputs.items():
         try:
-            shapes[name] = _profile_shape(profile)
+            shapes[name] = _profile_shape(profile, recipe.tessellation)
         except ValueError as exc:
             raise ValueError(f"inputs.{name}.{exc}") from None
     instructions = []
@@ -1084,7 +1098,11 @@ def compile_recipe(value: object, part: dict[str, Any]) -> tuple[GeometryRecipe,
     check_graph(recipe.operations, recipe.output, recipe.inputs)
     if recipe.free_anchors_m and set(recipe.free_anchors_m).intersection(a["id"] for a in part["anchors"]):
         raise ValueError("free_anchors_m cannot override locked assembly anchors")
-    instructions = _preflight(recipe, part)
+    token = _POLICY.set(recipe.tessellation)
+    try:
+        instructions = _preflight(recipe, part)
+    finally:
+        _POLICY.reset(token)
     if recipe.smooth_deg and instructions:
         instructions[-1] = replace(instructions[-1], shape=replace(
             instructions[-1].shape, smoothing=recipe.smooth_deg))
