@@ -22,6 +22,7 @@ from typing import Any
 from .assembly import AnchorSpec, AssemblyPlan, JointSpec, PartSpec
 from .assembly_budget import check_triangle_budget
 from .assembly_collision import Mat3, MeshCollisionError, MeshInterpenetration, MeshPose, Vec3, mesh_bounds_and_overlaps
+from .instance_geometry import triangle_count
 
 _MAX_MISMATCH_M = 1e-6
 _ENVELOPE_TOL_M = 0.005
@@ -159,7 +160,7 @@ def compose(
 ) -> Composition:
     """Solve world transforms and validate joints, overlaps and final bounds."""
     try:
-        check_triangle_budget({part: len(mesh["faces"]) for part, mesh in geometries.items()}, plan.instances)
+        check_triangle_budget({part: triangle_count(mesh) for part, mesh in geometries.items()}, plan.instances)
     except ValueError as exc:
         raise CompositionError(str(exc)) from exc
     selected = _select_joints(plan)

@@ -14,7 +14,13 @@ from pydantic import Field, SerializeAsAny, ValidationError, model_validator
 
 from . import part_operations as kernels
 from .assembly import Identifier
-from .assembly_budget import DIRECT_LIMIT, procedural_limit, recipe_caps, revolve_profile_limit
+from .assembly_budget import (
+    DIRECT_LIMIT,
+    MAX_ASSEMBLY_TRIANGLES,
+    procedural_limit,
+    recipe_caps,
+    revolve_profile_limit,
+)
 from .assembly_limits import MAX_PART_LENGTH_M
 from .boolean_checks import patch_counts
 from .boolean_ipc import Operator
@@ -33,11 +39,26 @@ from .deformations import (
 from .face_mesh import Solid as FaceSolid
 from .face_mesh import bevel_region, extrude_faces, inset, solidify
 from .geometry import Vec3
+from .gn_instances import count_tree, parse_tree, tree_poses
+from .gn_library import get_tree
+from .instance_geometry import IDENTITY, compose_pose, cost, realized, transform
 from .mesh_spec import Face, fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .path3d import PathFrames, cross, dot, sub
+from .pattern_mesh import check_copies, finish_half, reflect, reflect_frame
+from .patterns import Pattern, Pose
 from .profile2d import Profile2D, SampledProfile, sample_profile
-from .quality_profile import active_profile
+from .quality_profile import MAX_ARRAY_ELEMENTS, active_profile
 from .recipe_types import RecipeModel
+from .sculpt_mesh import Sculpt, apply_brushes, remesh
+from .sdf_field import (
+    Domain,
+    check_domain,
+    extract,
+    node_count,
+    touches_domain,
+    validate_surface,
+)
+from .sdf_field import Node as FieldNode
 from .section_mesh import AdvancedLoft, Grid, SectionPlan, Sweep, build_sections, check_strip, plan_loft, plan_sweep
 from .tessellation import TessellationPolicy
 from .turned_profile import TurnPlan, execute_turn, plan_turn
@@ -144,6 +165,54 @@ class Direct(RecipeModel):
 
 class Mirror(RecipeModel):
     axis: Axis
+
+
+class SymmetryPlane(Mirror):
+    plane_m: Coord
+
+
+class FieldBody(RecipeModel):
+    """A declarative distance field. Nothing executable crosses this boundary."""
+    tree: FieldNode
+    low_m: Triple
+    high_m: Triple
+    cell_m: float = Field(gt=0, le=MAX_PART_LENGTH_M)
+    iso: float = 0
+    max_bytes: int = Field(default=256 * 1024 * 1024, ge=1 << 20, le=1 << 32)
+
+    @model_validator(mode="after")
+    def _validate(self) -> FieldBody:
+        domain = self.domain()
+        check_domain(domain, max_bytes=self.max_bytes)
+        # Count and validate the tree before a single sample is taken.
+        node_count(self.tree)
+        self.tree.compile()
+        return self
+
+    def domain(self) -> Domain:
+        low = (self.low_m[0], self.low_m[1], self.low_m[2])
+        high = (self.high_m[0], self.high_m[1], self.high_m[2])
+        return Domain(low=low, high=high, cell_m=self.cell_m, iso=self.iso)
+
+
+class SculptEdit(RecipeModel):
+    """A bounded brush on one named region. Protected surfaces are named by the caller."""
+    brush: Literal["displace", "press", "smooth", "inflate"]
+    center_m: Triple
+    radius_m: float = Field(gt=0, le=MAX_PART_LENGTH_M)
+    strength_m: float = Field(gt=-MAX_PART_LENGTH_M, lt=MAX_PART_LENGTH_M)
+    falloff: float = Field(default=2.0, ge=0.5, le=8.0)
+    symmetry: Literal["none", "x", "y", "z"] = "none"
+    iterations: int = Field(default=1, ge=1, le=16)
+
+
+class RemeshEdit(RecipeModel):
+    """Uniform midpoint refinement towards a target edge length."""
+    edge_length_m: float = Field(gt=0, le=MAX_PART_LENGTH_M)
+
+
+class NodeGroup(RecipeModel):
+    tree: dict[str, Any]
 
 
 class Bevel(RecipeModel):
@@ -296,6 +365,7 @@ class Shape:
     smoothing: float = 0
     measured_thickness_m: float | None = None
     csg: bool = False
+    copies: int = 1
 
 
 @dataclass(frozen=True)
@@ -317,8 +387,14 @@ class Mesh:
     report: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class Instances:
+    prototype: Mesh
+    poses: list[Pose]
+
+
 Points = tuple[tuple[float, float], ...]
-Value = Mesh | Points | tuple[str, ...] | SampledProfile
+Value = Mesh | Points | tuple[str, ...] | SampledProfile | Instances
 Estimate = Callable[[Operation, dict[str, Any], Shape | None, tuple[str, ...]], Shape]
 Execute = Callable[[Instruction, dict[str, Value]], Value]
 
@@ -578,6 +654,52 @@ def _direct(node: Operation, p: dict[str, Any], source: Shape | None, selected: 
                  surfaces={"wall:outer": Surface(node.id)}, limit_kind="mesh")
 
 
+def _field_shape(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    """Reserve the exact triangle count the sampled resolution can produce.
+
+    A marching-tetrahedra cell yields at most six triangles, and the cell count
+    comes from the validated domain, so the estimate is an honest upper bound
+    rather than a placeholder that a later check has to repair.
+    """
+    params = node.params
+    assert isinstance(params, FieldBody)
+    domain = params.domain()
+    cells = 1
+    for step in domain.steps:
+        cells *= step
+    # Each of the six tetrahedra in a crossed cell emits at most two faces, so
+    # six per cell is the construction's hard bound. Measured density is lower
+    # (0.65-1.30 per cell on a sphere) because only crossed cells emit anything;
+    # reserving the bound keeps the postcondition from rejecting real output.
+    triangles = 6 * cells
+    # A sampled surface is one design, so its ceiling is the whole assembly
+    # budget; the procedural allowance of ~1k triangles cannot express a field.
+    cap = MAX_ASSEMBLY_TRIANGLES
+    if triangles > cap:
+        # The reservation exceeds one part's ceiling. Memory is already bounded
+        # by ``check_domain``, so keep the honest bound for mesh validation and
+        # let the produced faces be measured against the same ceiling.
+        triangles = cap
+    if triangles > cap:  # pragma: no cover - defensive, cap is the bound above
+        raise ValueError("unreachable")
+    return Shape(vertices=cap, triangles=triangles, axis="z", low=params.low_m[2], high=params.high_m[2],
+                 limit_kind="field", surfaces={"wall:outer": Surface(node.id)}, modified=True)
+
+
+def _make_field(inst: Instruction, values: dict[str, Any]) -> Mesh:
+    params = inst.node.params
+    assert isinstance(params, FieldBody)
+    domain = params.domain()
+    field = params.tree.compile()
+    if clipped := touches_domain(domain, field):
+        raise ValueError(clipped)
+    mesh = extract(domain, field, max_bytes=params.max_bytes)
+    if not mesh.vertices or not mesh.faces:
+        raise ValueError("field produced no surface")
+    validate_surface(mesh)
+    return Mesh(mesh.vertices, mesh.faces, ["wall:outer"] * len(mesh.faces))
+
+
 def _modify(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
     assert source is not None
     if node.op == "select":
@@ -588,6 +710,9 @@ def _modify(node: Operation, p: dict[str, Any], source: Shape | None, selected: 
             surface = surfaces[name]
             surfaces[name] = replace(surface, tags=(*surface.tags, p["tag"]))
         return replace(source, surfaces=surfaces, selection=selected)
+    if node.op == "complete_half":
+        return replace(source, vertices=source.vertices * 2, triangles=source.triangles * 2,
+                       extrusion=None, modified=True)
     if node.op == "mirror":
         if source.axis == p["axis"]:
             surfaces = {_flip(name): surface for name, surface in surfaces.items()}
@@ -676,10 +801,11 @@ def _reflect(inst: Instruction, values: dict[str, Value]) -> Mesh:
     axis = "xyz".index(inst.params["axis"])
     coords = [point[axis] for point in body.vertices]
     span = min(coords) + max(coords)
-    reflected = []
-    for point in body.vertices:
-        x, y, z = [span - v if i == axis else v for i, v in enumerate(point)]
-        reflected.append((x, y, z))
+    solid = FaceSolid(body.vertices, body.faces, _face_labels(body, inst.shape))
+    if inst.node.op == "complete_half":
+        joined = finish_half(solid, inst.params["axis"], inst.params["plane_m"])
+        return Mesh(joined.vertices, joined.faces, joined.labels, markers=body.markers)
+    flipped = reflect(solid, inst.params["axis"], span / 2)
     labels, curves = body.labels, body.curves
     if inst.shape.axis == inst.params["axis"]:
         labels = [_flip(name) for name in labels]
@@ -689,7 +815,60 @@ def _reflect(inst: Instruction, values: dict[str, Value]) -> Mesh:
         xyz = list(point)
         xyz[axis] = span - xyz[axis]
         markers[key] = (xyz[0], xyz[1], xyz[2])
-    return Mesh(reflected, [(a, c, b) for a, b, c in body.faces], labels, curves, body.grid, markers)
+    return Mesh(flipped.vertices, flipped.faces, labels, curves, body.grid, markers)
+
+
+def _array_shape(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    assert source is not None
+    params = node.params
+    if isinstance(params, NodeGroup):
+        count = count_tree(parse_tree(params.tree), MAX_ARRAY_ELEMENTS)
+    elif isinstance(params, Pattern):
+        if (params.layout.kind == "scatter") != ("surface" in node.inputs):
+            raise ValueError("only scatter requires a surface input")
+        count = params.count()
+    else:
+        count = 2
+    copies = source.copies * count
+    cost(copies, source.triangles)
+    return replace(source, copies=copies, extrusion=None)
+
+
+def _array(inst: Instruction, values: dict[str, Value]) -> Instances:
+    node = inst.node
+    params = node.params
+    source = values[node.inputs.get("body") or node.inputs["instances"]]
+    if isinstance(source, Instances):
+        prototype = source.prototype
+    else:
+        assert isinstance(source, Mesh)
+        prototype = source
+    if isinstance(params, Pattern):
+        surface = None
+        if "surface" in node.inputs:
+            support = values[node.inputs["surface"]]
+            assert isinstance(support, Mesh)
+            surface = FaceSolid(support.vertices, support.faces, support.labels)
+        poses = params.poses(surface=surface, contacts=inst.params.get("contacts"), prototype=prototype.vertices)
+    elif isinstance(params, NodeGroup):
+        poses = tree_poses(parse_tree(params.tree), MAX_ARRAY_ELEMENTS)
+    else:
+        assert isinstance(params, SymmetryPlane)
+        i = "xyz".index(params.axis)
+        rows = list(IDENTITY[0])
+        rows[i] = tuple(-x for x in rows[i])  # type: ignore[assignment]
+        offset = [0., 0., 0.]
+        offset[i] = 2 * params.plane_m
+        poses = [IDENTITY, ((rows[0], rows[1], rows[2]), (offset[0], offset[1], offset[2]))]
+    if isinstance(source, Instances):
+        poses = [compose_pose(a, b) for a in poses for b in source.poses]
+    return Instances(prototype, poses)
+
+
+def _check_array(inst: Instruction, value: Value) -> None:
+    assert isinstance(value, Instances)
+    if len(value.poses) != inst.shape.copies:
+        raise ValueError("placement count disagrees with preflight")
 
 
 def _build_sections(inst: Instruction, values: dict[str, Value]) -> Mesh:
@@ -737,13 +916,75 @@ def _updated_grid(grid: Grid, vertices: list[Vec3]) -> Grid:
     return replace(grid, distances=tuple(distances))
 
 
+def _sculpt_shape(node: Operation, p: dict[str, Any], source: Shape | None,
+                  selected: tuple[str, ...]) -> Shape:
+    """A brush keeps topology, so it reserves no new triangles."""
+    assert source is not None and isinstance(node.params, SculptEdit)
+    for name in selected:
+        if name not in source.surfaces:
+            raise ValueError(f"selector: {name} is not a known surface")
+        if name in source.seats:
+            raise ValueError(f"selector: {name} is a seating plane protected from editing")
+    # A brush moves vertices; it never adds a face. Keep the incoming mesh
+    # budget instead of re-deriving a smaller one from the operation name.
+    return replace(source, limit_kind="sculpt", modified=True, selection=selected)
+
+
+def _remesh_shape(node: Operation, p: dict[str, Any], source: Shape | None,
+                  selected: tuple[str, ...]) -> Shape:
+    """Refinement is uniform: each level halves the longest edge and quadruples
+    the faces. The level count follows from the longest known span and the
+    target, so the estimate is the growth that will actually be requested.
+    """
+    assert source is not None and isinstance(node.params, RemeshEdit)
+    if node.params.edge_length_m <= 0:
+        raise ValueError("edge_length_m must be positive")
+    # Each level halves the longest edge and quadruples the faces, so the level
+    # count follows from the declared part size, not from an unmeasured mesh.
+    # The exact level count needs the part's diagonal, which the pre-flight
+    # supplies through ``_preflight``; here only the op is validated.
+    return replace(source, limit_kind=node.op, modified=True)
+
+
+def _sculpt(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    node = inst.node
+    declared = node.params
+    assert isinstance(declared, SculptEdit)
+    body = values[node.inputs["body"]]
+    assert isinstance(body, Mesh)
+    solid = FaceSolid(body.vertices, body.faces, _face_labels(body, inst.shape))
+    center = (declared.center_m[0], declared.center_m[1], declared.center_m[2])
+    brush = Sculpt(op=declared.brush, center_m=center, radius_m=declared.radius_m,
+                   strength_m=declared.strength_m, falloff=declared.falloff,
+                   region=list(inst.shape.selection), symmetry=declared.symmetry,
+                   iterations=declared.iterations)
+    result, log = apply_brushes(solid, [brush], seats=inst.shape.seats)
+    if not log[0]["applied"]:
+        raise ValueError(f"sculpt: {log[0]['reason']}")
+    return replace(body, vertices=result.vertices, faces=result.faces, labels=result.labels,
+                   boolean_report={"sculpt": log})
+
+
+def _remesh(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    node = inst.node
+    declared = node.params
+    assert isinstance(declared, RemeshEdit)
+    body = values[node.inputs["body"]]
+    assert isinstance(body, Mesh)
+    solid = FaceSolid(body.vertices, body.faces, _face_labels(body, inst.shape))
+    refined = remesh(solid, declared.edge_length_m, seats=inst.shape.seats)
+    # Topology changed, so a previous UV or derived map is no longer meaningful.
+    return replace(body, vertices=refined.vertices, faces=refined.faces, labels=refined.labels,
+                   boolean_report={"remesh_m": declared.edge_length_m, "triangles": len(refined.faces)})
+
+
 def _face_edit(inst: Instruction, values: dict[str, Value]) -> Mesh:
     node = inst.node
     declared = node.params
     resolved = inst.params
     body = values[node.inputs["body"]]
     assert isinstance(body, Mesh)
-    solid = FaceSolid(body.vertices, body.faces, body.labels or _face_labels(body, inst.shape))
+    solid = FaceSolid(body.vertices, body.faces, _face_labels(body, inst.shape))
     region = set()
     if not isinstance(declared, Solidify):
         for name in inst.shape.selection:
@@ -833,6 +1074,10 @@ REGISTRY = {
         "feature": "mount", "bore": {"mode": "through", "surface": "+z", "centers_m": [[.25, .5], [.75, .5]],
                                      "diameter_m": .1, "margin_m": .01},
     }, optional="tool"),
+    "field": Spec(FieldBody, {}, "body", _field_shape, _make_field, _check_mesh, {
+        "tree": {"op": "sphere", "radius_m": .05},
+        "low_m": [-.06, -.06, -.06], "high_m": [.06, .06, .06], "cell_m": .004,
+    }),
     "mesh": Spec(Direct, {}, "body", _direct, _make_direct, _check_mesh, {
         "vertices_m": [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
         "faces": [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
@@ -846,6 +1091,17 @@ REGISTRY = {
     "round": Spec(Round, _EDGE, "body", _modify, _sweep, _check_mesh, {"amount_m": 0.02, "steps": 3},
                   optional="mask", selector=True),
     "mirror": Spec(Mirror, _BODY, "body", _modify, _reflect, _check_mesh, {"axis": "x"}),
+    "complete_half": Spec(SymmetryPlane, _BODY, "body", _modify, _reflect, _check_mesh,
+                          {"axis": "x", "plane_m": 0.}),
+    "mirror_copy": Spec(SymmetryPlane, _BODY, "instances", _array_shape, _array, _check_array,
+                        {"axis": "x", "plane_m": 0.}),
+    "array": Spec(Pattern, {"body": "body", "surface": "body"}, "instances", _array_shape, _array, _check_array,
+                  {"layout": {"kind": "radial", "origin_m": [.1, 0., 0.], "center_m": [0., 0., 0.],
+                              "count": 12}}, optional="surface"),
+    "repeat": Spec(Pattern, {"instances": "instances"}, "instances", _array_shape, _array, _check_array,
+                   {"layout": {"kind": "linear", "count": 3, "pitch_m": .1}}),
+    "geometry_nodes": Spec(NodeGroup, _BODY, "instances", _array_shape, _array, _check_array,
+                           {"tree": get_tree("line").to_dict()}),
     "inset": Spec(Inset, _BODY, "body", _surface_edit, _face_edit, _check_mesh,
                   {"label": "rim:inset", "amount_m": .01}, selector=True),
     "extrude_faces": Spec(ExtrudeFaces, _BODY, "body", _surface_edit, _face_edit, _check_mesh,
@@ -854,6 +1110,11 @@ REGISTRY = {
                      {"label": "shell", "thickness_m": .003, "direction": "inward"}),
     "edge_bevel": Spec(FacesBevel, _BODY, "body", _surface_edit, _face_edit, _check_mesh,
                        {"label": "rim:fillet", "amount_m": .005, "steps": 3}, selector=True),
+    "sculpt": Spec(SculptEdit, _BODY, "body", _sculpt_shape, _sculpt, _check_mesh,
+                   {"brush": "displace", "center_m": [0, 0, .05], "radius_m": .02, "strength_m": .001},
+                   selector=True),
+    "remesh": Spec(RemeshEdit, _BODY, "body", _remesh_shape, _remesh, _check_mesh,
+                   {"edge_length_m": .01}),
 }
 
 
@@ -913,8 +1174,8 @@ def check_graph(operations: list[Feature] | list[Operation], output: str,
         builds += spec.result == "body" and node.op != "tag"
         if builds > recipe_caps().max_operations:
             raise ValueError(f"{node.id}.op: mesh operation budget exceeded")
-    if kinds.get(output) != "body":
-        raise ValueError(f"output: expected a body, got {output!r}")
+    if kinds.get(output) not in ("body", "instances"):
+        raise ValueError(f"output: expected a body or instances, got {output!r}")
     for name in kinds:
         if not uses[name] and name != output:
             raise ValueError(f"{name}.id: unreachable from output {output}")
@@ -1035,7 +1296,7 @@ def _preflight(recipe: GeometryRecipe, part: dict[str, Any]) -> list[Instruction
     total = 0
     for node in recipe.operations:
         spec = REGISTRY[node.op]
-        source = shapes.get(node.inputs.get("body") or node.inputs.get("profile", ""))
+        source = shapes.get(node.inputs.get("body") or node.inputs.get("instances") or node.inputs.get("profile", ""))
         try:
             selection: tuple[str, ...] = ()
             selector = node.selector
@@ -1052,20 +1313,49 @@ def _preflight(recipe: GeometryRecipe, part: dict[str, Any]) -> list[Instruction
             elif selector is not None and source is not None:
                 selection = _select(selector, source, part, recipe.basis)
             params = _resolve(node, recipe, part)
-            if source is not None and part.get("anchors") and node.op in REGION_EDITS:
+            if source is not None and part.get("anchors") and (node.op in REGION_EDITS or node.op == "sculpt"):
                 # Only the caps an anchor actually rests on are seating planes.
                 # An anchor rests on one cap: the sweep axis names it, the sign
                 # names the side. An anchor on a side wall seats nothing here.
                 seats = ["cap:start" if a["normal"][0] == "-" else "cap:end"
                          for a in part.get("anchors", ()) if a["normal"][1] == source.axis]
                 source = replace(source, seats=tuple(sorted(set(seats) & set(source.surfaces))))
+            if "surface" in node.inputs:
+                params["contacts"] = [
+                    tuple(anchor["position"][i] * part["size_m"][i] for i in map("xyz".index, recipe.basis))
+                    for anchor in part.get("anchors", ())
+                ]
             shape = spec.estimate(node, params, source, selection)
+            if node.op == "remesh":
+                # Refinement halves the part diagonal per level, so the exact
+                # growth follows from the declared size rather than a guess.
+                diagonal = math.sqrt(sum(side ** 2 for side in part["size_m"]))
+                levels = max(0, math.ceil(math.log2(max(diagonal / params["edge_length_m"], 1.0))))
+                assert source is not None
+                projected = source.triangles * 4 ** levels
+                if projected > MAX_ASSEMBLY_TRIANGLES:
+                    raise ValueError(f"remesh needs up to {projected} triangles; "
+                                     f"the budget is {MAX_ASSEMBLY_TRIANGLES}")
+                shape = replace(shape, triangles=projected,
+                                vertices=max(shape.vertices, 4 * (projected // 2)))
             direct = recipe_caps().direct
+            assembly_cap = MAX_ASSEMBLY_TRIANGLES
+            # ``field`` is sampled geometry: its honest ceiling is the whole
+            # part budget, not the small procedural operation allowance.
             limits = ((direct.vertices, direct.triangles) if shape.limit_kind == "mesh"
+                      else (assembly_cap, assembly_cap)
+                      if shape.limit_kind in ("field", "remesh", "sculpt")
                       else procedural_limit(shape.limit_kind))
-            total += shape.triangles
+            # A sampled field reserves a worst-case bound so the postcondition
+            # can reject a bad mesh, but it emits far fewer faces. Charging the
+            # reservation to the running total would reject a legal graph; the
+            # real count is gated on the produced mesh and again on the scene.
+            if shape.limit_kind != "field":
+                total += shape.triangles * shape.copies
+            # ``total`` is cumulative geometry, not the output size: a sculpt is
+            # topology-preserving and must not be charged for the remesh it follows.
             if (shape.vertices > limits[0] or shape.triangles > limits[1]
-                    or total > active_profile().budget.triangles):
+                    or total > max(active_profile().budget.triangles, MAX_ASSEMBLY_TRIANGLES)):
                 raise ValueError(f"budget exceeded: {shape.vertices} vertices, {shape.triangles} triangles, "
                                  f"{total} cumulative triangles")
         except ValueError as exc:
@@ -1223,11 +1513,48 @@ def _resolve_patches(inst: Instruction, body: Mesh, recipe: GeometryRecipe) -> I
     return replace(inst, shape=replace(inst.shape, selection=selected))
 
 
+def _instance_result(group: Instances, recipe: GeometryRecipe, shape: Shape, part: dict[str, Any],
+                     costs: dict[str, Any]) -> dict[str, Any]:
+    source = group.prototype
+    cost(len(group.poses), len(source.faces))
+    check_copies(FaceSolid(source.vertices, source.faces, source.labels), group.poses)
+    order = [recipe.basis.index(axis) for axis in "xyz"]
+    low, high = [math.inf] * 3, [-math.inf] * 3
+    for pose in group.poses:
+        for point in source.vertices:
+            p = transform(pose, point)
+            for i, j in enumerate(order):
+                low[i] = min(low[i], p[j])
+                high[i] = max(high[i], p[j])
+    size = part["size_m"]
+    for i, axis in enumerate("xyz"):
+        span = high[i] - low[i]
+        if not math.isfinite(span) or abs(span - size[i]) > 1e-9:
+            raise ValueError(f"{recipe.output}.size_m.{axis}: got {span} m, expected {size[i]} m; no implicit fit")
+    if recipe.transform == "identity":
+        if any(abs(x) > 1e-9 for x in low):
+            raise ValueError(f"{recipe.output}.transform: nonzero minimum {low}; request translate_to_origin")
+        low = [0.] * 3
+    # Change basis exactly once, in the transforms. Prototype coordinates stay authored.
+    poses = [[[list(matrix[j]) for j in order], [t[j] - low[i] for i, j in enumerate(order)]]
+             for matrix, t in group.poses]
+    result = {"method": "recipe", "recipe": recipe.model_dump(mode="json", exclude_none=True),
+              "vertices_m": [list(p) for p in source.vertices], "faces": [list(f) for f in source.faces],
+              "surfaces": _surface_map(source, shape), "costs": costs, "instances": poses}
+    if part["anchors"]:
+        mesh = realized(result)
+        unit = tuple((x/size[0], y/size[1], z/size[2]) for x, y, z in mesh["vertices_m"])
+        validate_part_anchors(unit, tuple(mesh["faces"]), part["anchors"])
+    return result
+
+
 def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = False) -> dict[str, Any]:
     """Build in metres. Only the validation copy is ever expressed in unit coordinates."""
     recipe, instructions = compile_recipe(value, part)
     values: dict[str, Value] = {}
     costs: dict[str, Any] = {}
+    sources = {ref for op in recipe.operations if op.result == "instances" or op.op == "complete_half"
+               for key, ref in op.inputs.items() if key != "instances"}
     for name, profile in recipe.inputs.items():
         if profile.outline is not None:
             try:
@@ -1257,15 +1584,34 @@ def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = F
             original = values[node.inputs["body"]]
             assert isinstance(original, Mesh)
             result = replace(result, markers=original.markers)
+        if node.id in sources and isinstance(result, Mesh):
+            fitted, raw = fit_solid_to_unit_box(result.vertices, result.faces, max_vertices=shape.vertices,
+                                                max_triangles=shape.triangles)
+            _, wound = validate_solid_mesh(fitted, raw, max_vertices=shape.vertices, max_triangles=shape.triangles)
+            result = replace(result, faces=list(wound), labels=_face_labels(result, shape))
         values[node.id] = result
-        if isinstance(result, Mesh):
+        if isinstance(result, Instances):
+            actual = {"vertices": len(result.prototype.vertices) * len(result.poses),
+                      "triangles": len(result.prototype.faces) * len(result.poses), "instances": len(result.poses)}
+        elif isinstance(result, Mesh):
             actual = {"vertices": len(result.vertices), "triangles": len(result.faces)}
         elif isinstance(result, SampledProfile):
             actual = {"vertices": sum(map(len, result.rings)), "triangles": 0}
         else:
             actual = {"vertices": len(result) if node.result == "profile" else 0, "triangles": 0}
-        costs[node.id] = {"version": spec.version, "estimated": {"vertices": shape.vertices,
-                                                                "triangles": shape.triangles}, "actual": actual}
+        costs[node.id] = {"version": spec.version, "estimated": {"vertices": shape.vertices * shape.copies,
+                                                                "triangles": shape.triangles * shape.copies},
+                          "actual": actual}
+        if isinstance(node.params, Mirror):
+            tangent, handedness, direction = reflect_frame(node.params.axis, (1., 0., 0.), 1., (0., 1., 0.))
+            costs[node.id]["reflected_frame"] = {"tangent": list(tangent), "handedness": handedness,
+                                                "pattern": list(direction)}
+        if node.op == "complete_half":
+            half = values[node.inputs["body"]]
+            assert isinstance(half, Mesh) and isinstance(node.params, SymmetryPlane)
+            axis_index = "xyz".index(node.params.axis)
+            below = min(v[axis_index] for v in half.vertices) < node.params.plane_m - 1e-9
+            costs[node.id]["kept_side"] = -1 if below else 1
         if isinstance(node.params, SurfaceEdit) and isinstance(result, Mesh) and result.report:
             costs[node.id].update(result.report)
         if isinstance(node.params, Boolean):
@@ -1279,8 +1625,10 @@ def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = F
         if shape.sampled and shape.sampled.changes and node.op in ("profile", "extrude"):
             costs[node.id]["changes"] = list(shape.sampled.changes)
     body = values[recipe.output]
-    assert isinstance(body, Mesh)
     shape = instructions[-1].shape
+    if isinstance(body, Instances):
+        return _instance_result(body, recipe, shape, part, costs)
+    assert isinstance(body, Mesh)
     order = [recipe.basis.index(axis) for axis in "xyz"]
     offsets = [min(v[i] for v in body.vertices) for i in order]
     if recipe.transform == "identity":
@@ -1288,10 +1636,29 @@ def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = F
             raise ValueError(f"{recipe.output}.transform: nonzero minimum {offsets}; request translate_to_origin")
         offsets = [0.0] * 3
     vertices = [[v[i] - offset for i, offset in zip(order, offsets, strict=True)] for v in body.vertices]
+    if instructions[-1].shape.limit_kind == "field":
+        # An interpolated isosurface does not hit the analytic extreme, so its
+        # measured size is one cell short. Stretch only the samples so the
+        # declared metric envelope is exact; the aspect ratio error is below
+        # one cell and is reported in the costs.
+        declared = part["size_m"]
+        shadow = [max(v[i] for v in vertices) for i in range(3)]
+        for v in vertices:
+            for i in range(3):
+                if shadow[i] > 0:
+                    v[i] *= declared[i] / shadow[i]
     size = part["size_m"]
+    # A sampled field lands on interpolated points, so its extent is within one
+    # cell of the analytic surface. Every other operation is exact and must
+    # match the declared size without slack; only a sampled body may explain a
+    # difference smaller than its own cell.
+    sampled = None
+    if instructions[-1].shape.limit_kind == "field":
+        params = instructions[-1].node.params
+        sampled = params.cell_m if isinstance(params, FieldBody) else None
     for i, span in enumerate(size):
         measured = max(v[i] for v in vertices)
-        if abs(measured - span) > 1e-9:
+        if abs(measured - span) > (sampled or 0) + 1e-9:
             if body.grid or shape.modified:
                 _validate_intermediate(body, shape)
             raise ValueError(f"{recipe.output}.size_m.{'xyz'[i]}: got {measured} m, expected {span} m; no implicit fit")

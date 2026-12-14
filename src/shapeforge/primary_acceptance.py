@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .assembly import Identifier
 from .assembly_passes import digest_inputs
 from .geometry import Vec3
+from .instance_geometry import realized
 from .path3d import add, cross, dot, mul, sub
 from .recipe_types import RecipeModel
 
@@ -379,12 +380,16 @@ def placed_world(part: dict[str, Any], instance: Any, name: str) -> Placed:
     """
     from .core import Transform
 
-    vertices = part["vertices_m"]
+    mesh = realized(part)
+    vertices = mesh["vertices_m"]
     # Instance.location is the box centre, not the local minimum.
     cx, cy, cz = ((min(row) + max(row)) / 2 for row in zip(*vertices, strict=True))
     transform = Transform(location=tuple(instance.location), rotation=tuple(instance.rotation))
     placed = [transform.apply((x - cx, y - cy, z - cz)) for x, y, z in vertices]
-    return Placed(name, placed, [(a, b, c) for a, b, c in part["faces"]], face_labels(part))
+    labels = face_labels(part)
+    if "instances" in part:
+        labels *= len(part["instances"])
+    return Placed(name, placed, [(a, b, c) for a, b, c in mesh["faces"]], labels)
 
 
 def face_labels(part: dict[str, Any]) -> list[str]:

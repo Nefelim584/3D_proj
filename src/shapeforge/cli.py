@@ -38,6 +38,7 @@ from .assembly_quality import AssemblyRequirements, bind_roles, evaluate_design,
 from .assembly_scene_file import read_scene_file, write_scene
 from .assets import AssetDatabase, AssetError
 from .core import REGISTRY, StructureError
+from .instance_geometry import blender_input, points, triangle_count
 from .llm_clients import (
     LOCAL_LLAMA_REPLY_TOKENS,
     LLMClient,
@@ -1053,7 +1054,7 @@ async def _run_assembly(
         if geometry and report["status"] == "ok":
             if stage == "compose":
                 # Instancing multiplies the placed cost even though the mesh is stored once.
-                faces = {part["part_id"]: len(part["geometry"]["faces"]) for part in report["part_geometries"]}
+                faces = {part["part_id"]: triangle_count(part["geometry"]) for part in report["part_geometries"]}
                 estimated = sum(faces[item["part"]] for item in report["plan"]["instances"])
                 # The baked-map cost is reserved inside the exporter, after the
                 # scene-only and missing-Blender paths have already returned:
@@ -1417,9 +1418,9 @@ async def _export_parts_preview(
             for artifact in artifacts:
                 part_id = artifact["part_id"]
                 mesh = artifact["geometry"]
-                width = max(v[0] for v in mesh["vertices_m"])
+                width = max(v[0] for v in points(mesh))
                 params = {
-                    "name": f"part_{part_id}", "vertices": mesh["vertices_m"], "faces": mesh["faces"],
+                    "name": f"part_{part_id}", **blender_input(mesh),
                     "smooth_angle": 40.0,
                     "transform": {"location": [cursor, 0.0, 0.0]},
                 }

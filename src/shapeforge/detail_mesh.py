@@ -27,8 +27,11 @@ from .face_mesh import (
     unproject,
 )
 from .geometry import Vec2, Vec3
-from .mesh_spec import validate_part_anchors, validate_solid_mesh
+from .instance_geometry import cost, realized
+from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .path3d import add, cross, dot, mul, sub
+from .pattern_mesh import check_copies
+from .patterns import Pose
 from .primary_acceptance import face_labels
 from .recipe_types import RecipeModel
 
@@ -280,16 +283,18 @@ class Branch:
     solid: Solid
     metrics: dict[str, float] = field(default_factory=dict)
     plans: list[Patch] = field(default_factory=list)
+    placements: list[Pose] | None = None
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Branch:
         # Only the vertex list is edited in place. Faces and labels are replaced.
         return Branch(Solid(self.solid.vertices.copy(), self.solid.faces, self.solid.labels),
-                      self.metrics.copy(), self.plans.copy())
+                      self.metrics.copy(), self.plans.copy(), self.placements)
 
     @classmethod
     def primary(cls, geometry: dict[str, Any]) -> Branch:
         return cls(Solid([(x, y, z) for x, y, z in geometry['vertices_m']],
-                         [(a, b, c) for a, b, c in geometry['faces']], face_labels(geometry)))
+                         [(a, b, c) for a, b, c in geometry['faces']], face_labels(geometry)),
+                   placements=geometry.get('instances'))
 
     def geometry(self, base: dict[str, Any]) -> dict[str, Any]:
         if not self.plans:
@@ -306,10 +311,13 @@ class Branch:
             else:
                 runs.append([i, i+1])
         details: dict[str, Any] = {'plans': [p.model_dump(mode='json') for p in self.plans]}
+        costs: dict[str, Any] = self.metrics
         if 'recipe' not in base:
             details['primary'] = base
-        return {'method': base['method'], **{k: base[k] for k in ('recipe', 'operations') if k in base},
-                'details': details, 'surfaces': surfaces, 'costs': self.metrics,
+        elif any(op['op'] == 'complete_half' for op in base['recipe']['operations']):
+            costs = {**self.metrics, 'primary': base['costs']}
+        return {'method': base['method'], **{k: base[k] for k in ('recipe', 'operations', 'instances') if k in base},
+                'details': details, 'surfaces': surfaces, 'costs': costs,
                 'vertices_m': [list(p) for p in self.solid.vertices], 'faces': [list(f) for f in self.solid.faces]}
 
 
@@ -345,6 +353,8 @@ def edit(branch: Branch, patch: Patch, part: PartSpec) -> Branch:
               8 * (patch.count + int(patch.kind == 'ribs')))
     if len(branch.solid.vertices) + growth > nv or len(branch.solid.faces) + 2*growth > nf:
         raise ValueError('detail exceeds triangle or vertex budget')
+    if branch.placements:
+        cost(len(branch.placements), len(branch.solid.faces) + 2*growth)
     prior = set(branch.solid.labels)
     if patch.kind == 'bevel' and not patch.depends_on:
         axis = 'xyz'.index(intent.face[1])
@@ -362,9 +372,21 @@ def edit(branch: Branch, patch: Patch, part: PartSpec) -> Branch:
     result = _replace(branch.solid, plane, patch)
     if prior - set(result.labels):
         raise ValueError('a named surface disappeared')
-    unit = [[p[i]/part.size_m[i] for i in range(3)] for p in result.vertices]
-    points, faces = validate_solid_mesh(unit, result.faces, max_vertices=nv, max_triangles=nf)
-    validate_part_anchors(points, faces, [a.model_dump() for a in part.anchors])
+    if branch.placements:
+        fitted, raw = fit_solid_to_unit_box(result.vertices, result.faces, max_vertices=nv, max_triangles=nf)
+        _, faces = validate_solid_mesh(fitted, raw, max_vertices=nv, max_triangles=nf)
+        check_copies(result, branch.placements)
+        group = realized({'vertices_m': result.vertices, 'faces': faces, 'instances': branch.placements})
+        size = part.size_m
+        points = tuple((x/size[0], y/size[1], z/size[2]) for x, y, z in group['vertices_m'])
+        if any(abs(min(row)) > 1e-6 or abs(max(row)-1) > 1e-6 for row in zip(*points, strict=True)):
+            raise ValueError('primary lock: array envelope changed')
+        contact_faces = tuple(group['faces'])
+    else:
+        unit = [[p[i]/part.size_m[i] for i in range(3)] for p in result.vertices]
+        points, faces = validate_solid_mesh(unit, result.faces, max_vertices=nv, max_triangles=nf)
+        contact_faces = faces
+    validate_part_anchors(points, contact_faces, [a.model_dump() for a in part.anchors])
     result = Solid(result.vertices, list(faces), result.labels)
     check_walls(result.vertices, result.faces, patch.region.keepout_m)
     branch.metrics.update(_measure(result, plane, patch))

@@ -535,7 +535,8 @@ MAX_SUBDIVISION_LEVELS = 6
 MAX_UV_ISLANDS = 4096
 
 
-def check_array(count: object, element_triangles: object, budget: int, caps: AssemblyCaps) -> int:
+def check_array(count: object, element_triangles: object, budget: int, caps: AssemblyCaps, *,
+                internal: bool = False) -> int:
     """Reject an instance array before any geometry is duplicated."""
     if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= MAX_ARRAY_ELEMENTS:
         raise ValueError(f"array count must be an integer between 1 and {MAX_ARRAY_ELEMENTS}")
@@ -544,7 +545,9 @@ def check_array(count: object, element_triangles: object, budget: int, caps: Ass
     total = count * element_triangles
     if total > budget:
         raise ValueError(f"array would need {total} triangles; the assembly budget is {budget}")
-    if count > caps.instances:
+    # The placement cap counts independently jointed assembly instances, not
+    # elements inside a recipe. Both share the full evaluated triangle limit.
+    if not internal and count > caps.instances:
         raise ValueError(f"array count {count} exceeds the {caps.instances}-instance cap")
     return total
 

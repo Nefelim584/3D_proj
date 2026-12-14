@@ -24,6 +24,7 @@ from .assembly_constraints import (
 )
 from .assembly_export import AssemblyScene, Vec3
 from .core import Transform
+from .instance_geometry import realized
 
 HexColor = Annotated[str, StringConstraints(pattern=r"^#[0-9a-fA-F]{6}$")]
 CheckStatus = Literal["ok", "failed", "unverified"]
@@ -219,6 +220,7 @@ class _Evidence:
     def __init__(self, scene: AssemblyScene) -> None:
         self.scene = scene
         sizes = {part.id: part.size_m for part in scene.plan.parts}
+        self.meshes = {key: realized(part.geometry) for key, part in scene.parts.items()}
         self.by_part: dict[str, list[str]] = defaultdict(list)
         self.bounds: dict[str, tuple[Vec3, Vec3]] = {}
         self.points: dict[str, list[Vec3]] = {}
@@ -226,7 +228,7 @@ class _Evidence:
             self.by_part[instance.part].append(instance.id)
             cx, cy, cz = (dimension / 2 for dimension in sizes[instance.part])
             pose = Transform(instance.location, instance.rotation)
-            vertices = scene.parts[instance.part].geometry["vertices_m"]
+            vertices = self.meshes[instance.part]["vertices_m"]
             placed = [pose.apply((x - cx, y - cy, z - cz)) for x, y, z in vertices]
             self.points[instance.id] = placed
             self.bounds[instance.id] = _instance_bounds(placed)
@@ -313,7 +315,7 @@ class _Evidence:
             detail = f"{item.part}: expected {item.count}, measured {len(instances)} instances"
         elif isinstance(item, (_SectionSpan, _Clearance)):
             axis = "xyz".index(item.axis)
-            faces = self.scene.parts[item.part].geometry["faces"]
+            faces = self.meshes[item.part]["faces"]
             spans: dict[str, float] = {}
             for key in instances:
                 lo, hi = self.bounds[key]
@@ -437,7 +439,7 @@ class _Evidence:
         ratios: list[float] = []
         details: list[str] = []
         for instance_id in instances:
-            geometry = self.scene.parts[item.part].geometry
+            geometry = self.meshes[item.part]
             points = self.points[instance_id]
             side_vertices: set[int] = set()
             samples: list[Vec3] = []

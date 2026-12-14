@@ -8,9 +8,8 @@ crashed, wedged or tampered worker can hand the parent no more than a small,
 strictly typed document.
 
 Limits stay above the assembly caps (``MAX_PARTS`` 12, ``MAX_INSTANCES`` 48)
-yet small and fixed. A design may not exceed the largest procedural
-tessellation, and the candidate instances may not exceed the assembly triangle
-budget that composition already enforces.
+yet small and fixed. Evaluated designs and candidate instances share the
+assembly triangle budget that composition already enforces.
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from typing import Any
 
 import numpy as np
 
-from .assembly_budget import MAX_ASSEMBLY_TRIANGLES, REVOLVE_LIMIT
+from .assembly_budget import MAX_ASSEMBLY_TRIANGLES
 from .wire_json import decode_json_object
 
 PROTOCOL_VERSION = 1
@@ -45,7 +44,9 @@ MAX_DETAIL_LENGTH = 400
 
 LIMITS_KEY = "limits"
 
-_MAX_VERTICES, _MAX_TRIANGLES = REVOLVE_LIMIT
+# A checked array expands here for exact contact tests. A closed tetrahedron
+# has the largest vertex/triangle ratio (1:1); the scene-wide cap still applies.
+_MAX_VERTICES = _MAX_TRIANGLES = MAX_ASSEMBLY_TRIANGLES
 
 
 class CollisionProtocolError(ValueError):

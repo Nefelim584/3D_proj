@@ -51,6 +51,7 @@ from .assembly_collision_ipc import (
     parse_result,
 )
 from .assembly_collision_sandbox import isolation_profile, log_isolation, worker_command
+from .instance_geometry import realized
 
 __all__ = [
     "Mat3",
@@ -171,6 +172,7 @@ def _design(
     geometry = geometries.get(part)
     if geometry is None:
         raise MeshCollisionError(f"part {part!r} has no geometry")
+    geometry = realized(geometry)
     return _Design(
         np.asarray(geometry["vertices_m"], dtype=np.float64) - np.asarray(size) / 2.0,
         np.asarray(geometry["faces"], dtype=np.uint64),

@@ -256,7 +256,8 @@ def _mesh_triangles(params: dict[str, Any], *, assembly: bool, state_triangles: 
     _keys(
         params,
         label,
-        {"name", "vertices", "faces", "uvs", "normals", "transform", "smooth_angle", "part_material"},
+        {"name", "vertices", "faces", "uvs", "normals", "transform", "smooth_angle", "part_material",
+         "instances", "pattern_m", "array_tree"},
     )
     if "name" in params:
         _name(params["name"], "name", assembly=assembly)
@@ -280,6 +281,23 @@ def _mesh_triangles(params: dict[str, Any], *, assembly: bool, state_triangles: 
             if type(vertex_index) is not int or not 0 <= vertex_index < len(vertices):
                 raise ProfileError(f"faces[{index}][{corner}] must index a declared vertex")
         triangles += len(face) - 2
+    if "instances" in params:
+        placements = params["instances"]
+        if not isinstance(placements, list) or not 1 <= len(placements) <= 10_000:
+            raise ProfileError("instances must contain 1 to 10000 placements")
+        triangles *= len(placements)
+        for i, placement in enumerate(placements):
+            if not isinstance(placement, list) or len(placement) != 2:
+                raise ProfileError(f"instances[{i}] must be a matrix and translation")
+            matrix, offset = placement
+            _vec3(offset, f"instances[{i}].translation")
+            if not isinstance(matrix, list) or len(matrix) != 3:
+                raise ProfileError(f"instances[{i}] needs a 3x3 matrix")
+            rows = [_vec3(row, f"instances[{i}].row", limit=1.000001) for row in matrix]
+            for j, a in enumerate(rows):
+                for k in range(j+1):
+                    if abs(sum(x*y for x, y in zip(a, rows[k])) - int(j == k)) > 1e-6:
+                        raise ProfileError(f"instances[{i}] must be orthogonal")
     if triangles > max_faces:
         raise ProfileError(f"mesh tessellates to {triangles} triangles; limit is {max_faces}")
     if assembly and state_triangles + triangles > MAX_ASSEMBLY_TRIANGLES:
@@ -287,6 +305,26 @@ def _mesh_triangles(params: dict[str, Any], *, assembly: bool, state_triangles: 
             f"assembled object would need {state_triangles + triangles} triangles; "
             f"limit is {MAX_ASSEMBLY_TRIANGLES} including every instance"
         )
+    if "array_tree" in params:
+        from ..gn_instances import count_tree, parse_tree
+
+        graph = _object(params["array_tree"], "array_tree")
+        _keys(graph, "array_tree", {"tree", "basis"})
+        if graph.get("basis") not in ("xyz", "yzx", "zxy") or "instances" not in params:
+            raise ProfileError("array_tree requires a recipe basis and placements")
+        try:
+            tree = parse_tree(_object(graph.get("tree"), "array_tree.tree"))
+            count = count_tree(tree, len(params["instances"]))
+        except ValueError as exc:
+            raise ProfileError(f"invalid instance graph: {exc}") from exc
+        if count != len(params["instances"]):
+            raise ProfileError("evaluated instance count differs from placements")
+    if "pattern_m" in params:
+        coords = params["pattern_m"]
+        if not isinstance(coords, list) or len(coords) != len(vertices):
+            raise ProfileError("pattern_m must have one coordinate per prototype vertex")
+        for i, coord in enumerate(coords):
+            _vec3(coord, f"pattern_m[{i}]")
     for key in ("uvs", "normals"):
         values = params.get(key)
         if values is None:

@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw
 from .assembly import AssemblyPlan
 from .assembly_budget import check_triangle_budget
 from .composition import draft_poses
+from .instance_geometry import realized, triangle_count
 
 _PALETTE = ((73, 132, 205), (214, 125, 64), (73, 164, 120), (156, 106, 187), (196, 99, 135), (90, 159, 169))
 _S2, _S3, _S6 = (math.sqrt(n) for n in (2, 3, 6))
@@ -89,11 +90,11 @@ def preview_layout(
     plan: AssemblyPlan, geometries: Mapping[str, Mapping[str, Any]],
 ) -> tuple[bytes, dict[str, Any]]:
     """Render actual triangles without Blender, materials, or collision solving."""
-    check_triangle_budget({part: len(mesh["faces"]) for part, mesh in geometries.items()}, plan.instances)
+    check_triangle_budget({part: triangle_count(mesh) for part, mesh in geometries.items()}, plan.instances)
     sizes = {part.id: part.size_m for part in plan.parts}
     designs = {
         part: (np.asarray(mesh["vertices_m"], dtype=float) - np.asarray(sizes[part]) / 2, np.asarray(mesh["faces"]))
-        for part, mesh in geometries.items()
+        for part, source in geometries.items() for mesh in (realized(source),)
     }
     poses = draft_poses(plan)
     world_meshes = []

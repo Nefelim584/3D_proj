@@ -317,6 +317,21 @@ def assign_part_material(obj: bpy.types.Object, material: bpy.types.Material) ->
         obj.data.materials.append(material)
 
 
+def bind_pattern_coordinates(obj: Any, material: Any, coordinates: Sequence[Sequence[float]]) -> None:
+    """Carry prototype-space metre coordinates through realization and UV baking."""
+    attr = obj.data.attributes.new("sf_pattern_m", "FLOAT_VECTOR", "POINT")
+    for value, point in zip(attr.data, coordinates, strict=True):
+        value.vector = point
+    tree = material.node_tree
+    previous = tree.nodes["PartObjectCoordinates"]
+    source = tree.nodes.new("ShaderNodeAttribute")
+    source.location = previous.location
+    source.attribute_name = attr.name
+    for link in list(previous.outputs["Object"].links):
+        tree.links.new(source.outputs["Vector"], link.to_socket)
+    tree.nodes.remove(previous)
+
+
 def material_node_types(material: bpy.types.Material) -> list[str]:
     """Return sorted node type names for diagnostics and tests."""
     if material.node_tree is None:
@@ -756,8 +771,14 @@ def export_part_materials_glb(
     uv_layers: dict[str, tuple[str | None, str | None]] = {}
     needs_bake = any(part.texture is not None for part in parts)
     state = _save_scene_state(bake=needs_bake)
+    prototypes = {}
 
     try:
+        from .array_nodes import for_export, restore
+
+        for obj in objects:
+            if (prototype := for_export(obj)) is not None:
+                prototypes[obj.name] = prototype
         if needs_bake:
             scene = bpy.context.scene
             scene.render.engine = "CYCLES"
@@ -802,6 +823,8 @@ def export_part_materials_glb(
                 obj.data.materials.append(material)
             uv_layer, previous_active = uv_layers.get(obj.name, (None, None))
             _remove_uv_layer(obj, uv_layer, previous_active)
+            if obj.name in prototypes:
+                restore(obj, prototypes[obj.name])
         for preview in previews:
             bpy.data.materials.remove(preview, do_unlink=True)
         for image in created_images:

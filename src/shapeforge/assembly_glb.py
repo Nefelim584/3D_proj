@@ -17,8 +17,10 @@ from __future__ import annotations
 import json
 import math
 import struct
+from collections import defaultdict
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -215,7 +217,66 @@ def _embedded_texels(document: dict[str, Any], binary: bytes) -> int:
     return total
 
 
-def measure_glb(path: Path) -> GlbMeasurement:
+type Point = tuple[float, float, float]
+type Geometry = tuple[list[Point], list[tuple[int, int, int]]]
+
+
+def _triangles(document: dict[str, Any], binary: bytes, primitive: dict[str, Any],
+               points: list[Point], limit: int) -> list[tuple[Point, Point, Point]]:
+    if primitive.get("mode", 4) != 4:
+        raise GlbError("array primitive must be triangles")
+    if "indices" not in primitive:
+        indices: range | tuple[int, ...] = range(len(points))
+    else:
+        accessor = _mapping(document, "accessors", primitive["indices"], "indices")
+        view = _mapping(document, "bufferViews", accessor.get("bufferView"), "indices")
+        component = accessor.get("componentType")
+        if type(component) is not int:
+            raise GlbError("invalid index component type")
+        code = {5121: "B", 5123: "H", 5125: "I"}.get(component)
+        n = accessor.get("count")
+        if not code or accessor.get("type") != "SCALAR" or type(n) is not int or not 0 < n <= limit * 3:
+            raise GlbError("invalid array index count or type")
+        start = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+        if type(start) is not int or start < 0 or start + n * struct.calcsize(code) > len(binary):
+            raise GlbError("invalid array index range")
+        indices = struct.unpack_from(f"<{n}{code}", binary, start)
+    if len(indices) % 3 or len(indices) > limit * 3 or any(i >= len(points) for i in indices):
+        raise GlbError("invalid array triangle indices")
+    return [(points[a], points[b], points[c]) for a, b, c in zip(*[iter(indices)] * 3, strict=True)]
+
+
+def _match_array(name: str, expected: Geometry, actual: list[tuple[Point, Point, Point]]) -> None:
+    """Compare the triangle multiset, allowing reordered faces and split UV vertices."""
+    vertices, faces = expected
+    if len(faces) != len(actual):
+        raise GlbError(f"{name}: evaluated and exported triangle counts differ")
+    tolerance = max(2e-6, max(abs(x) for v in vertices for x in v) * 1e-6)
+    cells = defaultdict(list)
+
+    def cell(tri: tuple[Point, Point, Point]) -> tuple[int, ...]:
+        return tuple(math.floor(sum(row) / (3*tolerance)) for row in zip(*tri, strict=True))
+
+    for face in actual:
+        cells[cell(face)].append(face)
+    for a, b, c in faces:
+        target = vertices[a], vertices[b], vertices[c]
+        key = cell(target)
+        for offset in product((0, -1, 1), repeat=3):
+            bucket = cells.get(tuple(i+j for i, j in zip(key, offset)))
+            if not bucket:
+                continue
+            match = next((i for i, tri in enumerate(bucket) if any(
+                all(math.dist(p, tri[(j+k) % 3]) <= tolerance for j, p in enumerate(target))
+                for k in range(3))), None)
+            if match is not None:
+                bucket.pop(match)
+                break
+        else:
+            raise GlbError(f"{name}: exported triangles differ from evaluated array")
+
+
+def measure_glb(path: Path, *, arrays: dict[str, Geometry] | None = None) -> GlbMeasurement:
     """Return world-space bounds and per-node spans for one exported GLB."""
     document, binary = _read(path)
     nodes = _array(document, "nodes", "nodes")
@@ -225,6 +286,7 @@ def measure_glb(path: Path) -> GlbMeasurement:
     high = [-math.inf, -math.inf, -math.inf]
     parts: dict[str, tuple[float, float, float]] = {}
     triangles = 0
+    pending = dict(arrays or {})
     for index, node in enumerate(nodes):
         if not isinstance(node, dict) or "mesh" not in node:
             continue
@@ -240,6 +302,8 @@ def measure_glb(path: Path) -> GlbMeasurement:
         rotation = _quaternion(node.get("rotation"), label)
         node_low = [math.inf, math.inf, math.inf]
         node_high = [-math.inf, -math.inf, -math.inf]
+        expected = pending.pop(name, None)
+        actual: list[tuple[Point, Point, Point]] = []
         primitives = _array(mesh, "primitives", f"{label}.primitives")
         if not primitives:
             raise GlbError(f"{label} mesh has no primitives")
@@ -249,13 +313,18 @@ def measure_glb(path: Path) -> GlbMeasurement:
             attributes = primitive.get("attributes")
             if not isinstance(attributes, dict) or "POSITION" not in attributes:
                 raise GlbError(f"{label} primitive has no POSITION attribute")
-            for point in _positions(document, binary, attributes["POSITION"], f"{label} POSITION"):
+            positions = _positions(document, binary, attributes["POSITION"], f"{label} POSITION")
+            for i, point in enumerate(positions):
                 world = _transform(point, translation, rotation, scale)
+                if expected is not None:
+                    positions[i] = (world[0], -world[2], world[1])
                 for axis in range(3):
                     low[axis] = min(low[axis], world[axis])
                     high[axis] = max(high[axis], world[axis])
                     node_low[axis] = min(node_low[axis], world[axis])
                     node_high[axis] = max(node_high[axis], world[axis])
+            if expected is not None:
+                actual.extend(_triangles(document, binary, primitive, positions, len(expected[1]) - len(actual)))
             if "indices" in primitive:
                 indices = _mapping(document, "accessors", primitive["indices"], f"{label} indices")
                 count = indices.get("count")
@@ -263,8 +332,12 @@ def measure_glb(path: Path) -> GlbMeasurement:
                     raise GlbError(f"{label} indices have an invalid count")
                 triangles += count // 3
             else:
-                triangles += len(_positions(document, binary, attributes["POSITION"], f"{label} POSITION")) // 3
+                triangles += len(positions) // 3
+        if expected is not None:
+            _match_array(name, expected, actual)
         parts[name] = (node_high[0] - node_low[0], node_high[1] - node_low[1], node_high[2] - node_low[2])
+    if pending:
+        raise GlbError(f"missing evaluated arrays: {sorted(pending)}")
     if not math.isfinite(low[0]):
         raise GlbError("GLB contains no measurable geometry")
     # glTF is Y-up: Blender (x, y, z) arrives as (x, z, -y).

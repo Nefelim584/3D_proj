@@ -443,6 +443,10 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
             raise JsonRpcError(EXECUTION_FAILED, f"Failed to build part material: {exc}") from exc
         try:
             assign_part_material(obj, part_material)
+            if part_spec.texture and ("instances" in params or "pattern_m" in params):
+                from shapeforge.blender.part_material import bind_pattern_coordinates
+
+                bind_pattern_coordinates(obj, part_material, params.get("pattern_m", vertices))
         except Exception as exc:
             bpy.data.objects.remove(obj, do_unlink=True)
             bpy.data.meshes.remove(mesh, do_unlink=True)
@@ -450,6 +454,10 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
             raise JsonRpcError(EXECUTION_FAILED, f"Failed to assign part material: {exc}") from exc
         node_types = material_node_types(part_material)
 
+    if "instances" in params:
+        from shapeforge.blender.array_nodes import attach
+
+        attach(obj, params["instances"], params.get("array_tree"))
     result = {"object_id": obj.name, "vertex_count": len(vertices), "face_count": len(faces)}
     if part_spec is not None and part_material is not None:
         result["material"] = part_material.name

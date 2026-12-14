@@ -27,9 +27,11 @@ from .assembly_limits import (
 )
 from .blender.client import BlenderDaemonClient
 from .generative import fit_camera
+from .instance_geometry import blender_input, triangle_count
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .part_materials import parse_part_material
 from .part_operations import validate_assembly_operations
+from .primary_acceptance import placed_world
 from .quality_profile import active_profile, validate_scene_quality
 
 SCENE_SCHEMA_VERSION = 1
@@ -222,7 +224,7 @@ def parse_scene_document(
     if missing:
         raise AssemblySceneError(f"scene is missing part(s): {', '.join(missing)}")
     try:
-        check_triangle_budget({part: len(entry.geometry["faces"]) for part, entry in parts.items()}, plan.instances)
+        check_triangle_budget({part: triangle_count(entry.geometry) for part, entry in parts.items()}, plan.instances)
     except ValueError as exc:
         raise AssemblySceneError(str(exc)) from exc
 
@@ -327,14 +329,9 @@ async def export_scene(
             for instance in scene.instances:
                 part = scene.parts[instance.part]
                 size = part_sizes[instance.part]
-                centered = [
-                    [vertex[0] - size[0] / 2, vertex[1] - size[1] / 2, vertex[2] - size[2] / 2]
-                    for vertex in part.geometry["vertices_m"]
-                ]
                 result = await client.call("add_custom_mesh", {
                     "name": f"inst_{instance.id}",
-                    "vertices": centered,
-                    "faces": part.geometry["faces"],
+                    **blender_input(part.geometry, [s / 2 for s in size]),
                     "smooth_angle": 40.0,
                     "transform": {
                         "location": list(instance.location),
@@ -388,13 +385,15 @@ async def export_scene(
             check_artifact_size(glb_candidate, "GLB")
         finally:
             await client.stop_daemon()
-        blend_candidate.replace(blend)
-        glb_candidate.replace(glb)
-        render_candidate.replace(render)
-        # Measure the file a user would open, not the in-memory scene: an
-        # exporter that drops or misplaces parts must fail here.
+        arrays = {}
+        for instance, name in zip(scene.instances, object_names, strict=True):
+            geometry = scene.parts[instance.part].geometry
+            if "instances" in geometry:
+                placed = placed_world(geometry, instance, name)
+                arrays[name] = (placed.vertices, placed.faces)
+        # Reject dropped or misplaced elements before publishing any file.
         try:
-            exported = measure_glb(glb)
+            exported = measure_glb(glb_candidate, arrays=arrays)
         except GlbError as exc:
             raise AssemblySceneError(f"exported GLB is unreadable: {exc}") from None
         tolerance = 1e-3
@@ -404,6 +403,9 @@ async def export_scene(
                 f"exported GLB spans {[round(value, 6) for value in exported.size]} m, "
                 f"but the scene declares {[round(value, 6) for value in declared]} m"
             )
+        blend_candidate.replace(blend)
+        glb_candidate.replace(glb)
+        render_candidate.replace(render)
 
     return {
         "blend": str(blend),
@@ -495,7 +497,8 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
         except ValueError as exc:
             raise AssemblySceneError(f"invalid details for part {part_id!r}: {exc}") from exc
         if set(geometry) != set(regenerated) or any(
-            geometry[key] != regenerated[key] for key in ("method", "details", "operations") if key in regenerated
+            geometry[key] != regenerated[key]
+            for key in ("method", "details", "operations", "instances") if key in regenerated
         ):
             raise AssemblySceneError(f"stale detail source for {part_id!r}")
         _check_cached_recipe(regenerated, geometry, part_id, dense=dense)
@@ -576,7 +579,7 @@ def _parse_recipe_geometry(
     keys = set(geometry)
     if keys == _RECIPE_ONLY_GEOMETRY_KEYS:
         cached = False
-    elif keys == _RECIPE_GEOMETRY_KEYS:
+    elif keys in (_RECIPE_GEOMETRY_KEYS, _RECIPE_GEOMETRY_KEYS | {"instances"}):
         cached = True
     else:
         raise AssemblySceneError(
@@ -591,11 +594,13 @@ def _parse_recipe_geometry(
         regenerated = build_recipe(geometry["recipe"], part.model_dump(mode="json"), require_solid=True)
     except ValueError as exc:
         raise AssemblySceneError(f"recipe for part {part_id!r} is invalid: {exc}") from None
-    if not isinstance(regenerated, dict) or set(regenerated) != _RECIPE_GEOMETRY_KEYS:
+    if not isinstance(regenerated, dict) or set(regenerated) - {"instances"} != _RECIPE_GEOMETRY_KEYS:
         raise AssemblySceneError(f"recipe for part {part_id!r} did not compile to a recipe geometry")
     if regenerated.get("method") != "recipe":
         raise AssemblySceneError(f"recipe for part {part_id!r} did not compile to a recipe geometry")
     if cached:
+        if set(regenerated) != keys or regenerated.get("instances") != geometry.get("instances"):
+            raise AssemblySceneError(f"cached instances for part {part_id!r} are stale")
         _check_cached_recipe(regenerated, geometry, part_id, dense=dense)
     # ``build_recipe`` already rejects a bad graph, an unknown or unbounded
     # parameter, a mesh that is not closed and outward-wound, an anchor off the

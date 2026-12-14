@@ -29,6 +29,7 @@ from .detail_mesh import Branch, Dimensions, Patch, edit, local_view, plan_patch
 from .detail_plan import DetailLedger, apply_plan, order_plans
 from .generative import GenerativeError
 from .geometry_recipe import REGISTRY, FeaturePlan, Operation, build_recipe, check_graph, validate_fragment
+from .instance_geometry import points, triangle_count
 from .llm_clients import LLMClient
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .part_materials import parse_part_material, part_material_schema
@@ -146,6 +147,9 @@ When review_feedback is provided, correct the specific mesh discrepancy it descr
 For a profile with holes/arcs, a hollow, stepped or partial turn, a bent handle or multiple features, return ONLY
 a feature graph. Use sweep for curved paths, advanced_loft for changing profiles, bend, taper, twist or curve_deform
 to modify a body. For union, difference or intersection link inputs body and tool (earlier solids).
+Use array with inputs.body for a repeated solid, result instances. Supply one layout: linear, radial, grid,
+path, or scatter (extra inputs.surface). Use repeat with inputs.instances for nested layouts, never duplicate
+source meshes. Use mirror to reflect, complete_half to weld at a plane, mirror_copy for a separate pair.
 For circular holes use difference with only body; a series of holes is one feature. Example graph:
 {"part":"given ID","method":"features","operations":[
 {"id":"core","op":"extrude","inputs":{},"result":"body"},
@@ -879,7 +883,8 @@ async def _generate_features(
     trace["model_calls"] = trace["attempts"]
     axes = request["part"]["revolve_axes"]
     changing_span = {"bend", "twist", "taper", "curve_deform", "union", "difference", "intersection"}
-    deforming = any(op.op in changing_span for op in plan.operations)
+    deforming = any(op.op in changing_span or op.result == "instances" or op.op == "complete_half"
+                    for op in plan.operations)
     for feature in plan.operations:
         spec = REGISTRY[feature.op]
         example = spec.example
@@ -914,6 +919,8 @@ async def _generate_features(
                 )})
             recipe = validate_fragment([*built, node], part, deforming=deforming)
             if feature.id == plan.output:
+                if feature.result == "instances" or feature.op == "complete_half":
+                    recipe = recipe.model_copy(update={"transform": "translate_to_origin"})
                 return build_recipe(recipe, part, require_solid=True)
             built.append(node)
             return node.model_dump(mode="json", exclude_none=True)
@@ -994,8 +1001,8 @@ async def generate_assembly_part(
     if feature_plan is not None:
         result = await _generate_features(client, feature_plan, request, part, trace)
     trace["method"] = result["method"]
-    trace["triangles"] = len(result["faces"])
-    trace["vertices"] = len(result["vertices_m"])
+    trace["triangles"] = triangle_count(result)
+    trace["vertices"] = len(result["vertices_m"]) * (len(result["instances"]) if "instances" in result else 1)
     return result
 
 
@@ -1025,14 +1032,17 @@ async def refine_assembly_part(
     neighbours = _part_input(plan, part_id)["interfaces"]
 
     def verify(candidate: Branch) -> str | None:
-        data = {"vertices_m": candidate.solid.vertices, "faces": candidate.solid.faces}
+        data: dict[str, Any] = {"vertices_m": candidate.solid.vertices, "faces": candidate.solid.faces}
+        if candidate.placements:
+            data["instances"] = candidate.placements
         scene = compose(validated, placements, {**meshes, part_id: data})
         for instance in scene.instances:
             if instance.part != part_id:
                 continue
             lock = locks[instance.id]
             placed = placed_world(data, instance, instance.id)
-            placed.labels[:] = candidate.solid.labels
+            placed.labels[:] = (candidate.solid.labels * len(candidate.placements)
+                                if candidate.placements else candidate.solid.labels)
             if any(abs(a-b) > lock.max_deviation_m for pair, ref in zip(placed.bounds(), lock.bounds_m)
                    for a, b in zip(pair, ref)):
                 return f"{instance.id}: bounds moved"
@@ -1050,6 +1060,8 @@ async def refine_assembly_part(
         trace["requests"][item.id] = attempt
         try:
             view = local_view(branch.solid, item, part)
+            if branch.placements:
+                view["applies_to_copies"] = len(branch.placements)
             request = {"feature": item.model_dump(mode="json"), "region": view,
                        "adjacent_parts": neighbours[:8]}
             answer = await _generate_part_artifact(
@@ -1165,7 +1177,7 @@ async def compose_assembly(
     """Ask the model for joint rolls, solve the scene and retry invalid placements."""
     validated = AssemblyPlan.model_validate(plan)
     _check_geometry_matches_plan(validated, geometries)
-    check_triangle_budget({part: len(mesh["faces"]) for part, mesh in geometries.items()}, validated.instances)
+    check_triangle_budget({part: triangle_count(mesh) for part, mesh in geometries.items()}, validated.instances)
     request: dict[str, Any] = {
         "prompt": prompt,
         "object": {"name": validated.name, "size_m": list(validated.size_m)},
@@ -1252,7 +1264,7 @@ def _check_geometry_matches_plan(
         geometry = geometries.get(part.id)
         if geometry is None:
             raise GenerativeError(f"geometry for part {part.id!r} is required for composition")
-        vertices = geometry["vertices_m"]
+        vertices = list(points(geometry)) if "instances" in geometry else geometry["vertices_m"]
         for axis, name in enumerate(("X", "Y", "Z")):
             extent = max(vertex[axis] for vertex in vertices) - min(vertex[axis] for vertex in vertices)
             if abs(extent - part.size_m[axis]) > 1e-6:
