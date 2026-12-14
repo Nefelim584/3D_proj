@@ -17,5 +17,12 @@ out/
 # IDE and OS
 .idea/
 .DS_Store
-.shapeforge_sessions
-.omp
+.shapeforge_sessions/
+.omp/
+
+.coverage
+=1.24
+backlog.md
+COMPLETE
+DELIVERABLES_SUMMARY.md
+TODO.md

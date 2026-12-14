@@ -315,9 +315,11 @@ generation. The original `generative` and `rebuild` commands are unchanged.
 Run `make a2-traced` (or `make a2` without Langfuse) with the local launcher.
 On an already running endpoint, use `shapeforge assembly-geometry` with the
 same provider and model flags as `assembly-plan`. The planner runs once, then
-the model chooses a mesh or a procedural operation list for each design.
-Only invalid parts are retried; successful parts are not regenerated.
-Revolution profiles specify ratios and are fitted to the planned part's
+the model chooses a mesh, a procedural operation list or a feature graph for
+each design. In a graph it plans the IDs and links first, then fills one
+feature at a time. Invalid fragments are retried independently.
+
+In the original one-shot format revolution profiles specify ratios and are fitted to the planned part's
 dimensions. Direct mesh coordinates and extrusion outlines may use any
 consistent local unit and origin: ShapeForge fits each part's geometry to its
 own planned `size_m` box, so a model never has to place a part inside the whole
@@ -326,13 +328,164 @@ moving any vertices. Open meshes, flat axes and self-intersections still fail
 validation.
 The geometry model receives named local extents (`extent_m.x`, `.y`, `.z`)
 alongside the shape brief, original prompt and contact interfaces. With the
-local llama.cpp provider, this one call is grammar-constrained: the single
-reply must match a JSON Schema built from the same budget constants. A string
+local llama.cpp provider, each call is grammar-constrained: the reply
+must match a JSON Schema built from the same budget constants. A string
 where a coordinate pair belongs, a field outside `base`, or a profile longer
 than the selected segment count cannot be emitted, so a retry spends its
 attempt on shape rather than on repairing JSON. That schema describes one
 closed solid, so it enforces shape but not topology: self-intersections, wrong
 winding and bad anchors are still rejected locally.
+
+For editable geometry use `method: "recipe"` with a version 2 `recipe`.
+The following example makes a 0.6 × 0.4 × 0.05 m plate. A mask selects the
+upper rim of the original body; the bottom bevel leaves the rounding intact.
+
+```json
+{
+  "method": "recipe",
+  "recipe": {
+    "version": 2, "basis": "xyz", "transform": "identity",
+    "parameters": {"thickness": 0.05},
+    "inputs": {"border": {"outline": [[0,0],[0.6,0],[0.6,0.4],[0,0.4]]}},
+    "regions": {"top": "cap:end"},
+    "operations": [
+      {"id":"plate","op":"extrude","inputs":{"profile":"border"},"result":"body",
+       "params":{"axis":"z","depth_m":{"parameter":"thickness"}}},
+      {"id":"edge","op":"select","inputs":{"body":"plate"},"result":"mask",
+       "selector":{"region":"top"},"params":{}},
+      {"id":"lip","op":"round","inputs":{"body":"plate","mask":"edge"},"result":"body",
+       "params":{"amount_m":{"fraction":0.2,"of":"z"},"steps":3}},
+      {"id":"foot","op":"bevel","inputs":{"body":"lip"},"result":"body",
+       "selector":"cap:start","params":{"amount_m":0.005}}
+    ],
+    "output": "foot"
+  }
+}
+```
+
+Version 2 never rescales geometry. The basis lists local axes in part coordinates
+(`xyz`, `yzx` or `zxy`). `translate_to_origin` explicitly shifts the minimum
+corner to zero. A fraction names a part dimension. Extrusion starts at zero;
+`depth_m` is a distance. An outline closes implicitly, cubic paths must return
+to their start, and an open revolution profile gives `[radius_m,height_m]`,
+not diameters. Loft sections give absolute height and two full widths.
+Reference earlier IDs only. `rim` explicitly targets both ends; a single
+surface can be selected by cap, `wall:outer`, `created_by`, `near_anchor`,
+`tag` or `{"axis":"z","range_m":[a,b]}` (axial midpoint). The graph allows
+eight nodes, depth six, four consumers per result and three mesh-building
+operations under current executor limits. Offline rebuild accepts the recipe
+alone or verifies the stored mesh, surface provenance and per-node costs
+against a fresh build. After editing, omit all four derived fields
+(`vertices_m`, `faces`, `surfaces`, `costs`) to regenerate them.
+
+#### Curved profiles, openings and turns
+
+In a `profile` or `extrude` feature, replace `outline` with `profile2d` to
+keep editable curves and openings. These `extrude` parameters cut a circular
+hole through a rectangular panel. The sketch lies 2 cm above the bottom:
+`depth_m` extends 3 cm along its normal and `reverse_m` extends 2 cm back.
+
+```json
+{
+  "axis": "z", "depth_m": 0.03, "reverse_m": 0.02,
+  "profile2d": {
+    "plane": "xy", "units": "m", "origin_m": [0,0,0.02],
+    "outer": {"start":[0,0],"segments":[
+      {"kind":"line","end":[0.6,0]}, {"kind":"line","end":[0.6,0.4]},
+      {"kind":"line","end":[0,0.4]}, {"kind":"line","end":[0,0]}
+    ]},
+    "holes": [{"start":[0.2,0.2],"segments":[
+      {"kind":"arc","via":[0.15,0.25],"end":[0.1,0.2]},
+      {"kind":"arc","via":[0.15,0.15],"end":[0.2,0.2]}
+    ]}]
+  }
+}
+```
+
+`origin_m` is in XYZ. Planes `xy`, `yz`, `zx` have normals `z`, `x`, `y`.
+Return explicitly to each ring's start. The outer ring runs counterclockwise;
+holes run clockwise, strictly inside, disjoint and not nested. Winding changes
+are recorded in `costs`. A `quadratic` segment takes `control`, a `cubic`
+takes `control1` and `control2`. Set `join` at the segment start to `corner`,
+`tangent` or `curvature`; `contacts` lists parameter values between 0 and 1
+that must survive sampling. `chord_m`, `turn_deg` and `max_depth` bound
+subdivision. Unattainable accuracy fails rather than dropping contacts.
+Use `hole:0`, `hole:1`, etc. as selectors. Surface `curves` carry ordered
+vertex references, normalized arclength `u` and `length_m` for this revision.
+
+For a vase, use `revolve` with two bottom-up meridians. The inner profile
+starts above the base and reaches the lip; the opening stays clear.
+
+```json
+{
+  "axis":"z", "segments":24, "center_m":[0.08,0.08],
+  "profile":[[0.06,0],[0.08,0.09],[0.025,0.17],[0.025,0.2]],
+  "inner_profile":[[0.055,0.01],[0.073,0.09],[0.018,0.17],[0.018,0.2]]
+}
+```
+
+For equally spaced levels use `radii` **instead of** `profile`; `depth_m`
+defaults to the part length along the axis. For a tube use `thickness_m`
+instead of `inner_profile` to subtract a constant radial thickness. Radii,
+thickness and depth can reference named dimensions or fractions. Interior
+steps can share a height but must not double back. Do not retrace a cap.
+`center_m` is in the two coordinates perpendicular to the axis. `angle_deg`
+sweeps counterclockwise from the positive first coordinate, default 360°.
+Partial turns have sealed `cut:start` and `cut:end` patches. To author an
+ellipse, choose `loft` or draw the section explicitly; a complete turn must
+fit its diameter on both axes.
+
+For a curved handle use `sweep`. The example below spans 0.5 × 0.02 × 0.1 m.
+Both end faces point down, centered at x = 0.02 and 0.48 m. Supply a linked
+profile or an inline `profile2d` in the moving frame's XY plane.
+
+```json
+{
+  "path": {
+    "nodes": [
+      {"point_m":[0.02,0.01,0],"tangent_m":[0,0,0.32]},
+      {"point_m":[0.48,0.01,0],"tangent_m":[0,0,-0.32]}
+    ],
+    "normal":[0,1,0]
+  },
+  "profile2d": {
+    "plane":"xy","units":"m",
+    "outer":{"start":[-0.01,-0.02],"segments":[
+      {"kind":"line","end":[0.01,-0.02]}, {"kind":"line","end":[0.01,0.02]},
+      {"kind":"line","end":[-0.01,0.02]}, {"kind":"line","end":[-0.01,-0.02]}
+    ]}
+  }
+}
+```
+
+`tangent_m` is a Hermite derivative. Omit it for smooth interpolation or set
+`join:"corner"` for a sharp turn. `normal` sets the initial local X direction.
+Set `direction:"reverse"` before choosing a `range_m` along the path. For
+`closed:true` omit the repeated endpoint. Parallel transport distributes the
+residual roll around the loop. The seam needs matching scale and orientation;
+a closed sweep with holes would give disconnected shells and is rejected.
+Use `chord_m`, `max_turn_deg`, `max_step_m` and `max_twist_deg_per_m` to
+limit sampling error, turning, spacing and twist rate. `twist_deg` adds a
+total roll. For a varying section use e.g. `sections` with keys
+`{"at":0.5,"scale":[1.2,0.8],"roll_deg":15,"transition":"smooth"}`.
+`at` is a fraction of path length. Wall `parameterization` gives stations
+`s_m`, normalized `v` and each ring's perimeter `u` (including its seam).
+
+`advanced_loft` takes an `axis` and increasing `sections` with `height_m`
+and `profile2d` normal to that axis. Keep the same holes in the same order.
+To override automatic matching, give each section `landmarks`: one list
+of corresponding `[u,v]` points per ring in metres after origin offsets,
+outer counterclockwise, holes clockwise. Use sampled corners or contacts.
+
+`bend` and `twist` take `angle_deg`, `taper` takes `scale:[x,y]`, and
+`curve_deform` takes an open `path`. All take a `body`, `axis`, optional
+transverse `center_m`, and optional axial `range_m`. `fixed` defaults to
+`both`; `start`, `end` and `none` release one or both end planes. Internal
+range boundaries stay fixed. Straight extrusions get `steps` intervals
+(default 8); other meshes use the authored samples. Assembly anchors must
+still touch the finished solid. Optional recipe `free_anchors_m` maps names
+to local XYZ points; transformed positions appear in the output node's
+`costs`. Surface normals follow the order of each patch's triangles.
 
 `assembly_geometry.json` stores the validated triangles in local meters,
 including the operation list for procedural parts. `parts.blend` lays out

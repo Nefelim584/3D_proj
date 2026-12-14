@@ -492,7 +492,19 @@ def test_resume_loads_the_saved_graph_and_skips_completed_nodes(tmp_path: Path) 
     session_id = next(iter(store.list_sessions()))
     saved = store.load_plan(session_id)
     assert saved is not None
+    # Freeze the committed set before resuming: the resumed run rewrites the
+    # saved plan, so reading statuses afterwards would compare against itself.
     done_before = [step.id for step in saved.steps if step.status.value == "completed"]
+    # Keyed by the exact work, not by the part: a finished geometry does not
+    # commit that part's material, so those two calls are independent.
+    committed_parts = {
+        ("geometry" if step.function == "assembly_part_geometry" else "material",
+         step.params.get("part"))
+        for step in saved.steps
+        if step.status.value == "completed" and step.function in {
+            "assembly_part_geometry", "assembly_part_material"
+        }
+    }
     assert done_before, "the interrupted run must have committed some nodes"
     latest = store.latest_checkpoint(session_id)
     assert latest is not None and latest["codes"]["identity"] == _code_hash()
@@ -504,18 +516,12 @@ def test_resume_loads_the_saved_graph_and_skips_completed_nodes(tmp_path: Path) 
     # The resume continues the same graph rather than starting a new one.
     assert resumed.session_id == session_id
     # Completed work is not redone: nothing already committed reaches the model again.
-    completed_parts = {
-        step.params.get("part")
-        for step in saved.steps
-        if step.id in set(done_before) and step.function in {
-            "assembly_part_geometry", "assembly_part_material"
-        }
-    }
     redone = {
-        call.split(":", 1)[1] for call in second_model.calls
+        tuple(call.split(":", 1)) for call in second_model.calls
         if call.startswith(("geometry:", "material:"))
     }
-    assert not (completed_parts & redone), f"{completed_parts & redone} was rebuilt after resume"
+    overlapping = committed_parts & redone
+    assert not overlapping, f"{overlapping} was rebuilt after resume"
 
 
 def test_resume_refuses_an_incompatible_code_identity(tmp_path: Path) -> None:

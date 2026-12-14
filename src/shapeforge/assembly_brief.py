@@ -168,8 +168,9 @@ def design_record(report: dict[str, Any], brief: DesignBrief) -> dict[str, Any]:
         features = []
         if key in geometries:
             geometry = geometries[key]
-            for index, op in enumerate(geometry.get("operations") or [{"op": "mesh"}]):
-                slot = "base" if index == 0 else "mirror" if op["op"] == "mirror" else "edge"
+            operations = geometry.get("recipe", {}).get("operations") or geometry.get("operations") or [{"op": "mesh"}]
+            for index, op in enumerate(operations):
+                slot = op.get("id") or ("base" if index == 0 else "mirror" if op["op"] == "mirror" else "edge")
                 features.append({"feature_id": f"{key}:{slot}", "operation": op["op"]})
         designs.append({"role_id": roles.get(key, key), "design_id": key, "features": features,
                         "material_id": f"{key}:surface" if key in materials else None})

@@ -198,7 +198,8 @@ def test_exhausted_placements_fail_the_composition_step() -> None:
     execution = _run(model)
 
     assert execution.metadata["failed_step"] == "Assembly Composition"
-    assert "composition of 'plaque' repeated the same rejected placement verbatim" in execution.metadata["error"]
+    assert "repeated the same rejected placement without changing its structure" in (
+        execution.metadata["error"])
     assert not any("composition" in value for value in execution.artifacts.values())
     assert execution.metadata["assembly_repair"]["replans"] == 0
 
@@ -713,7 +714,7 @@ def test_taper_must_reach_the_side_contact_not_only_the_profile_bounds():
 
 
 def test_redundant_radial_cap_points_preserve_the_solid_and_its_rebuild_recipe():
-    part = PLAN["parts"][1]
+    part = {**PLAN["parts"][1], "size_m": [.1, .1, .1]}
 
     def solid(profile):
         return _validate_geometry({
@@ -733,12 +734,12 @@ def test_dense_revolve_survives_geometry_validation_and_offline_rebuild() -> Non
     document = _document()
     dense = _validate_geometry({
         "part": "panel", "method": "procedural",
-        "base": {"op": "revolve", "axis": "z", "segments": 8, "profile": [[1, i / 127] for i in range(128)]},
+        "base": {"op": "revolve", "axis": "x", "segments": 8, "profile": [[1, i / 127] for i in range(128)]},
     }, PLAN["parts"][1])
     document["parts"][1]["geometry"] = dense
     scene = parse_scene_document(document)
     assert len(scene.parts["panel"].geometry["faces"]) == 2048
-    assert len({vertex[2] for vertex in scene.parts["panel"].geometry["vertices_m"]}) == 128
+    assert len({vertex[0] for vertex in scene.parts["panel"].geometry["vertices_m"]}) == 128
 
 
 def test_model_authored_mesh_can_exceed_legacy_limit_but_not_use_procedural_budget() -> None:
@@ -765,7 +766,7 @@ def test_triangle_limit_counts_repeated_instances_in_compose_and_rebuild() -> No
     plan = AssemblyDraft.model_validate(draft).to_plan()
     panel = _validate_geometry({
         "part": "panel", "method": "procedural",
-        "base": {"op": "revolve", "axis": "z", "segments": 32, "profile": [[1, i / 14] for i in range(15)]},
+        "base": {"op": "revolve", "axis": "x", "segments": 32, "profile": [[1, i / 14] for i in range(15)]},
     }, plan.parts[1].model_dump(mode="json"))
     meshes = {"base": GEOMETRIES["base"]["geometry"], "panel": panel}
     with pytest.raises(CompositionError, match="8652 triangles; limit is 8192"):

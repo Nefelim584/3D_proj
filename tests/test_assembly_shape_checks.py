@@ -278,16 +278,21 @@ def test_fit_record_is_checked_against_the_actual_mesh() -> None:
         parse_scene_document(tampered)
 
 
-def test_non_uniform_fit_is_recorded_when_it_distorts_a_circular_recipe() -> None:
+def test_non_uniform_fit_is_forbidden_for_new_turns_but_legacy_evidence_survives() -> None:
     part = {"id": "handle", "purpose": "round handle", "size_m": [0.06, 0.03, 0.5],
             "up": "+z", "front": "-y",
             "anchors": [{"id": "base", "position": [0.5, 0.5, 0.0], "normal": "-z"}]}
-    geometry = _validate_geometry(
-        {"part": "handle", "method": "procedural",
-         "base": {"op": "revolve", "axis": "z", "segments": 16, "profile": [[1, 0], [1, 1]]}},
-        part,
-    )
-    assert geometry["fit"]["distorts_section"] is True
+    base = {"op": "revolve", "axis": "z", "segments": 16, "profile": [[1, 0], [1, 1]]}
+    with pytest.raises(ValueError, match="ellipse"):
+        _validate_geometry({"part": "handle", "method": "procedural", "base": base}, part)
+
+    # Recreate an already saved v1 record independently of the new authoring validator.
+    unit, faces = build_part_operations([base])
+    geometry = {"method": "procedural", "operations": [base],
+                "vertices_m": [[x * .06, y * .03, z * .5] for x, y, z in unit],
+                "faces": [list(face) for face in faces],
+                "fit": {"mode": "per_axis", "scale": part["size_m"], "authored_extent": [1., 1., 1.],
+                        "distorts_section": True}}
     document = build_scene_document(
         "handle", {"name": "handle", "size_m": [0.06, 0.03, 0.5], "root": "h", "parts": [part],
                    "instances": [{"id": "h", "part": "handle"}], "joints": []},

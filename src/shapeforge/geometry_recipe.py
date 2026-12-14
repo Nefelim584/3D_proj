@@ -1,0 +1,1038 @@
+"""Version 2 assembly recipes. Resolve the entire graph before running a mesh kernel."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from typing import Annotated, Any, Literal, cast
+
+from pydantic import Field, SerializeAsAny, ValidationError, model_validator
+
+from . import part_operations as kernels
+from .assembly import Identifier
+from .assembly_budget import DIRECT_LIMIT, procedural_limit, recipe_caps, revolve_profile_limit
+from .assembly_limits import MAX_PART_LENGTH_M
+from .deformations import (
+    Bend,
+    CurveDeform,
+    Influence,
+    Taper,
+    Twist,
+    deformation_path,
+    extrusion_levels,
+    prepare_warp,
+    refine_extrusion,
+)
+from .geometry import Vec3
+from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
+from .path3d import PathFrames, cross, sub
+from .profile2d import Profile2D, SampledProfile, sample_profile
+from .quality_profile import active_profile
+from .recipe_types import RecipeModel
+from .section_mesh import AdvancedLoft, Grid, SectionPlan, Sweep, build_sections, check_strip, plan_loft, plan_sweep
+from .turned_profile import TurnPlan, execute_turn, plan_turn
+
+Axis = Literal["x", "y", "z"]
+Kind = Literal["curve", "profile", "surface", "body", "instances", "mask"]
+Coord = Annotated[float, Field(ge=-MAX_PART_LENGTH_M, le=MAX_PART_LENGTH_M, allow_inf_nan=False)]
+Positive = Annotated[float, Field(gt=0, le=MAX_PART_LENGTH_M, allow_inf_nan=False)]
+Pair = Annotated[list[Coord], Field(min_length=2, max_length=2)]
+Triple = Annotated[list[Coord], Field(min_length=3, max_length=3)]
+Outline = Annotated[list[Pair], Field(min_length=3, max_length=64)]
+MAX_NODES = 8
+MAX_FANOUT = 4
+MAX_DEPTH = 6
+
+
+class Fraction(RecipeModel):
+    fraction: float = Field(gt=0, le=1)
+    of: Axis
+
+
+class Parameter(RecipeModel):
+    parameter: Identifier
+
+
+Length = Positive | Fraction | Parameter
+
+
+class Profile(RecipeModel):
+    outline: Outline | None = None
+    profile2d: Profile2D | None = None
+
+    @model_validator(mode="after")
+    def _one_contour(self) -> Profile:
+        if (self.outline is None) == (self.profile2d is None):
+            raise ValueError("supply exactly one of outline or profile2d")
+        return self
+
+
+class Extrude(RecipeModel):
+    axis: Axis
+    depth_m: Length
+    reverse_m: Length | None = None
+    outline: Outline | None = None
+    profile2d: Profile2D | None = None
+
+
+class CurveExtrude(RecipeModel):
+    axis: Axis
+    depth_m: Length
+    start: Pair
+    curves: list[Annotated[list[Pair], Field(min_length=3, max_length=3)]] = Field(min_length=2, max_length=16)
+    steps: int = Field(ge=2, le=12)
+
+
+class Rings(RecipeModel):
+    axis: Axis
+    segments: Literal[8, 12, 16, 24, 32, 48, 64]
+
+
+Radius = Annotated[float, Field(ge=0, le=MAX_PART_LENGTH_M)] | Fraction | Parameter
+MeridianPoint = Annotated[list[Coord | Fraction | Parameter], Field(min_length=2, max_length=2)]
+Meridian = Annotated[list[MeridianPoint], Field(min_length=2, max_length=128)]
+
+
+class Revolve(Rings):
+    # Pairs are [radius, absolute height]. Compact radii span the requested depth.
+    profile: Meridian | None = None
+    radii: list[Radius] | None = Field(default=None, min_length=2, max_length=128)
+    depth_m: Length | None = None
+    center_m: Pair | None = None
+    angle_deg: float | None = Field(default=None, gt=0, le=360)
+    inner_profile: Meridian | None = None
+    thickness_m: Length | None = None
+
+    @model_validator(mode="after")
+    def _meridians(self) -> Revolve:
+        if (self.profile is None) == (self.radii is None):
+            raise ValueError("supply exactly one of profile or radii")
+        if self.profile is not None and self.depth_m is not None:
+            raise ValueError("profile heights are absolute; depth_m is only for radii")
+        if self.thickness_m is not None and self.inner_profile is not None:
+            raise ValueError("thickness_m and inner_profile are mutually exclusive")
+        return self
+
+
+class Wave(RecipeModel):
+    count: int = Field(ge=2, le=16)
+    amount: float = Field(gt=0, le=0.2)
+
+
+class Loft(Rings):
+    sections: list[Triple] = Field(min_length=2, max_length=32)
+    power: float = Field(ge=2, le=8)
+    wave: Wave | None = None
+
+
+class Direct(RecipeModel):
+    vertices_m: list[Triple] = Field(min_length=4, max_length=DIRECT_LIMIT[0])
+    faces: list[Annotated[list[Annotated[int, Field(ge=0)]], Field(min_length=3, max_length=3)]] = Field(
+        min_length=4, max_length=DIRECT_LIMIT[1],
+    )
+
+
+class Mirror(RecipeModel):
+    axis: Axis
+
+
+class Bevel(RecipeModel):
+    amount_m: Length
+
+
+class Round(Bevel):
+    steps: int = Field(ge=2, le=8)
+
+
+class Tag(RecipeModel):
+    tag: Identifier
+
+
+class Creator(RecipeModel):
+    created_by: Identifier
+
+
+class Contact(RecipeModel):
+    near_anchor: Identifier
+
+
+class Band(RecipeModel):
+    axis: Axis
+    range_m: Pair
+
+
+class Region(RecipeModel):
+    region: Identifier
+
+
+Patch = Annotated[str, Field(pattern=r"^(?:hole|step):[0-9]{1,3}$")]
+Selector = (Literal["cap:start", "cap:end", "wall:outer", "wall:inner", "cut:start", "cut:end", "floor", "rim"]
+            | Patch | Creator | Contact | Band | Tag)
+
+
+class Feature(RecipeModel):
+    id: Identifier
+    op: Identifier
+    inputs: dict[Identifier, Identifier] = Field(max_length=2)
+    result: Kind
+
+
+class Operation(Feature):
+    params: SerializeAsAny[RecipeModel]
+    selector: Selector | Region | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _parameters(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        name = data.get("op")
+        spec = REGISTRY.get(name) if isinstance(name, str) else None
+        if spec is None:
+            raise ValueError(f"{data.get('id')}.op: unknown operation {name!r}")
+        try:
+            params = spec.params.model_validate(data.get("params"))
+        except ValidationError as exc:
+            raise ValueError(f"{data.get('id')}.params.{_diagnostic(exc)}") from None
+        return {**data, "params": params}
+
+
+class GeometryRecipe(RecipeModel):
+    version: Literal[2]
+    basis: Literal["xyz", "yzx", "zxy"]  # local axes in part coordinates, right handed
+    transform: Literal["identity", "translate_to_origin"]
+    parameters: dict[Identifier, Positive | Fraction] = Field(default_factory=dict, max_length=16)
+    inputs: dict[Identifier, Profile] = Field(default_factory=dict, max_length=4)
+    free_anchors_m: dict[Identifier, Triple] | None = Field(default=None, max_length=16)
+    regions: dict[Identifier, Selector] = Field(default_factory=dict, max_length=8)
+    operations: list[Operation] = Field(min_length=1, max_length=MAX_NODES)
+    output: Identifier
+
+
+class FeaturePlan(RecipeModel):
+    part: Identifier
+    method: Literal["features"]
+    operations: list[Feature] = Field(min_length=1, max_length=MAX_NODES)
+    output: Identifier
+
+
+@dataclass(frozen=True)
+class Surface:
+    creator: str
+    tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Shape:
+    """Symbolic topology; no triangle buffers in the compile pass."""
+
+    vertices: int
+    triangles: int
+    axis: str = "z"
+    low: float = 0
+    high: float = 0
+    surfaces: dict[str, Surface] = field(default_factory=dict)
+    extrusion: str | None = None
+    edges: dict[str, tuple[float, int]] = field(default_factory=dict)
+    selection: tuple[str, ...] = ()
+    limit_kind: str = "extrude"
+    sampled: SampledProfile | None = None
+    turn: TurnPlan | None = None
+    centers: dict[str, float] = field(default_factory=dict)
+    outline: Points | None = None
+    sections: SectionPlan | None = None
+    deformation: PathFrames | None = None
+    levels: tuple[float, ...] = ()
+    modified: bool = False
+
+
+@dataclass(frozen=True)
+class Instruction:
+    node: Operation
+    params: dict[str, Any]
+    shape: Shape
+
+
+@dataclass(frozen=True)
+class Mesh:
+    vertices: list[tuple[float, float, float]]
+    faces: list[tuple[int, int, int]]
+    labels: list[str] = field(default_factory=list)
+    curves: dict[str, list[int]] = field(default_factory=dict)
+    grid: Grid | None = None
+    markers: dict[str, Vec3] = field(default_factory=dict)
+
+
+Points = tuple[tuple[float, float], ...]
+Value = Mesh | Points | tuple[str, ...] | SampledProfile
+Estimate = Callable[[Operation, dict[str, Any], Shape | None, tuple[str, ...]], Shape]
+Execute = Callable[[Instruction, dict[str, Value]], Value]
+
+
+@dataclass(frozen=True)
+class Spec:
+    params: type[RecipeModel]
+    inputs: dict[str, Kind]
+    result: Kind
+    estimate: Estimate
+    execute: Execute
+    postcondition: Callable[[Instruction, Value], None]
+    example: dict[str, Any]
+    version: int = 1
+    passes: tuple[str, ...] = ("build_primary",)
+    optional: str | None = None
+    selector: bool = False
+
+
+def _diagnostic(error: ValidationError) -> str:
+    issue = error.errors(include_url=False, include_input=False)[0]
+    return f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}"
+
+
+def _solid(node: Operation, count: int, axis: str, low: float, high: float, *,
+           start: bool = True, end: bool = True, extrusion: str | None = None) -> Shape:
+    surfaces = {"wall:outer": Surface(node.id)}
+    if start:
+        surfaces["cap:start"] = Surface(node.id)
+    if end:
+        surfaces["cap:end"] = Surface(node.id)
+    return Shape(count, 2 * count - 4, axis, low, high, surfaces, extrusion, limit_kind=node.op)
+
+
+def _profile_shape(profile: Profile | Extrude) -> Shape:
+    if profile.profile2d is not None:
+        sampled = sample_profile(profile.profile2d, max_points=recipe_caps().max_curve_points)
+        return Shape(sum(map(len, sampled.rings)), 0, sampled.axis, sampled=sampled)
+    if profile.outline is None:
+        raise ValueError("outline: missing contour")
+    if len(profile.outline) > recipe_caps().max_outline_points:
+        raise ValueError("outline: point budget exceeded")
+    return Shape(len(profile.outline), 0, outline=tuple((u, v) for u, v in profile.outline))
+
+
+def _profile(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    assert isinstance(node.params, Profile)
+    return _profile_shape(node.params)
+
+
+def _extrusion(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    if node.op == "curve_extrude":
+        count = len(p["curves"]) * p["steps"]
+        caps = recipe_caps()
+        if (count > caps.max_curve_points or len(p["curves"]) > caps.max_curve_segments
+                or p["steps"] > caps.max_curve_steps):
+            raise ValueError("curves * steps exceeds sample budget")
+        if p["curves"][-1][-1] != p["start"]:
+            raise ValueError("curves must close at start")
+        return _solid(node, 2 * count, p["axis"], 0, p["depth_m"], extrusion=node.id)
+
+    assert isinstance(node.params, Extrude)
+    if sum((source is not None, node.params.outline is not None, node.params.profile2d is not None)) != 1:
+        raise ValueError("outline: supply exactly one of profile input, inline outline or profile2d")
+    contour = source or _profile_shape(node.params)
+    sample = contour.sampled
+    if sample and sample.axis != p["axis"]:
+        raise ValueError(f"axis must be normal to profile2d plane (expected {sample.axis})")
+    origin = sample.offset_m if sample else 0.0
+    shape = _solid(node, 2 * contour.vertices, p["axis"], origin - p.get("reverse_m", 0.0),
+                   origin + p["depth_m"], extrusion=node.id)
+    if not sample:
+        return shape
+    holes = len(sample.rings) - 1
+    surfaces = {**shape.surfaces, **{f"hole:{i}": Surface(node.id) for i in range(holes)}}
+    # Each through-hole reduces Euler characteristic by two.
+    return replace(shape, triangles=shape.triangles + 4 * holes, surfaces=surfaces, sampled=sample)
+
+
+def _rings(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    segments = p["segments"]
+    if segments not in recipe_caps().segments:
+        raise ValueError("segments outside active profile")
+    if node.op == "revolve":
+        rows = p["profile"]
+        if len(rows) > revolve_profile_limit(segments):
+            raise ValueError("budget exceeded for profile at this segment count")
+        heights = [row[1] for row in rows]
+        if heights[-1] <= heights[0]:
+            raise ValueError("profile: zero height or reversed span")
+        # Retain the F10 lathe's exact vertex ordering for cached, simple meridians.
+        if (set(p) - {"axis", "profile", "segments"}
+                or any(a == b for a, b in zip(heights, heights[1:]))):
+            inner = p.get("inner_profile")
+            if "thickness_m" in p:
+                inner = [[r - p["thickness_m"], z] for r, z in rows]
+                if any(r <= 0 for r, _ in inner):
+                    raise ValueError("thickness_m must leave a positive inner radius at every level")
+            if inner and len(inner) > recipe_caps().max_curve_points:
+                raise ValueError("inner_profile exceeds sample budget")
+            turn = plan_turn(rows, axis=p["axis"], segments=segments, center_m=p.get("center_m"),
+                             angle_deg=p.get("angle_deg", 360.0), inner_profile=inner)
+            return Shape(turn.vertices, turn.triangles, p["axis"], turn.low, turn.high,
+                         {name: Surface(node.id) for name in turn.surfaces}, limit_kind="revolve",
+                         turn=turn, centers=turn.centers)
+        if any(r < 0 for r, _ in rows) or any(r == 0 for r, _ in rows[1:-1]) or not any(r for r, _ in rows):
+            raise ValueError("profile radius must be positive except at a tip")
+        start, end = rows[0][0] > 0, rows[-1][0] > 0
+    else:
+        rows = p["sections"]
+        if len(rows) > recipe_caps().max_loft_sections:
+            raise ValueError("sections: loft budget exceeded")
+        heights = [row[0] for row in rows]
+        if any(min(w, d) <= 0 for _, w, d in rows):
+            raise ValueError("sections need positive widths and depths")
+        if p.get("wave", {}).get("count", 0) > segments // 4:
+            raise ValueError("wave.count exceeds segments / 4")
+        start = end = True
+    if any(a >= b for a, b in zip(heights, heights[1:])):
+        raise ValueError("profile/sections heights must strictly increase")
+    count = (len(rows) - int(not start) - int(not end)) * segments + 2
+    return _solid(node, count, p["axis"], heights[0], heights[-1], start=start, end=end)
+
+
+def _sections(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    params = node.params
+    if isinstance(params, Sweep):
+        if (source is None) == (params.profile2d is None):
+            raise ValueError("supply exactly one profile input or inline profile2d")
+        sample = source.sampled if source else None
+        if params.profile2d is not None:
+            sample = sample_profile(params.profile2d, max_points=recipe_caps().max_curve_points)
+        if sample:
+            if sample.axis != "z" or sample.offset_m != 0:
+                raise ValueError("sweep profiles use the frame's xy plane at z=0")
+            loops = sample.rings
+        else:
+            assert source and source.outline
+            loops = (kernels.metric_outline({"outline": source.outline}),)
+        plan = plan_sweep(params, loops)
+        axis, low, high = "z", 0.0, plan.grid.distances[-1]
+    else:
+        assert isinstance(params, AdvancedLoft)
+        plan = plan_loft(params)
+        axis, low, high = params.axis, params.sections[0].height_m, params.sections[-1].height_m
+    grid = plan.grid
+    names = grid.walls if grid.closed else (*grid.walls, "cap:start", "cap:end")
+    return Shape(grid.vertices, grid.triangles, axis, low, high, {name: Surface(node.id) for name in names},
+                 sections=plan, limit_kind=node.op)
+
+
+def _deformation(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    params = node.params
+    assert source and isinstance(params, Influence)
+    path = deformation_path(params)
+    levels: tuple[float, ...] = ()
+    vertices, triangles = source.vertices, source.triangles
+    if source.extrusion and not source.edges and params.axis == source.axis:
+        levels = extrusion_levels(params, source.low, source.high, path)
+        vertices = source.vertices // 2 * len(levels)
+        triangles += 2 * (vertices - source.vertices)
+    return replace(source, vertices=vertices, triangles=triangles, extrusion=None,
+                   deformation=path, levels=levels, modified=True, limit_kind=node.op)
+
+
+def _direct(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    vertices = p["vertices_m"]
+    if any(max(face) >= len(vertices) for face in p["faces"]):
+        raise ValueError("faces: index outside vertices_m")
+    z = [v[2] for v in vertices]
+    return Shape(len(vertices), len(p["faces"]), low=min(z), high=max(z),
+                 surfaces={"wall:outer": Surface(node.id)}, limit_kind="mesh")
+
+
+def _modify(node: Operation, p: dict[str, Any], source: Shape | None, selected: tuple[str, ...]) -> Shape:
+    assert source is not None
+    if node.op == "select":
+        return Shape(0, 0, selection=selected)
+    surfaces = source.surfaces.copy()
+    if node.op == "tag":
+        for name in selected:
+            surface = surfaces[name]
+            surfaces[name] = replace(surface, tags=(*surface.tags, p["tag"]))
+        return replace(source, surfaces=surfaces)
+    if node.op == "mirror":
+        if source.axis == p["axis"]:
+            surfaces = {_flip(name): surface for name, surface in surfaces.items()}
+            return replace(source, extrusion=None, surfaces=surfaces,
+                           centers={_flip(k): source.low + source.high - v for k, v in source.centers.items()},
+                           edges={_flip(name): edge for name, edge in source.edges.items()})
+        return replace(source, extrusion=None)
+    if not source.extrusion:
+        raise ValueError("inputs.body: edge treatment needs an unmirrored extrusion")
+    if source.sampled and len(source.sampled.rings) > 1:
+        raise ValueError("inputs.body: edge treatment needs a single convex perimeter without holes")
+    edges = source.edges.copy()
+    for name in selected:
+        if not name.startswith("cap:") or name in edges:
+            raise ValueError(f"selector: {name} is not an untreated cap rim")
+        edges[name] = (p["amount_m"], p.get("steps", 1))
+        surfaces[name.replace("cap:", "rim:")] = Surface(node.id)
+    if sum(amount for amount, _ in edges.values()) >= source.high - source.low:
+        raise ValueError("amount_m: edge treatments consume the entire depth")
+    points = source.vertices // (2 + sum(steps for _, steps in source.edges.values()))
+    count = points * (2 + sum(steps for _, steps in edges.values()))
+    return replace(source, vertices=count, triangles=2 * count - 4, surfaces=surfaces, edges=edges)
+
+
+def _flip(name: str) -> str:
+    kind, _, side = name.rpartition(":")
+    if side not in ("start", "end") or kind.startswith("cut"):
+        return name
+    return f"{kind}:{'end' if side == 'start' else 'start'}"
+
+
+def _make_profile(inst: Instruction, values: dict[str, Value]) -> Value:
+    return inst.shape.sampled or kernels.metric_outline(inst.params)
+
+
+def _sweep(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    shape = inst.shape
+    assert shape.extrusion is not None
+    points = values[shape.extrusion + ":outline"]
+    assert isinstance(points, tuple)
+    vertices, faces = kernels.metric_extrude(cast(Points, points), shape.axis, shape.high - shape.low,
+                                             shape.edges.get("cap:start"), shape.edges.get("cap:end"))
+    if shape.sampled and len(vertices) != shape.vertices:
+        raise ValueError("edge treatment would remove a profile contact or corner")
+    if shape.low:
+        shift = [0.0] * 3
+        shift["xyz".index(shape.axis)] = shape.low
+        vertices = [(x + shift[0], y + shift[1], z + shift[2]) for x, y, z in vertices]
+    curves = {}
+    if shape.sampled or shape.low:
+        width = len(points)
+        for side, base in (("start", 0), ("end", len(vertices) - width)):
+            curves[f"wall:outer:{side}"] = [*range(base, base + width), base]
+    return Mesh(vertices, faces, curves=curves)
+
+
+def _make_extrusion(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    ref = inst.node.inputs.get("profile")
+    shape = inst.shape
+    if shape.sampled:
+        values[inst.node.id + ":outline"] = shape.sampled.rings[0]
+        return Mesh(*kernels.metric_extrude_rings(shape.sampled.rings, shape.axis, shape.low, shape.high))
+    values[inst.node.id + ":outline"] = values[ref] if ref else kernels.metric_outline(
+        {key: value for key, value in inst.params.items() if key not in ("axis", "depth_m", "reverse_m")}
+    )
+    return _sweep(inst, values)
+
+
+def _make_rings(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    p = inst.params
+    if inst.shape.turn:
+        return Mesh(*execute_turn(inst.shape.turn))
+    if inst.node.op == "revolve":
+        return Mesh(*kernels.metric_revolve(p["profile"], p["axis"], p["segments"]))
+    return Mesh(*kernels.metric_loft(p))
+
+
+def _make_direct(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    p = inst.params
+    return Mesh([(x, y, z) for x, y, z in p["vertices_m"]], [(a, b, c) for a, b, c in p["faces"]])
+
+
+def _reflect(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    body = values[inst.node.inputs["body"]]
+    assert isinstance(body, Mesh)
+    axis = "xyz".index(inst.params["axis"])
+    coords = [point[axis] for point in body.vertices]
+    span = min(coords) + max(coords)
+    reflected = []
+    for point in body.vertices:
+        x, y, z = [span - v if i == axis else v for i, v in enumerate(point)]
+        reflected.append((x, y, z))
+    labels, curves = body.labels, body.curves
+    if inst.shape.axis == inst.params["axis"]:
+        labels = [_flip(name) for name in labels]
+        curves = {_flip(name): path for name, path in curves.items()}
+    markers = {}
+    for key, point in body.markers.items():
+        xyz = list(point)
+        xyz[axis] = span - xyz[axis]
+        markers[key] = (xyz[0], xyz[1], xyz[2])
+    return Mesh(reflected, [(a, c, b) for a, b, c in body.faces], labels, curves, body.grid, markers)
+
+
+def _build_sections(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    plan = inst.shape.sections
+    assert plan
+    return Mesh(*build_sections(plan), grid=plan.grid)
+
+
+def _deform(inst: Instruction, values: dict[str, Value]) -> Mesh:
+    body = values[inst.node.inputs["body"]]
+    params = inst.node.params
+    assert isinstance(body, Mesh) and isinstance(params, Influence)
+    shape = inst.shape
+    warp = prepare_warp(params, body.vertices, shape.deformation)
+    vertices, faces, labels, curves, grid = body.vertices, body.faces, body.labels, body.curves, body.grid
+    if shape.levels:
+        widths = tuple(map(len, shape.sampled.rings)) if shape.sampled else (len(vertices)//2,)
+        grid = Grid(widths, tuple(z - shape.low for z in shape.levels))
+        axis = "xyz".index(params.axis)
+        vertices, faces, labels, curves = refine_extrusion(vertices, faces, grid, axis, shape.levels)
+    elif not labels:
+        labels = _face_labels(body, shape)
+    moved = [warp.apply(p) for p in vertices]
+    if all(math.dist(a, b) <= 1e-12 for a, b in zip(vertices, moved)):
+        raise ValueError("range_m contains no movable samples; add sections inside the influence region")
+    if grid:
+        grid = _updated_grid(grid, moved)
+    return Mesh(moved, faces, labels, curves, grid, {k: warp.apply(v) for k, v in body.markers.items()})
+
+
+def _updated_grid(grid: Grid, vertices: list[Vec3]) -> Grid:
+    width = grid.widths[0]
+    centers = []
+    for k in range(grid.count):
+        loop = vertices[k * grid.stride:k * grid.stride + width]
+        centers.append(tuple(math.fsum(axis)/width for axis in zip(*loop)))
+    check_strip(grid, vertices)
+    if grid.closed:
+        centers.append(centers[0])
+    distances = [0.0]
+    for a, b in zip(centers, centers[1:]):
+        if (span := math.dist(a, b)) <= 1e-10:
+            raise ValueError(f"degenerate path ring at {a} m")
+        distances.append(distances[-1] + span)
+    return replace(grid, distances=tuple(distances))
+
+
+def _check_mesh(inst: Instruction, value: Value) -> None:
+    assert isinstance(value, Mesh)
+    if not value.faces or len(value.vertices) > inst.shape.vertices or len(value.faces) > inst.shape.triangles:
+        raise ValueError("result: mesh outside estimated cost")
+
+
+def _check_selection(inst: Instruction, value: Value) -> None:
+    if not isinstance(value, SampledProfile) and (not isinstance(value, tuple) or not value):
+        raise ValueError("result: empty selection or profile")
+
+
+_SQUARE = [[0, 0], [1, 0], [1, 1], [0, 1]]
+_BODY: dict[str, Kind] = {"body": "body"}
+_EDGE: dict[str, Kind] = {"body": "body", "mask": "mask"}
+REGISTRY = {
+    "profile": Spec(Profile, {}, "profile", _profile, _make_profile, _check_selection, {"outline": _SQUARE}),
+    "extrude": Spec(Extrude, {"profile": "profile"}, "body", _extrusion, _make_extrusion, _check_mesh,
+                    {"axis": "z", "depth_m": 1, "outline": _SQUARE}, optional="profile"),
+    "curve_extrude": Spec(CurveExtrude, {}, "body", _extrusion, _make_extrusion, _check_mesh, {
+        "axis": "z", "depth_m": 1, "start": [0, 0.5], "steps": 4,
+        "curves": [[[0, 0], [1, 0], [1, 0.5]], [[1, 1], [0, 1], [0, 0.5]]],
+    }),
+    "revolve": Spec(Revolve, {}, "body", _rings, _make_rings, _check_mesh,
+                    {"axis": "z", "segments": 16, "radii": [0.5, 0.5]}),
+    "loft": Spec(Loft, {}, "body", _rings, _make_rings, _check_mesh,
+                 {"axis": "z", "segments": 16, "power": 2, "sections": [[0, 1, 1], [1, 1, 1]]}),
+    "sweep": Spec(Sweep, {"profile": "profile"}, "body", _sections, _build_sections, _check_mesh, {
+        "path": {"nodes": [{"point_m": [0.5, 0.5, 0]}, {"point_m": [0.5, 0.5, 1]}], "normal": [1, 0, 0]},
+        "profile2d": {"plane": "xy", "units": "m", "outer": {"start": [-.5, -.5], "segments": [
+            {"kind": "line", "end": p} for p in ([.5, -.5], [.5, .5], [-.5, .5], [-.5, -.5])
+        ]}},
+    }, optional="profile"),
+    "advanced_loft": Spec(AdvancedLoft, {}, "body", _sections, _build_sections, _check_mesh, {
+        "axis": "z", "sections": [
+            {"height_m": h, "profile2d": {"plane": "xy", "units": "m", "outer": {
+                "start": _SQUARE[0], "segments": [{"kind": "line", "end": p} for p in [*_SQUARE[1:], _SQUARE[0]]],
+            }}} for h in (0, 1)
+        ],
+    }),
+    "bend": Spec(Bend, _BODY, "body", _deformation, _deform, _check_mesh, {"axis": "z", "angle_deg": 15}),
+    "twist": Spec(Twist, _BODY, "body", _deformation, _deform, _check_mesh, {"axis": "z", "angle_deg": 30}),
+    "taper": Spec(Taper, _BODY, "body", _deformation, _deform, _check_mesh, {"axis": "z", "scale": [.6, .8]}),
+    "curve_deform": Spec(CurveDeform, _BODY, "body", _deformation, _deform, _check_mesh, {
+        "axis": "z", "path": {"nodes": [{"point_m": [.5, .5, 0]}, {"point_m": [.55, .5, 1]}],
+                               "normal": [1, 0, 0]},
+    }),
+    "mesh": Spec(Direct, {}, "body", _direct, _make_direct, _check_mesh, {
+        "vertices_m": [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
+        "faces": [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+    }),
+    "select": Spec(RecipeModel, _BODY, "mask", _modify, lambda i, _: i.shape.selection, _check_selection, {},
+                   selector=True),
+    "tag": Spec(Tag, _EDGE, "body", _modify, lambda i, v: v[i.node.inputs["body"]], _check_mesh,
+                {"tag": "top"}, optional="mask", selector=True),
+    "bevel": Spec(Bevel, _EDGE, "body", _modify, _sweep, _check_mesh, {"amount_m": 0.02},
+                  optional="mask", selector=True),
+    "round": Spec(Round, _EDGE, "body", _modify, _sweep, _check_mesh, {"amount_m": 0.02, "steps": 3},
+                  optional="mask", selector=True),
+    "mirror": Spec(Mirror, _BODY, "body", _modify, _reflect, _check_mesh, {"axis": "x"}),
+}
+
+
+def available_operations(stage: str, inputs: Mapping[str, Kind]) -> dict[str, Spec]:
+    """The same port constraints govern fragment decoding and offline compilation."""
+    return {
+        name: spec for name, spec in REGISTRY.items()
+        if stage in spec.passes
+        and all(spec.inputs.get(slot) == kind for slot, kind in inputs.items())
+        and all(slot in inputs or slot == spec.optional for slot in spec.inputs)
+    }
+
+
+def check_graph(operations: list[Feature] | list[Operation], output: str,
+                inputs: Mapping[str, Profile] | None = None) -> None:
+    kinds: dict[str, Kind] = {name: "profile" for name in inputs or {}}
+    depths = dict.fromkeys(kinds, 0)
+    uses: Counter[str] = Counter()
+    masks: dict[str, str] = {}
+    extrusions: set[str] = set()
+    builds = 0
+    for node in operations:
+        if node.id in kinds:
+            raise ValueError(f"{node.id}.id: duplicate identifier")
+        ports = {}
+        for slot, ref in node.inputs.items():
+            if ref not in kinds:
+                raise ValueError(f"{node.id}.inputs.{slot}: unknown, forward or cyclic reference {ref!r}")
+            uses[ref] += 1
+            if uses[ref] > MAX_FANOUT:
+                raise ValueError(f"{node.id}.inputs.{slot}: fan-out exceeds {MAX_FANOUT} for {ref}")
+            ports[slot] = kinds[ref]
+        spec = available_operations("build_primary", ports).get(node.op)
+        if spec is None:
+            raise ValueError(f"{node.id}.inputs: incompatible ports {ports} for {node.op}")
+        if node.result != spec.result:
+            raise ValueError(f"{node.id}.result: {node.op} returns {spec.result}, not {node.result}")
+        if node.op in ("bevel", "round") and node.inputs["body"] not in extrusions:
+            raise ValueError(f"{node.id}.inputs.body: edge treatment needs an unmirrored extrusion")
+        if node.op in ("extrude", "curve_extrude") or (
+            node.op in ("tag", "bevel", "round") and node.inputs.get("body") in extrusions
+        ):
+            extrusions.add(node.id)
+        if node.result == "mask":
+            masks[node.id] = node.inputs["body"]
+        if "mask" in node.inputs and masks[node.inputs["mask"]] != node.inputs["body"]:
+            raise ValueError(f"{node.id}.inputs.mask: selection belongs to a different body revision")
+        depth = 1 + max((depths[ref] for ref in node.inputs.values()), default=0)
+        if depth > MAX_DEPTH:
+            raise ValueError(f"{node.id}.inputs: graph depth exceeds {MAX_DEPTH}")
+        depths[node.id] = depth
+        kinds[node.id] = spec.result
+        # F03 still caps mesh-producing calls. Selectors, profiles and tags
+        # are bounded separately and cannot increase the executor ceiling.
+        builds += spec.result == "body" and node.op != "tag"
+        if builds > recipe_caps().max_operations:
+            raise ValueError(f"{node.id}.op: mesh operation budget exceeded")
+    if kinds.get(output) != "body":
+        raise ValueError(f"output: expected a body, got {output!r}")
+    for name in kinds:
+        if not uses[name] and name != output:
+            raise ValueError(f"{name}.id: unreachable from output {output}")
+
+
+def _select(selector: Selector, shape: Shape, part: dict[str, Any], basis: str) -> tuple[str, ...]:
+    surfaces = shape.surfaces
+    if isinstance(selector, Creator):
+        names = [name for name, surface in surfaces.items() if surface.creator == selector.created_by]
+    elif isinstance(selector, Tag):
+        names = [name for name, surface in surfaces.items() if selector.tag in surface.tags]
+    elif isinstance(selector, Contact):
+        anchor = next((a for a in part["anchors"] if a["id"] == selector.near_anchor), None)
+        if anchor is None:
+            raise ValueError(f"selector.near_anchor: unknown anchor {selector.near_anchor}")
+        normal = anchor["normal"]
+        axial = basis["xyz".index(shape.axis)] == normal[1]
+        cap = "cap:start" if normal[0] == "-" else "cap:end"
+        names = [cap if axial and shape.limit_kind != "mesh" else "wall:outer"]
+    elif isinstance(selector, Band):
+        if selector.axis != shape.axis:
+            raise ValueError(f"selector.axis: only the sweep axis {shape.axis} defines axial bands")
+        low, high = selector.range_m
+        if low > high:
+            raise ValueError("selector.range_m: reversed interval")
+        # A band selects complete semantic patches by their axial midpoint.
+        start = shape.edges.get("cap:start", (0.0, 0))[0]
+        end = shape.edges.get("cap:end", (0.0, 0))[0]
+        centers = {"cap:start": shape.low, "cap:end": shape.high,
+                   "rim:start": shape.low + start / 2, "rim:end": shape.high - end / 2,
+                   "wall:outer": (shape.low + start + shape.high - end) / 2}
+        centers.update(shape.centers)
+        middle = (shape.low + shape.high) / 2
+        names = [name for name in surfaces if low <= centers.get(name, middle) <= high]
+    elif selector == "rim":
+        # Explicit plural: both cap perimeters. All other references are singular.
+        names = ["cap:start", "cap:end"]
+    else:
+        names = [selector]
+    if not names or any(name not in surfaces for name in names):
+        raise ValueError(f"selector: empty selection {selector}")
+    if len(names) != 1 and selector != "rim":
+        raise ValueError(f"selector: ambiguous selection {names}")
+    return tuple(names)
+
+
+def _resolve(node: Operation, recipe: GeometryRecipe, part: dict[str, Any]) -> dict[str, Any]:
+    def dimension(value: float | Fraction | Parameter, name: str) -> float:
+        if isinstance(value, Parameter):
+            if value.parameter not in recipe.parameters:
+                raise ValueError(f"{name}.parameter: unknown {value.parameter}")
+            value = recipe.parameters[value.parameter]
+        if isinstance(value, Fraction):
+            return value.fraction * part["size_m"]["xyz".index(value.of)]
+        return value
+
+    raw = node.params
+    params = raw.model_dump(mode="json", exclude_none=True, exclude={"profile2d", "profile", "inner_profile"})
+    for name in ("depth_m", "reverse_m", "amount_m", "thickness_m"):
+        if name in params:
+            params[name] = dimension(getattr(raw, name), name)
+    if isinstance(raw, Revolve):
+        if raw.radii is not None:
+            axis = recipe.basis["xyz".index(raw.axis)]
+            span = params.get("depth_m", part["size_m"]["xyz".index(axis)])
+            params["profile"] = [
+                [dimension(r, f"radii[{i}]"), span * i / (len(raw.radii) - 1)]
+                for i, r in enumerate(raw.radii)
+            ]
+        for name, rows in (("profile", raw.profile), ("inner_profile", raw.inner_profile)):
+            if rows is not None:
+                params[name] = [[dimension(r, f"{name}[{i}].radius"), dimension(h, f"{name}[{i}].height")]
+                                for i, (r, h) in enumerate(rows)]
+    return params
+
+
+def _preflight(recipe: GeometryRecipe, part: dict[str, Any]) -> list[Instruction]:
+    shapes = {}
+    for name, profile in recipe.inputs.items():
+        try:
+            shapes[name] = _profile_shape(profile)
+        except ValueError as exc:
+            raise ValueError(f"inputs.{name}.{exc}") from None
+    instructions = []
+    total = 0
+    for node in recipe.operations:
+        spec = REGISTRY[node.op]
+        source = shapes.get(node.inputs.get("body") or node.inputs.get("profile", ""))
+        try:
+            selection: tuple[str, ...] = ()
+            selector = node.selector
+            if isinstance(selector, Region):
+                if selector.region not in recipe.regions:
+                    raise ValueError(f"selector.region: unknown region {selector.region}")
+                selector = recipe.regions[selector.region]
+            has_mask = "mask" in node.inputs
+            if int(has_mask) + int(selector is not None) != int(spec.selector):
+                raise ValueError("selector: give exactly one selector or mask only for selection operations")
+            if has_mask:
+                selection = shapes[node.inputs["mask"]].selection
+            elif selector is not None and source is not None:
+                selection = _select(selector, source, part, recipe.basis)
+            params = {} if isinstance(node.params, (Sweep, AdvancedLoft, Influence)) else _resolve(node, recipe, part)
+            shape = spec.estimate(node, params, source, selection)
+            direct = recipe_caps().direct
+            limits = ((direct.vertices, direct.triangles) if shape.limit_kind == "mesh"
+                      else procedural_limit(shape.limit_kind))
+            total += shape.triangles
+            if (shape.vertices > limits[0] or shape.triangles > limits[1]
+                    or total > active_profile().budget.triangles):
+                raise ValueError(f"budget exceeded: {shape.vertices} vertices, {shape.triangles} triangles, "
+                                 f"{total} cumulative triangles")
+        except ValueError as exc:
+            raise ValueError(f"{node.id}.{exc}") from None
+        shapes[node.id] = shape
+        instructions.append(Instruction(node, params, shape))
+    return instructions
+
+
+def validate_fragment(operations: list[Operation], part: dict[str, Any], *, deforming: bool = False) -> GeometryRecipe:
+    """Check a prefix of a previously type-checked feature plan, including its resource cost."""
+    prefix = GeometryRecipe(version=2, basis="xyz", transform="identity", operations=operations,
+                            output=operations[-1].id)
+    latest = _preflight(prefix, part)[-1]
+    # A subsequent deformation can change the longitudinal span.
+    if not deforming and latest.node.op in ("extrude", "curve_extrude", "revolve", "loft", "advanced_loft"):
+        shape = latest.shape
+        span = part["size_m"]["xyz".index(shape.axis)]
+        if abs(shape.low) > 1e-9 or abs(shape.high - span) > 1e-9:
+            raise ValueError(f"{latest.node.id}.params: {shape.axis} must span [0, {span}] m, "
+                             f"got [{shape.low}, {shape.high}]")
+    return prefix
+
+
+def compile_recipe(value: object, part: dict[str, Any]) -> tuple[GeometryRecipe, list[Instruction]]:
+    try:
+        recipe = GeometryRecipe.model_validate(value)
+    except ValidationError as exc:
+        raise ValueError(f"recipe.{_diagnostic(exc)}") from None
+    check_graph(recipe.operations, recipe.output, recipe.inputs)
+    if recipe.free_anchors_m and set(recipe.free_anchors_m).intersection(a["id"] for a in part["anchors"]):
+        raise ValueError("free_anchors_m cannot override locked assembly anchors")
+    return recipe, _preflight(recipe, part)
+
+
+def _curve_coordinates(mesh: Mesh, indices: list[int]) -> dict[str, Any]:
+    """Normalized arclength, not sample index. A closed path repeats its seam at u=1."""
+    distances = [0.0]
+    for a, b in zip(indices, indices[1:]):
+        distances.append(distances[-1] + math.dist(mesh.vertices[a], mesh.vertices[b]))
+    length = distances[-1]
+    if length <= 0:
+        raise ValueError("profile edge has zero length")
+    return {"vertices": indices, "u": [s / length for s in distances], "length_m": length}
+
+
+def _face_labels(mesh: Mesh, shape: Shape) -> list[str]:
+    if mesh.labels:
+        return mesh.labels
+    labels = []
+    axis = "xyz".index(shape.axis)
+    start = shape.low + shape.edges.get("cap:start", (0.0, 0))[0]
+    end = shape.high - shape.edges.get("cap:end", (0.0, 0))[0]
+    for face in mesh.faces:
+        name = "wall:outer"
+        if len(shape.surfaces) > 1:
+            heights = [mesh.vertices[v][axis] for v in face]
+            low, high = min(heights), max(heights)
+            if low == high and "cap:start" in shape.surfaces and abs(high - shape.low) <= 1e-10:
+                name = "cap:start"
+            elif low == high and "cap:end" in shape.surfaces and abs(low - shape.high) <= 1e-10:
+                name = "cap:end"
+            elif "rim:start" in shape.surfaces and high <= start + 1e-10:
+                name = "rim:start"
+            elif "rim:end" in shape.surfaces and low >= end - 1e-10:
+                name = "rim:end"
+        labels.append(name)
+    return labels
+
+
+def _surface_map(mesh: Mesh, shape: Shape) -> dict[str, Any]:
+    """Triangle runs describe this revision only. Selectors never address them."""
+    runs: dict[str, list[list[int]]] = {name: [] for name in shape.surfaces}
+    for index, name in enumerate(_face_labels(mesh, shape)):
+        spans = runs[name]
+        if spans and spans[-1][1] == index:
+            spans[-1][1] += 1
+        else:
+            spans.append([index, index + 1])
+    result: dict[str, Any] = {
+        name: {"created_by": surface.creator, "tags": list(surface.tags), "face_ranges": runs[name]}
+        for name, surface in shape.surfaces.items()
+    }
+    if mesh.grid:
+        grid = mesh.grid
+        offset = 0
+        for wall, width in zip(grid.walls, grid.widths):
+            rings = []
+            for k in range(grid.count):
+                start_index = k * grid.stride + offset
+                rings.append(_curve_coordinates(mesh, [*range(start_index, start_index + width), start_index]))
+            result[wall]["parameterization"] = {
+                "rings": rings, "s_m": list(grid.distances), "closed": grid.closed,
+                "v": [s/grid.distances[-1] for s in grid.distances],
+            }
+            offset += width
+    for key, path in mesh.curves.items():
+        wall = key if key in result else key.rpartition(":")[0]
+        if wall not in result:
+            wall = "wall:inner" if "inner" in key else "wall:outer"
+        result[wall].setdefault("curves", {})[key] = _curve_coordinates(mesh, path)
+    return result
+
+
+def _path_error(mesh: Mesh, error: ValueError) -> str:
+    """Map the validator's transient indices back to material stations and metres."""
+    text = str(error)
+    hit = re.search(r"(faces|vertices) (\d+) and (\d+)|(?:faces?\[|face |vertex )(\d+)", text)
+    if not hit:
+        return text
+    ids = [int(x) for x in hit.groups()[1:] if x]
+    if hit[0].startswith("face"):
+        ids = [i for face in ids for i in mesh.faces[face]]
+    if mesh.grid:
+        grid = mesh.grid
+        stations = sorted({grid.distances[i // grid.stride] for i in ids})
+        return f"{text}; path s={', '.join(f'{s:.7g}' for s in stations)} m at {mesh.vertices[ids[0]]}"
+    return f"{text} at {mesh.vertices[ids[0]]} m"
+
+
+def _validate_intermediate(mesh: Mesh, shape: Shape) -> None:
+    try:
+        unit_points, faces = fit_solid_to_unit_box(mesh.vertices, mesh.faces, max_vertices=shape.vertices,
+                                                   max_triangles=shape.triangles)
+        validate_solid_mesh(unit_points, faces, max_vertices=shape.vertices, max_triangles=shape.triangles)
+    except ValueError as exc:
+        raise ValueError(_path_error(mesh, exc)) from None
+
+
+def build_recipe(value: object, part: dict[str, Any]) -> dict[str, Any]:
+    """Build in metres. Only the validation copy is ever expressed in unit coordinates."""
+    recipe, instructions = compile_recipe(value, part)
+    values: dict[str, Value] = {}
+    costs: dict[str, Any] = {}
+    for name, profile in recipe.inputs.items():
+        if profile.outline is not None:
+            try:
+                values[name] = kernels.metric_outline({"outline": profile.outline})
+            except ValueError as exc:
+                raise ValueError(f"inputs.{name}.outline: {exc}") from None
+    for inst in instructions:
+        node, shape = inst.node, inst.shape
+        spec = REGISTRY[node.op]
+        try:
+            result = spec.execute(inst, values)
+            spec.postcondition(inst, result)
+            if (isinstance(result, Mesh) and (result.grid or shape.modified)
+                    and node.op != "tag" and node.id != recipe.output):
+                _validate_intermediate(result, shape)
+        except ValueError as exc:
+            raise ValueError(f"{node.id}.params: {exc}") from None
+        if isinstance(result, Mesh) and "body" not in node.inputs and recipe.free_anchors_m:
+            result = replace(result, markers={k: (x, y, z) for k, (x, y, z) in recipe.free_anchors_m.items()})
+        elif isinstance(result, Mesh) and node.op in ("bevel", "round"):
+            original = values[node.inputs["body"]]
+            assert isinstance(original, Mesh)
+            result = replace(result, markers=original.markers)
+        values[node.id] = result
+        if isinstance(result, Mesh):
+            actual = {"vertices": len(result.vertices), "triangles": len(result.faces)}
+        elif isinstance(result, SampledProfile):
+            actual = {"vertices": sum(map(len, result.rings)), "triangles": 0}
+        else:
+            actual = {"vertices": len(result) if node.result == "profile" else 0, "triangles": 0}
+        costs[node.id] = {"version": spec.version, "estimated": {"vertices": shape.vertices,
+                                                                "triangles": shape.triangles}, "actual": actual}
+        if shape.sampled and shape.sampled.changes and node.op in ("profile", "extrude"):
+            costs[node.id]["changes"] = list(shape.sampled.changes)
+    body = values[recipe.output]
+    assert isinstance(body, Mesh)
+    shape = instructions[-1].shape
+    order = [recipe.basis.index(axis) for axis in "xyz"]
+    offsets = [min(v[i] for v in body.vertices) for i in order]
+    if recipe.transform == "identity":
+        if any(abs(x) > 1e-9 for x in offsets):
+            raise ValueError(f"{recipe.output}.transform: nonzero minimum {offsets}; request translate_to_origin")
+        offsets = [0.0] * 3
+    vertices = [[v[i] - offset for i, offset in zip(order, offsets, strict=True)] for v in body.vertices]
+    size = part["size_m"]
+    for i, span in enumerate(size):
+        measured = max(v[i] for v in vertices)
+        if abs(measured - span) > 1e-9:
+            if body.grid or shape.modified:
+                _validate_intermediate(body, shape)
+            raise ValueError(f"{recipe.output}.size_m.{'xyz'[i]}: got {measured} m, expected {span} m; no implicit fit")
+    unit = [[v[i] / size[i] for i in range(3)] for v in vertices]
+    try:
+        points, faces = validate_solid_mesh(unit, body.faces, max_vertices=shape.vertices,
+                                            max_triangles=shape.triangles)
+        validate_part_anchors(points, faces, part["anchors"])
+    except ValueError as exc:
+        detail = _path_error(body, exc) if body.grid or shape.modified else str(exc)
+        raise ValueError(f"{recipe.output}.body: {detail}") from None
+    surfaces = _surface_map(body, shape)
+    if body.markers:
+        costs[recipe.output]["free_anchors_m"] = {
+            k: [v[i] - offset for i, offset in zip(order, offsets)] for k, v in body.markers.items()
+        }
+    if shape.modified or body.grid:
+        for index, (a, b, c) in enumerate(faces):
+            p, q, r = body.vertices[a], body.vertices[b], body.vertices[c]
+            normal = cross(sub(q, p), sub(r, p))
+            length = math.hypot(*normal)
+            surfaces[body.labels[index]].setdefault("normals", []).append([normal[i]/length for i in order])
+    return {"method": "recipe", "recipe": recipe.model_dump(mode="json", exclude_none=True),
+            "vertices_m": vertices, "faces": [list(face) for face in faces],
+            "surfaces": surfaces, "costs": costs}

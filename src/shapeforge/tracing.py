@@ -77,7 +77,7 @@ _ENUMS = {
     "status": {"ok", "failed", "error", "skipped", "unverified", "rejected", "designed"},
     "assembly": {"ok", "failed"}, "export": {"ok", "failed", "skipped"},
     "conformance": {"ok", "failed", "skipped", "unverified"},
-    "method": {"mesh", "procedural"}, "pattern": {"uniform", "noise", "bands", "weave"},
+    "method": {"mesh", "procedural", "recipe"}, "pattern": {"uniform", "noise", "bands", "weave"},
     "verdict": {"revise", "approve"}, "visual_verdict": {"revise", "approve"},
     "action": {"complete", "failed", "replan", "budget_exhausted"},
     "target": {"Assembly Planning"}, "source": {"visual_review", "composition"},

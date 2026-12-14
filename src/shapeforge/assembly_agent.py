@@ -22,9 +22,11 @@ from .assembly_budget import (
 )
 from .assembly_limits import check_prompt_budget
 from .assembly_preview import preview_layout
-from .assembly_schema import geometry_schema, with_refusal
+from .assembly_repair import structure_digest
+from .assembly_schema import fragment_schema, geometry_schema, with_refusal
 from .composition import Composition, PlacementConflict, compose, joint_roll_frames, parse_joint_placements
 from .generative import GenerativeError
+from .geometry_recipe import REGISTRY, FeaturePlan, Operation, build_recipe, check_graph, validate_fragment
 from .llm_clients import LLMClient
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .part_materials import parse_part_material, part_material_schema
@@ -132,7 +134,14 @@ _GEOMETRY = """Generate geometry for only the given part. The assembly and neigh
 The part's extent_m names its fixed X/Y/Z extents; only model this part. Use its purpose as the shape brief,
 the original request for missing details, and the interfaces for contact surfaces. Do not copy a neighboring silhouette.
 When review_feedback is provided, correct the specific mesh discrepancy it describes.
-Return one closed solid. All coordinates below are RELATIVE fractions, NOT meters. The builder scales
+For a profile with holes/arcs, a hollow, stepped or partial turn, a bent handle or multiple features, return ONLY
+a feature graph. Use sweep for curved paths, advanced_loft for changing profiles, bend, taper, twist or curve_deform
+to modify a body:
+{"part":"given ID","method":"features","operations":[
+{"id":"core","op":"extrude","inputs":{},"result":"body"},
+{"id":"lip","op":"round","inputs":{"body":"core"},"result":"body"}],"output":"lip"}.
+Use earlier ids only. You will supply parameters in meters separately. Use the available features in the request.
+For a simple one-shot solid, use the following legacy format. Its coordinates are RELATIVE fractions. The builder scales
 each axis to the exact supplied extent_m. Keep anchors on the surface with the required outward normal.
 Return {"part":"given ID","method":"procedural","base":{...}} with ONE base chosen by cross-section.
 Use the part's function to infer the section if omitted: surfaces meant for a hand to grip are usually oval
@@ -705,6 +714,8 @@ def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[st
         raise ValueError(f"geometry must target part {part['id']!r}")
     method = payload.get("method")
     keys = set(payload)
+    if method == "recipe" and keys == {"part", "method", "recipe"}:
+        return build_recipe(payload["recipe"], part)
     if method == "mesh" and keys == {"part", "method", "vertices", "faces"}:
         raw_vertices, raw_faces = payload["vertices"], payload["faces"]
         max_vertices, max_triangles = DIRECT_LIMIT
@@ -728,6 +739,12 @@ def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[st
         if "mirror" in payload:
             operations.append({"op": "mirror", "axis": payload["mirror"]})
         prepared = prepare_assembly_operations(operations)
+        if base.get("op") == "revolve":
+            axis = base.get("axis")
+            section = [length for name, length in zip("xyz", part["size_m"], strict=True) if name != axis]
+            if len(section) == 2 and abs(section[0] - section[1]) > 1e-9:
+                raise ValueError(f"revolve about {axis} would stretch the circle to an ellipse. "
+                                 "Use a permitted axis or loft for unequal section dimensions")
         # The policy adjusts ring counts on the real section radius; a fixed
         # ``segments`` value stays an authored request the policy may exceed.
         if base.get("op") in ("revolve", "loft"):
@@ -817,6 +834,88 @@ def _circular_recipe(base: dict[str, Any]) -> bool:
     )
 
 
+_FRAGMENT = """Generate geometry parameters in LOCAL METERS for only the named feature. Its wiring is fixed.
+Return {"params":{...}} and, only if requested, "selector": "cap:start", "cap:end", "wall:outer" or "rim" (both).
+A selector can also be {"tag":"name"}, {"created_by":"id"}, {"near_anchor":"id"} or {"axis":"z","range_m":[a,b]}.
+Extrusions: outline is a closed perimeter without repeated endpoint; depth_m is distance from zero.
+For axis x supply [y,z], y [z,x], z [x,y]. For holes/curves replace outline by profile2d:
+{"plane":"xy","units":"m","outer":{"start":[0,0],"segments":[{"kind":"line","end":[1,0]},
+{"kind":"arc","via":[0.5,0.5],"end":[0,0]}]},"holes":[]}. Close every ring. For quadratic use control, for cubic
+control1 and control2. For two-sided extrusion set origin_m in XYZ on the profile plane and add reverse_m.
+Revolve: supply radii (equally spaced over part height) OR profile pairs [radius_m,absolute_height_m], NOT diameter.
+For a hollow vessel add inner_profile from the raised floor to the lip, for a tube use thickness_m. Full turns
+require part.revolve_axes; partial turns have angle_deg < 360 and optional center_m in the plane.
+Loft sections are [height_m,width_m,depth_m]. Extents must match exactly, starting at zero. No auto-fit.
+Advanced_loft sections use increasing height_m and profile2d with identical hole order. Sweep takes a local xy
+profile2d centered about [0,0] or a linked profile; path has nodes with point_m and optional tangent_m, and a
+normal for local x perpendicular to the first tangent. Use join=corner for sharp corners; omit duplicate seam nodes.
+Sweep sections use at=0..1 by length, scale=[x,y], roll_deg. Modifiers use axis, optional range_m, fixed=both,
+start, end or none. Preserve attachment faces. All final coordinates are in meters, minimum zero on every axis.
+Use numbers or {"fraction":0.1,"of":"x"} for dimensions.
+Copy no sample dimensions unless they fit. No code, file paths or input changes. Or return {"refusal":"reason"}."""
+
+
+async def _generate_features(
+    client: LLMClient | None, plan: FeaturePlan, request: dict[str, Any], part: dict[str, Any],
+    trace: dict[str, Any],
+) -> dict[str, Any]:
+    built: list[Operation] = []
+    fragments: dict[str, Any] = {}
+    trace["features"] = fragments
+    trace["model_calls"] = trace["attempts"]
+    axes = request["part"]["revolve_axes"]
+    deforming = any(op.op in {"bend", "twist", "taper", "curve_deform"} for op in plan.operations)
+    for feature in plan.operations:
+        spec = REGISTRY[feature.op]
+        example = spec.example
+        if "profile" in feature.inputs:
+            example = {k: v for k, v in example.items() if k not in {"outline", "profile2d"}}
+        task = {"prompt": request["prompt"], "part": request["part"], "feature": feature.model_dump(),
+                "example_params": example, "needs_selector": spec.selector and "mask" not in feature.inputs,
+                "previous": [
+                    {k: v for k, v in op.model_dump(mode="json", exclude_none=True).items() if k != "params"}
+                    | {"params": op.params.model_dump(mode="json", exclude_none=True,
+                                                      include={"axis", "depth_m", "amount_m", "tag"})}
+                    for op in built
+                ]}
+        fragment: dict[str, Any] = {}
+        fragments[feature.id] = fragment
+
+        def validate(payload: dict[str, Any]) -> dict[str, Any]:
+            if set(payload) - {"params", "selector"}:
+                raise ValueError(f"{feature.id}: cannot change feature identity or inputs")
+            node = Operation.model_validate({**feature.model_dump(), **payload})
+            if feature.op in ("revolve", "loft"):
+                params = node.params.model_dump(mode="json", exclude_none=True)
+                if feature.op == "revolve" and params.get("angle_deg", 360) == 360 and params["axis"] not in axes:
+                    raise ValueError(f"{feature.id}.params.axis: allowed revolve axes: {axes}")
+                [adjusted] = densify_operations(
+                    [{"op": feature.op, **params}], part["size_m"], active_profile().tessellation,
+                )
+                node = node.model_copy(update={"params": node.params.model_copy(
+                    update={"segments": adjusted["segments"]},
+                )})
+            recipe = validate_fragment([*built, node], part, deforming=deforming)
+            if feature.id == plan.output:
+                return build_recipe(recipe, part)
+            built.append(node)
+            return node.model_dump(mode="json", exclude_none=True)
+
+        try:
+            result = await _generate_part_artifact(
+                client, f"A2 Geometry {part['id']}:{feature.id}", _FRAGMENT, task, 65_536,
+                "feature", fragment, validate, subject=f"feature {feature.id!r}",
+                schema=fragment_schema(feature, axes),
+            )
+        finally:
+            # The first call per feature is planned work, not a retry.
+            trace["model_calls"] += fragment["attempts"]
+            trace["attempts"] += max(0, fragment["attempts"] - 1)
+            trace["validation_errors"].extend(fragment["validation_errors"])
+            fragment.pop("rejected_payloads", None)
+    return result
+
+
 async def generate_assembly_part(
     client: LLMClient | None, plan: dict[str, Any], part_id: str, trace: dict[str, Any],
     *, prompt: str, review_feedback: str | None = None,
@@ -832,6 +931,11 @@ async def generate_assembly_part(
     sizes = request["part"]["extent_m"]
     revolve_axes = [axis for axis, u, v in ("xyz", "yzx", "zxy") if abs(sizes[u] - sizes[v]) <= 1e-9]
     request["part"]["revolve_axes"] = revolve_axes
+    request["features"] = {
+        op: {"inputs": spec.inputs, "optional": spec.optional, "result": spec.result}
+        for op, spec in REGISTRY.items()
+        if "build_primary" in spec.passes
+    }
     if review_feedback is not None:
         request["review_feedback"] = review_feedback
     request["mesh_budget"] = {
@@ -847,19 +951,29 @@ async def generate_assembly_part(
         },
     }
 
+    feature_plan: FeaturePlan | None = None
+
     def validate(payload: dict[str, Any]) -> dict[str, Any]:
-        base = payload.get("base")
-        if isinstance(base, dict) and base.get("op") == "revolve" and base.get("axis") not in revolve_axes:
-            raise ValueError(
-                f"revolve about {base.get('axis')} would stretch the circle to an ellipse. "
-                f"Allowed revolve axes: {revolve_axes}; use loft for unequal section dimensions"
-            )
+        nonlocal feature_plan
+        if payload.get("method") == "features":
+            proposed = FeaturePlan.model_validate(payload)
+            if proposed.part != part_id:
+                raise ValueError(f"feature plan must target {part_id!r}")
+            check_graph(proposed.operations, proposed.output)
+            if any(node.op not in request["features"] for node in proposed.operations):
+                raise ValueError("feature plan uses unavailable operations")
+            feature_plan = proposed
+            return payload
+        if payload.get("method") == "recipe":
+            raise ValueError("use method 'features' to plan the links before supplying parameters")
         return _validate_geometry(payload, part)
 
     result = await _generate_part_artifact(
         client, f"A2 Geometry {part_id}", _GEOMETRY, request, 65_536, "geometry", trace,
         validate, schema=geometry_schema(part_id, revolve_axes=revolve_axes),
     )
+    if feature_plan is not None:
+        result = await _generate_features(client, feature_plan, request, part, trace)
     trace["method"] = result["method"]
     trace["triangles"] = len(result["faces"])
     trace["vertices"] = len(result["vertices_m"])
@@ -868,11 +982,14 @@ async def generate_assembly_part(
 
 def material_inputs(part: dict[str, Any], geometry: dict[str, Any]) -> dict[str, Any]:
     """The same part-local inputs govern material generation and reuse."""
+    operations = geometry.get("operations", [])
+    if "recipe" in geometry:
+        operations = [{"op": step["op"], **step["params"]} for step in geometry["recipe"]["operations"]]
     return {
         "part": {key: part[key] for key in ("id", "purpose", "size_m", "up", "front", "surface") if key in part},
         "geometry": {"method": geometry["method"], "operations": [
-            {key: step[key] for key in ("op", "axis", "amount") if key in step}
-            for step in geometry.get("operations", [])
+            {key: step[key] for key in ("op", "axis", "amount", "amount_m", "tag") if key in step}
+            for step in operations
         ]},
     }
 
@@ -883,6 +1000,9 @@ def geometry_still_fits(part: dict[str, Any], previous: dict[str, Any], mesh: di
         return False
     if part["anchors"] == previous["anchors"]:
         return True
+    if "recipe" in mesh:
+        # A near_anchor selector can change meaning even if the old solid still fits.
+        return False
     width, depth, height = part["size_m"]
     vertices = tuple((x / width, y / depth, z / height) for x, y, z in mesh["vertices_m"])
     try:
@@ -1065,13 +1185,21 @@ async def _generate_part_artifact(
             trace["validation_errors"].append(diagnostic)
             if payload is not None and len(trace.setdefault("rejected_payloads", [])) < 3:
                 trace["rejected_payloads"].append(payload)
-            if payload is not None and payload == last_payload:
-                # An identical reply cannot be corrected by another identical
-                # prompt, so stop immediately instead of retrying.
-                label = subject or f"part {request['part']['id']!r}"
-                raise GenerativeError(
-                    f"{label} repeated the same rejected {kind} verbatim: {diagnostic}"
-                ) from exc
+            if payload is not None and last_payload is not None:
+                # A reply that only rewords its prose or renames an anchor has not
+                # changed the structure that failed, so another identical prompt
+                # cannot help. Compare structure, not bytes.
+                if structure_digest(payload, []) == structure_digest(last_payload, []):
+                    label = subject or f"part {request['part']['id']!r}"
+                    raise GenerativeError(
+                        f"{label} repeated the same rejected {kind} without changing its "
+                        f"structure: {diagnostic}"
+                    ) from exc
+                if payload == last_payload:
+                    label = subject or f"part {request['part']['id']!r}"
+                    raise GenerativeError(
+                        f"{label} repeated the same rejected {kind} verbatim: {diagnostic}"
+                    ) from exc
             if attempt == 3:
                 label = subject or f"part {request['part']['id']!r}"
                 raise GenerativeError(f"{label} failed after {attempt} attempts: {diagnostic}") from exc

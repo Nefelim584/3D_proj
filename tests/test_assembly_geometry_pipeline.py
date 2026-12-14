@@ -166,7 +166,7 @@ def test_exhausted_geometry_does_not_replace_part_or_cancel_independent_sibling(
     execution = asyncio.run(orch.run("Bench", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "geometry"}))
     assert execution.metadata["failed_step"] == "Part Geometry: base"
     # Identical rejected replies stop early instead of burning a third call.
-    assert "repeated the same rejected geometry verbatim" in execution.metadata["error"]
+    assert "repeated the same rejected geometry without changing its structure" in execution.metadata["error"]
     assert {x["part_id"] for x in execution.artifacts.values() if "geometry" in x} == {"upright"}
     assert [part for part, _ in model.calls] == ["planner", "base", "base", "upright"]
 

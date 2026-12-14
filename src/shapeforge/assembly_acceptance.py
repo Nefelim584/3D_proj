@@ -17,7 +17,7 @@ from typing import Any
 
 __all__ = ["acceptance_summary", "verify_assembly_acceptance"]
 
-_METHODS = frozenset({"mesh", "procedural"})
+_METHODS = frozenset({"mesh", "procedural", "recipe"})
 
 
 def verify_assembly_acceptance(report: Mapping[str, Any]) -> dict[str, Any]:
@@ -77,9 +77,11 @@ def verify_assembly_acceptance(report: Mapping[str, Any]) -> dict[str, Any]:
             method_errors.append(f"{part_id}: method {method!r}")
         if any(key in geometry for key in ("family", "preset", "catalog_id")):
             method_errors.append(f"{part_id}: geometry refers to a family or preset")
+        if method == "recipe" and not isinstance(geometry.get("recipe"), dict):
+            method_errors.append(f"{part_id}: recipe geometry has no recipe object")
     record(
         "model_chosen_construction",
-        "The model chose mesh or procedural for every part, without a family fallback",
+        "The model chose mesh, procedural or recipe for every part, without a family fallback",
         not method_errors and bool(methods),
         "; ".join(method_errors) if method_errors else ", ".join(sorted(set(methods.values()))),
     )

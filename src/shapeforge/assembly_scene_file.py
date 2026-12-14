@@ -181,6 +181,18 @@ def _check_unicode_name(value: object, what: str) -> str:
     return value
 
 
+def _mesh_source(geometry: dict[str, Any]) -> str:
+    """How a part's mesh can be reproduced: ``recipe`` or ``authored``.
+
+    A recipe part is rebuilt from its declared graph and the plan, so its mesh
+    need not be authored twice. The legacy procedural form carries the same
+    claim through its operation list.
+    """
+    if geometry.get("method") == "recipe":
+        return "recipe"
+    return "recipe" if geometry.get("operations") else "authored"
+
+
 # --------------------------------------------------------------------------- writing
 
 
@@ -191,6 +203,10 @@ def _arrays(
     vertices = geometry.get("vertices_m")
     faces = geometry.get("faces")
     if not isinstance(vertices, list) or not vertices or not isinstance(faces, list) or not faces:
+        if geometry.get("method") == "recipe" and "recipe" in geometry:
+            raise SceneContainerError(
+                f"parts[{index}] is a recipe-only geometry; the container stores dense meshes, "
+                "so keep it as JSON to regenerate offline")
         raise SceneContainerError(f"parts[{index}].geometry needs vertices_m and faces")
     if len(vertices) > MAX_VERTICES or len(faces) > MAX_INDICES // 3:
         raise SceneContainerError(f"parts[{index}] exceeds the container mesh ceiling")
@@ -380,9 +396,8 @@ def _header(
     """Build the v2 header, including content revisions and authored/recomputable provenance."""
     mesh_sources = {}
     for part in parts:
-        geometry = part["geometry"]
-        # A procedural part can be rebuilt from its recipe; an imported mesh cannot.
-        mesh_sources[part["part_id"]] = "recipe" if geometry.get("operations") else "authored"
+        # A recipe or procedural part can be rebuilt from its recipe; an imported mesh cannot.
+        mesh_sources[part["part_id"]] = _mesh_source(part["geometry"])
     recomputable = ["geometry"] if all(source == "recipe" for source in mesh_sources.values()) else []
     revision = {
         "scene": _digest({"prompt": document.get("prompt"), "plan": document.get("plan")}),
@@ -496,7 +511,7 @@ def unpack_scene_meta(data: bytes, *, root: Path | None = None) -> tuple[dict[st
         part_id = part.get("part_id")
         if not isinstance(part_id, str):
             raise SceneContainerError(f"parts[{index}] needs a string part_id")
-        if sources.get(part_id) != ("recipe" if geometry.get("operations") else "authored"):
+        if sources.get(part_id) != _mesh_source(geometry):
             raise SceneContainerError(
                 f"scene.provenance.mesh_source disagrees for part {part.get('part_id')!r}")
     unused = sorted(set(meshes) - used)

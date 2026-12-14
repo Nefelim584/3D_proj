@@ -16,7 +16,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from pydantic import TypeAdapter
+
+from .assembly import Identifier
 from .assembly_budget import DIRECT_LIMIT, procedural_limit, recipe_caps, revolve_profile_limit
+from .geometry_recipe import MAX_NODES, REGISTRY, Feature, Selector
 
 _MAX_CURVE_SEGMENTS = 16
 _MAX_CURVE_STEPS = 12
@@ -180,6 +184,100 @@ def with_refusal(schema: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _closed(properties: dict[str, Any], optional: str | None = None) -> dict[str, Any]:
+    return {"type": "object", "properties": properties, "additionalProperties": False,
+            "required": [key for key in properties if key != optional]}
+
+
+def _features(part_id: str) -> dict[str, Any]:
+    """Describe wiring only. Concrete parameter grammars follow the checked plan."""
+    name = TypeAdapter(Identifier).json_schema()
+    variants = []
+    for op, spec in REGISTRY.items():
+        if "build_primary" not in spec.passes:
+            continue
+        ports = _closed(dict.fromkeys(spec.inputs, name), spec.optional)
+        variants.append(_closed({"id": name, "op": {"const": op}, "inputs": ports,
+                                 "result": {"const": spec.result}}))
+    return _closed({"part": {"const": part_id}, "method": {"const": "features"},
+                    "operations": {"type": "array", "minItems": 1, "maxItems": MAX_NODES,
+                                   "items": {"anyOf": variants}}, "output": name})
+
+
+def _fragment_fields(schema: dict[str, Any]) -> None:
+    """Feature replies have part dimensions but no caller-provided variable table."""
+    for key in ("anyOf", "oneOf"):
+        if key in schema:
+            choices = [item for item in schema[key]
+                       if item.get("$ref") != "#/$defs/Parameter" and item.get("type") != "null"]
+            if len(choices) == 1:
+                del schema[key]
+                schema.update(choices[0])
+            else:
+                schema[key] = choices
+    for value in schema.values():
+        if isinstance(value, dict):
+            _fragment_fields(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    _fragment_fields(item)
+
+
+def _require_variant(schema: dict[str, Any], required: str, *omit: str) -> dict[str, Any]:
+    properties = {key: value for key, value in schema["properties"].items() if key not in omit}
+    return {**schema, "properties": properties, "required": [*schema.get("required", []), required]}
+
+
+def fragment_schema(feature: Feature, revolve_axes: list[str]) -> dict[str, Any]:
+    """One already typed node. Never offer an operation name or a change to its links."""
+    spec = REGISTRY[feature.op]
+    params = spec.params.model_json_schema()
+    definitions = params.pop("$defs", {})
+    definitions.pop("Parameter", None)
+    _fragment_fields(params)
+    properties = params["properties"]
+    if "segments" in properties:
+        properties["segments"] = {"enum": list(recipe_caps().segments)}
+    if feature.op == "sweep":
+        if "profile" in feature.inputs:
+            del properties["profile2d"]
+            definitions = {k: v for k, v in definitions.items() if k in {"Path3D", "PathNode", "SectionKey"}}
+        else:
+            params = _require_variant(params, "profile2d")
+    if feature.op in ("extrude", "profile"):
+        if "profile" in feature.inputs:
+            del properties["outline"], properties["profile2d"]
+            definitions = {key: value for key, value in definitions.items() if key == "Fraction"}
+        else:
+            params = {"anyOf": [_require_variant(params, "outline", "profile2d"),
+                                _require_variant(params, "profile2d", "outline")]}
+    if feature.op == "revolve":
+        # A partial sweep can fit a non-square envelope without stretching a ring.
+        variants = []
+        for source in (_require_variant(params, "radii", "profile"),
+                       _require_variant(params, "profile", "radii", "depth_m")):
+            if revolve_axes:
+                variants.append({**source, "properties": {**source["properties"], "axis": {"enum": revolve_axes}}})
+            other = [a for a in "xyz" if a not in revolve_axes]
+            if other:
+                partial = _require_variant(source, "angle_deg")
+                partial["properties"].update(axis={"enum": other},
+                                             angle_deg={"type": "number", "exclusiveMinimum": 0,
+                                                        "exclusiveMaximum": 360})
+                variants.append(partial)
+        params = {"anyOf": variants}
+    fields = {"params": params}
+    if spec.selector and "mask" not in feature.inputs:
+        selector = TypeAdapter(Selector).json_schema()
+        definitions.update(selector.pop("$defs", {}))
+        fields["selector"] = selector
+    schema = _closed(fields)
+    if definitions:
+        schema["$defs"] = definitions
+    return with_refusal(schema)
+
+
 def geometry_schema(part_id: str, *, revolve_axes: list[str] | None = None) -> dict[str, Any]:
     """JSON Schema accepting one closed solid for ``part_id`` or a refusal."""
     part = {"const": part_id}
@@ -223,4 +321,5 @@ def geometry_schema(part_id: str, *, revolve_axes: list[str] | None = None) -> d
             variants.append(variant(_revolve(segments, axes, evenly_spaced=True)))
             variants.append(variant(_revolve(segments, axes, evenly_spaced=False)))
     variants.extend(variant(_loft(segments)) for segments in recipe_caps().segments)
+    variants.append(_features(part_id))
     return with_refusal({"anyOf": variants})

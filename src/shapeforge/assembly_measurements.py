@@ -253,7 +253,9 @@ def _code_identity() -> dict[str, Any]:
             "scene_version": SCENE_SCHEMA_VERSION, "requirements_version": 1, "replay_version": REPLAY_VERSION,
             "model_schema_sha256": hashlib.sha256(_encoded([
                 _file_sha256(_ROOT / name)
-                for name in ("assembly.py", "assembly_schema.py", "part_materials.py", "assembly_agent.py")
+                for name in ("assembly.py", "assembly_schema.py", "geometry_recipe.py", "profile2d.py",
+                             "recipe_types.py", "path3d.py", "section_mesh.py", "deformations.py",
+                             "part_materials.py", "assembly_agent.py")
             ])).hexdigest(),
         },
     }

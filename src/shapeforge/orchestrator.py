@@ -49,6 +49,7 @@ from shapeforge.assembly_passes import (
     instance_placements,
     validate_steps,
 )
+from shapeforge.assembly_repair import BlockoutLock, edit_pose, violations_from_blockout
 from shapeforge.assets import AssetDatabase, default_asset_database
 from shapeforge.blender.client import BlenderDaemonClient
 from shapeforge.function_schemas import get_schemas_by_category
@@ -567,6 +568,20 @@ class GenerativeAgent(ToolAgent):
             "tasks": [item.task for item in blockout.conflicts if item.task],
             "size_m": report["size_m"], "gates": gates,
         }
+        # The lock freezes what the first pass fixed; later passes must request a
+        # revision to leave it, and a manual pose edit is validated against it.
+        lock = BlockoutLock(
+            joints=tuple(f"{joint.parent.instance}->{joint.child.instance}" for joint in
+                         AssemblyPlan.model_validate(assembly).joints),
+            anchor_frames={item.node: item.axis for item in
+                           (context.metadata.get("design") or {}).get("interfaces", ())},
+            move_region_m=quality_move_region(context),
+            sizes_m={part.id: part.size_m for part in AssemblyPlan.model_validate(assembly).parts},
+            tolerance_m=0.001,
+        )
+        trace["lock"] = lock.model_dump(mode="json")
+        violations = violations_from_blockout(blockout)
+        trace["violations"] = [item.model_dump(mode="json") for item in violations]
         context.metadata["blockout"] = trace
         if blockout.verdict.proven:
             raise GenerativeError(
@@ -610,6 +625,7 @@ class GenerativeAgent(ToolAgent):
         context.metadata.setdefault("placements", {})[instance_id] = trace
         return {"instance": instance_id, "part_id": design, "geometry": geometry["geometry"],
                 "shared_instances": len(same_design)}
+
 
     async def _assembly_compose(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         planner = context.get_artifact(params["planner"])
@@ -1056,6 +1072,23 @@ def _assembly_cache(
     }
 
 
+def quality_move_region(context: ExecutionContext) -> float:
+    """How far a manual correction may move a pose without a lock revision."""
+    return float((context.metadata or {}).get("move_region_m", 0.05))
+
+
+def _halt_reached(step: PipelineStep, context: ExecutionContext) -> bool:
+    """True when the caller asked to stop right after this node.
+
+    The stop is a deliberate interruption for a manual pose edit, not a failure:
+    the step stays completed and the plan is persisted by the normal checkpoint.
+    """
+    # Run controls arrive in ``variables`` from the CLI context; metadata holds
+    # what the run itself recorded.
+    target = (context.variables or {}).get("stop_after") or (context.metadata or {}).get("stop_after")
+    return bool(target) and step.pass_name == target and step.status == StepStatus.COMPLETED
+
+
 def _step_evidence(
     step: PipelineStep, params: dict[str, Any], context: ExecutionContext, result: Any, *, include_content: bool,
 ) -> dict[str, Any]:
@@ -1097,6 +1130,32 @@ def _step_evidence(
 
 class Orchestrator:
     """Main orchestrator that plans, routes, and executes pipelines."""
+
+    def _apply_pose_edit(self, context: ExecutionContext) -> None:
+        """Apply the manual pose edit recorded before the run was continued.
+
+        The edit is re-validated against the recorded lock, so an out-of-region
+        move is refused even when the caller supplies it directly.
+        """
+        edit = (context.metadata or {}).get("pose_edit")
+        if not edit:
+            return
+        # Apply once: the edit is an event, not a per-round effect.
+        if (context.metadata.get("blockout") or {}).get("pose_edits"):
+            return
+        lock_data = (context.metadata.get("blockout") or {}).get("lock")
+        poses = (context.metadata.get("blockout") or {}).get("poses")
+        if lock_data is None or poses is None:
+            raise GenerativeError("a pose edit needs the recorded blockout and its lock")
+        lock = BlockoutLock.model_validate(lock_data)
+        updated, verdict = edit_pose(
+            lock, poses, edit["instance"], approved=bool(edit.get("approved")), **edit["fields"],
+        )
+        context.metadata["blockout"]["poses"] = updated
+        context.metadata["blockout"]["pose_edits"] = [
+            *(context.metadata["blockout"].get("pose_edits") or []),
+            {"instance": edit["instance"], "fields": edit["fields"], "verdict": verdict.value},
+        ]
 
     def __init__(
         self,
@@ -1614,8 +1673,13 @@ class Orchestrator:
         )
 
     async def _execute_steps(self, plan: ExecutionPlan, context: ExecutionContext) -> None:
-        completed: set[str] = set()
-        settled = 0
+        # A resumed plan already has completed nodes; seeding this set from the
+        # real statuses keeps their dependants runnable instead of looking blocked.
+        completed: set[str] = {
+            step.id for step in plan.steps
+            if step.status is StepStatus.COMPLETED and step.result is not None
+        }
+        settled = len(completed)
         assembly_stage = context.variables.get("assembly_stage") if plan.branch == PipelineBranch.ASSEMBLY else None
         assembly_geometry = assembly_stage in ("geometry", "materials", "compose")
 
@@ -1635,6 +1699,9 @@ class Orchestrator:
                 break
 
             # Execute ready steps (could be parallelized)
+            # A resumed run applies the recorded manual correction before any
+            # second-pass node is scheduled, so geometry is built from edited poses.
+            self._apply_pose_edit(context)
             for step in ready_steps:
                 if assembly_geometry and isinstance(self.llm_client, MeasuredAssemblyClient):
                     with self.llm_client.measure_step(step.function) as sample:
@@ -1659,6 +1726,15 @@ class Orchestrator:
                     context.metadata["cache_schema"] = _CACHE_SCHEMA
                     self.session_store.save_plan(plan)
                     self.session_store.checkpoint(context, step.id)
+                if _halt_reached(step, context):
+                    # A deliberate stop for the manual first-pass correction. The
+                    # checkpoint above already holds this node's verdicts, so a
+                    # resumed run continues instead of being blocked by empty gates.
+                    # Return, not break: the outer ``while`` would otherwise keep
+                    # scheduling and mark every remaining node skipped.
+                    context.metadata["halted_after"] = step.id
+                    context.metadata["halt_reason"] = "manual first-pass correction"
+                    return
                 if step.status == StepStatus.COMPLETED:
                     completed.add(step.id)
                     context.set_artifact(step.id, step.result)

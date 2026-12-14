@@ -51,6 +51,17 @@ DEFAULT_RENDER_SETTINGS: dict[str, Any] = {
 
 Vec3 = tuple[float, float, float]
 
+# A recipe is compiled locally, so its cached metres may have passed through the
+# v2 container, whose float32 positions are guaranteed within this distance of
+# the authored value. A JSON scene never rounds, so it must match exactly.
+_RECIPE_FLOAT32_TOLERANCE_M = 1e-6
+
+# A compiled recipe is stored with the arrays it produced. The compiler returns
+# exactly these keys; a reader accepts either the full record or a recipe-only
+# record that it regenerates offline.
+_RECIPE_GEOMETRY_KEYS = frozenset({"method", "recipe", "vertices_m", "faces", "surfaces", "costs"})
+_RECIPE_ONLY_GEOMETRY_KEYS = frozenset({"method", "recipe"})
+
 
 class AssemblySceneError(ValueError):
     """A scene document cannot be built or reproduced."""
@@ -466,6 +477,8 @@ def _camera(scene: AssemblyScene, config: dict[str, Any], aspect: float) -> dict
 
 def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = False) -> dict[str, Any]:
     geometry = _object(value, f"geometry for part {part_id!r}")
+    if geometry.get("method") == "recipe":
+        return _parse_recipe_geometry(geometry, part, part_id, dense=dense)
     # ``fit`` is optional because interpretation of ``vertices_m`` did not
     # change: those metres remain the single source of truth. When recorded it
     # is checked against the declared size, so a future mapping cannot be
@@ -503,23 +516,7 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
         raise AssemblySceneError(
             f"geometry for {part_id!r} exceeds {max_vertices} vertices / {max_triangles} triangles"
         )
-    extents = []
-    for axis, name in enumerate(("X", "Y", "Z")):
-        coordinates = [vertex[axis] for vertex in vertices if isinstance(vertex, list) and len(vertex) == 3]
-        if len(coordinates) != len(vertices):
-            raise AssemblySceneError(f"geometry for part {part_id!r} has a malformed vertex")
-        if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
-                   and math.isfinite(value) for value in coordinates):
-            raise AssemblySceneError(f"geometry for part {part_id!r} has a non-finite coordinate")
-        minimum = min(coordinates)
-        if abs(minimum) > 1e-6:
-            raise AssemblySceneError(f"geometry for part {part_id!r} must start at zero on {name}")
-        extents.append(max(coordinates) - minimum)
-        if abs(extents[-1] - part.size_m[axis]) > 1e-6:
-            raise AssemblySceneError(
-                f"geometry for part {part_id!r} spans {extents[-1]:.6f}m on {name}, "
-                f"but the plan declares {part.size_m[axis]:.6f}m"
-            )
+    extents = _metric_extents(vertices, part, part_id)
     try:
         normalized, fitted_faces = fit_solid_to_unit_box(
             vertices, faces, max_vertices=max_vertices, max_triangles=max_triangles,
@@ -540,6 +537,116 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
     if "tessellation" in geometry:
         cleaned["tessellation"] = _check_tessellation(geometry["tessellation"], part_id)
     return cleaned
+
+
+def _parse_recipe_geometry(
+    geometry: dict[str, Any], part: Any, part_id: str, *, dense: bool,
+) -> dict[str, Any]:
+    """Recompile a recipe and accept only the mesh that recipe actually produces.
+
+    The saved arrays are evidence, not a source of truth: the recipe is
+    rebuilt from its declared parameters and the plan's part, with no model
+    call, and every cached value must agree with that build. A recipe-only
+    record (``method`` and ``recipe`` alone) is regenerated the same way, which
+    is the offline path that needs no cached arrays at all.
+    """
+    keys = set(geometry)
+    if keys == _RECIPE_ONLY_GEOMETRY_KEYS:
+        cached = False
+    elif keys == _RECIPE_GEOMETRY_KEYS:
+        cached = True
+    else:
+        raise AssemblySceneError(
+            f"geometry for part {part_id!r} must contain exactly method and recipe, or "
+            f"{', '.join(sorted(_RECIPE_GEOMETRY_KEYS))}"
+        )
+    # Imported here so a scene can be read without loading the compiler; only a
+    # recipe part needs it, and the import stays cycle-free either way.
+    from .geometry_recipe import build_recipe
+
+    try:
+        regenerated = build_recipe(geometry["recipe"], part.model_dump(mode="json"))
+    except ValueError as exc:
+        raise AssemblySceneError(f"recipe for part {part_id!r} is invalid: {exc}") from None
+    if not isinstance(regenerated, dict) or set(regenerated) != _RECIPE_GEOMETRY_KEYS:
+        raise AssemblySceneError(f"recipe for part {part_id!r} did not compile to a recipe geometry")
+    if regenerated.get("method") != "recipe":
+        raise AssemblySceneError(f"recipe for part {part_id!r} did not compile to a recipe geometry")
+    if cached:
+        _check_cached_recipe(regenerated, geometry, part_id, dense=dense)
+    # ``build_recipe`` already rejects a bad graph, an unknown or unbounded
+    # parameter, a mesh that is not closed and outward-wound, an anchor off the
+    # surface, and a body whose origin or size disagrees with the part. Nothing
+    # is re-derived here: the compiled record, including its metre arrays, is
+    # what the caller gets back.
+    return regenerated
+
+
+def _check_cached_recipe(
+    regenerated: dict[str, Any], cached: dict[str, Any], part_id: str, *, dense: bool,
+) -> None:
+    """Reject a stored recipe build that its own recipe no longer reproduces."""
+    for key in ("surfaces", "costs"):
+        if not isinstance(cached[key], dict):
+            raise AssemblySceneError(
+                f"cached geometry for part {part_id!r} is stale: {key} must be an object")
+        if cached[key] != regenerated[key]:
+            raise AssemblySceneError(
+                f"cached geometry for part {part_id!r} is stale: {key} differ from the rebuild")
+    raw_faces = cached["faces"]
+    if not isinstance(raw_faces, list) or not all(
+        isinstance(face, list) and len(face) == 3
+        and all(isinstance(item, int) and not isinstance(item, bool) for item in face)
+        for face in raw_faces
+    ):
+        raise AssemblySceneError(
+            f"cached geometry for part {part_id!r} is stale: faces must be integer triangles")
+    if raw_faces != regenerated["faces"]:
+        raise AssemblySceneError(
+            f"cached geometry for part {part_id!r} is stale: faces differ from the rebuild")
+    raw_vertices = cached["vertices_m"]
+    if not isinstance(raw_vertices, list) or not raw_vertices:
+        raise AssemblySceneError(
+            f"cached geometry for part {part_id!r} is stale: vertices_m must be a non-empty list")
+    for vertex in raw_vertices:
+        if not isinstance(vertex, list) or len(vertex) != 3 or not all(
+            isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item)
+            for item in vertex
+        ):
+            raise AssemblySceneError(
+                f"cached geometry for part {part_id!r} is stale: vertices_m must be finite numbers")
+    if len(raw_vertices) != len(regenerated["vertices_m"]):
+        raise AssemblySceneError(
+            f"cached geometry for part {part_id!r} is stale: vertex count differs from the rebuild")
+    # Only the v2 container rounds positions to float32; a JSON scene writes the
+    # compiler's values verbatim, so any drift there means the artifact is stale.
+    tolerance = _RECIPE_FLOAT32_TOLERANCE_M if dense else 0.0
+    for saved, built in zip(raw_vertices, regenerated["vertices_m"], strict=True):
+        if any(abs(a - b) > tolerance for a, b in zip(saved, built, strict=True)):
+            raise AssemblySceneError(
+                f"cached geometry for part {part_id!r} is stale: vertices differ from the rebuild")
+
+
+def _metric_extents(vertices: list[Any], part: Any, part_id: str) -> list[float]:
+    """Check a metre-space mesh against the plan: zero origin and declared size."""
+    extents = []
+    for axis, name in enumerate(("X", "Y", "Z")):
+        coordinates = [vertex[axis] for vertex in vertices if isinstance(vertex, list) and len(vertex) == 3]
+        if len(coordinates) != len(vertices):
+            raise AssemblySceneError(f"geometry for part {part_id!r} has a malformed vertex")
+        if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                   and math.isfinite(value) for value in coordinates):
+            raise AssemblySceneError(f"geometry for part {part_id!r} has a non-finite coordinate")
+        minimum = min(coordinates)
+        if abs(minimum) > 1e-6:
+            raise AssemblySceneError(f"geometry for part {part_id!r} must start at zero on {name}")
+        extents.append(max(coordinates) - minimum)
+        if abs(extents[-1] - part.size_m[axis]) > 1e-6:
+            raise AssemblySceneError(
+                f"geometry for part {part_id!r} spans {extents[-1]:.6f}m on {name}, "
+                f"but the plan declares {part.size_m[axis]:.6f}m"
+            )
+    return extents
 
 
 def _check_tessellation(value: object, part_id: str) -> dict[str, Any]:
