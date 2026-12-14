@@ -415,6 +415,7 @@ class GenerativeAgent(ToolAgent):
         self.register_function("assembly_placement_check", self._assembly_placement_check)
         self.register_function("assembly_blockout", self._assembly_blockout)
         self.register_function("assembly_part_detail", self._assembly_part_detail)
+        self.register_function("assembly_primary", self._assembly_primary)
         self.register_function("headboard_detail", self._headboard_detail)
         self.register_function("parametric_modeler_instantiate", self._parametric_modeler_instantiate)
         self.register_function("materials_select", self._materials_select)
@@ -509,9 +510,11 @@ class GenerativeAgent(ToolAgent):
         part_id = part["part_id"]
         trace: dict[str, Any] = {}
         context.metadata.setdefault("materials", {})[part_id] = trace
+        if part.get("maps"):
+            trace["maps"] = part["maps"]
         plan = planner["assembly_plan"]
         cache = context.variables.get("_assembly_cache")
-        if cache is not None and (previous := cache["materials"].get(part_id)) is not None:
+        if "ledger" not in part and cache is not None and (previous := cache["materials"].get(part_id)) is not None:
             current_part = next(p for p in plan["parts"] if p["id"] == part_id)
             original = material_inputs(cache["parts"][part_id], cache["geometry"][part_id]["geometry"])
             if original == material_inputs(current_part, part["geometry"]):
@@ -591,18 +594,23 @@ class GenerativeAgent(ToolAgent):
         return {"status": blockout.verdict.status, "gates": gates,
                 "designs": len(blockout.proxies), "size_m": report["size_m"]}
 
+    async def _assembly_primary(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        """Solve once before DETAIL. Preserve the same joint choices for final export."""
+        result = await self._assembly_compose(params, context)
+        return {"settings": result["settings"], "scene": result["composition"],
+                "acceptance": context.metadata["primary_acceptance"]}
+
     async def _assembly_part_detail(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        """Refine one design's geometry. Only reached when the detail gates pass."""
-        geometry = context.get_artifact(params["geometry"])
+        from .assembly_agent import refine_assembly_part
+
+        plan = context.get_artifact(params["planner"])["assembly_plan"]
+        primary = context.get_artifact(params["primary"])
         part_id = params["part"]
-        if geometry["part_id"] != part_id:
-            raise GenerativeError(f"detail for {part_id!r} received geometry of {geometry['part_id']!r}")
-        trace = {"source": params["geometry"], "subdivision": 0}
+        trace: dict[str, Any] = {}
         context.metadata.setdefault("details", {})[part_id] = trace
-        # No subdivision operator exists yet, so the node records that honestly
-        # rather than pretending the mesh was refined.
-        return {"part_id": part_id, "geometry": geometry["geometry"], "subdivision": 0,
-                "note": "no subdivision operator in this executor; geometry unchanged"}
+        return await refine_assembly_part(
+            self.llm_client, plan, part_id, _assembly_geometries(context), primary, trace,
+        )
 
     async def _assembly_placement_check(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         """Verify one placement reuses its design's geometry instead of rebuilding it.
@@ -631,6 +639,13 @@ class GenerativeAgent(ToolAgent):
     async def _assembly_compose(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         planner = context.get_artifact(params["planner"])
         geometries = _assembly_geometries(context)
+        if "primary" in params:
+            from .composition import compose, parse_joint_placements
+
+            settings = context.get_artifact(params["primary"])["settings"]
+            plan = AssemblyPlan.model_validate(planner["assembly_plan"])
+            scene = compose(plan, parse_joint_placements(settings, plan), geometries)
+            return {"settings": settings, "composition": scene.to_dict()}
         trace: dict[str, Any] = {}
         context.metadata["composition"] = trace
         try:
@@ -642,7 +657,7 @@ class GenerativeAgent(ToolAgent):
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
             raise
-        self._accept_primary(result, geometries, context, planner["assembly_plan"])
+        self._accept_primary(result["composition"], geometries, context, planner["assembly_plan"])
         return result
 
     def _accept_primary(self, composition: Any, geometries: dict[str, Any],
@@ -963,12 +978,15 @@ def _assembly_round(context: ExecutionContext, round_number: int, plan: dict[str
         stage: {part_id: summary(trace) for part_id, trace in metadata.get(stage, {}).items()}
         for stage in ("geometry", "materials")
     }
-    traces = (planning, visual_review or {}, composition, *parts["geometry"].values(), *parts["materials"].values())
+    details = metadata.get("details", {})
+    traces = (planning, visual_review or {}, composition, *parts["geometry"].values(), *parts["materials"].values(),
+              *details.values())
     return {
         "round": round_number,
         "model_calls": sum(trace.get("model_calls", trace.get("attempts", 0)) for trace in traces),
         "retries_within_round": sum(max(0, trace.get("attempts", 0) - 1) for trace in traces),
         "planning": planning, "composition": composition, **parts,
+        **({"details": details} if details else {}),
         **({"visual_review": visual_review} if visual_review is not None else {}),
         **({"plan": plan} if plan is not None else {}),
     }
@@ -1070,11 +1088,12 @@ def _assembly_trace_for(context: ExecutionContext, step: PipelineStep) -> dict[s
 
 
 def _assembly_geometries(context: ExecutionContext) -> dict[str, dict[str, Any]]:
-    return {
-        artifact["part_id"]: artifact["geometry"]
-        for artifact in context.artifacts.values()
-        if "geometry" in artifact and "part_id" in artifact
-    }
+    meshes = {}
+    for artifact in context.artifacts.values():
+        if "geometry" in artifact and "part_id" in artifact and "instance" not in artifact:
+            if "ledger" in artifact or artifact["part_id"] not in meshes:
+                meshes[artifact["part_id"]] = artifact["geometry"]
+    return meshes
 
 
 def _assembly_cache(
@@ -1084,7 +1103,8 @@ def _assembly_cache(
     return {
         "round": round_number,
         "parts": {part["id"]: part for part in plan["parts"]},
-        "geometry": {a["part_id"]: a for a in previous.artifacts.values() if "geometry" in a},
+        "geometry": {a["part_id"]: a for a in previous.artifacts.values()
+                     if "geometry" in a and "instance" not in a and "ledger" not in a},
         "geometry_feedback": {
             instance["part"]: conflict["diagnostic"] for instance in plan["instances"] if instance["id"] in affected
         },
@@ -1130,7 +1150,9 @@ def _step_evidence(
             key = geometry["part_id"]
         elif isinstance(result, dict):
             key = result.get("part_id")
-    elif step.function == "assembly_compose":
+    elif step.function == "assembly_part_detail":
+        section, key = "details", params["part"]
+    elif step.function in ("assembly_compose", "assembly_primary"):
         section = "composition"
     if section is not None:
         traces = context.metadata.get(section)
@@ -1783,6 +1805,9 @@ class Orchestrator:
                         # cycles, forward-only edges and the expansion ceiling now,
                         # before any new node can run.
                         validate_steps(plan.steps)
+                elif step.outcome == Outcome.BLOCKED.value and step.function == "assembly_part_detail":
+                    context.metadata.setdefault("failed_step", step.name)
+                    context.metadata.setdefault("error", step.error)
                 elif step.status == StepStatus.FAILED:
                     context.metadata.setdefault("failed_step", step.name)
                     context.metadata.setdefault("error", step.error)
@@ -1802,6 +1827,8 @@ class Orchestrator:
         """
         root = context.variables.get("assembly_cache_dir")
         if not root or step.key is None or step.function not in _CACHEABLE_FUNCTIONS:
+            return None, None
+        if step.function == "assembly_part_material" and "ledger" in context.get_artifact(step.params["geometry"]):
             return None, None
         cache = AssemblyCache(root)
         profile = (context.variables.get("quality_profile") or "preview")
@@ -1952,28 +1979,31 @@ class Orchestrator:
             ))
             placement_steps.append(placement_id)
 
-        # Detail is an expensive pass and runs only for designs that ask for it.
-        detail_parts = [part for part in assembly["parts"] if part.get("detail")]
-        if geometry:
+        detail_parts = [part for part in assembly["parts"] if part.get("detail")] if geometry else []
+        extra: dict[str, str] = {}
+        if detail_parts:
+            primary_id = f"{plan.session_id}_primary"
+            extra["primary"] = primary_id
+            plan.steps.append(PipelineStep(
+                id=primary_id, name="Primary Acceptance", agent="generative", function="assembly_primary",
+                params={"planner": planner.id}, depends_on=placement_steps, pass_name=Pass.BUILD_PRIMARY.value,
+                key=str(StepKey(Pass.BUILD_PRIMARY, "assembly", "accept")), executor=Executor.LLM.value,
+            ))
+            # Serialize edits: validation sees the latest accepted neighbours.
+            previous_id = primary_id
             for part in detail_parts:
                 part_id = part["id"]
+                index = designs.index(part_id)
+                detail_id = f"{plan.session_id}_detail_{part_id}"
                 plan.steps.append(PipelineStep(
-                    id=f"{plan.session_id}_detail_{part_id}",
-                    name=f"Detail Refinement: {part_id}",
-                    agent="generative",
+                    id=detail_id, name=f"Detail Refinement: {part_id}", agent="generative",
                     function="assembly_part_detail",
-                    params={"planner": planner.id, "part": part_id,
-                            "geometry": f"{plan.session_id}_part_{part_id}"},
-                    depends_on=[f"{plan.session_id}_part_{part_id}"],
-                    pass_name=Pass.DETAIL.value,
-                    key=str(StepKey(Pass.DETAIL, part_id, "detail", "subdivide")),
-                    executor=Executor.CPU.value,
+                    params={"planner": planner.id, "part": part_id, **extra},
+                    depends_on=[previous_id], pass_name=Pass.DETAIL.value,
+                    key=str(StepKey(Pass.DETAIL, part_id, "detail")), executor=Executor.LLM.value,
                 ))
-        context_skip = [
-            part["id"] for part in assembly["parts"]
-            if part.get("detail") is None and part.get("decor")
-        ]
-        plan.metadata["detail_skipped"] = context_skip
+                geometry_steps[index] = detail_id
+                previous_id = detail_id
 
         if materials:
             for part_id, mesh_step_id in zip(designs, geometry_steps, strict=True):
@@ -1985,7 +2015,7 @@ class Orchestrator:
                     agent="generative",
                     function="assembly_part_material",
                     params={"planner": planner.id, "geometry": mesh_step_id},
-                    depends_on=[mesh_step_id],
+                    depends_on=list(dict.fromkeys([mesh_step_id, previous_id])) if detail_parts else [mesh_step_id],
                     pass_name=Pass.SURFACE.value,
                     key=str(StepKey(Pass.SURFACE, part_id, "material")),
                     executor=Executor.LLM.value,
@@ -2012,7 +2042,7 @@ class Orchestrator:
                 name="Assembly Composition",
                 agent="generative",
                 function="assembly_compose",
-                params={"planner": planner.id},
+                params={"planner": planner.id, **extra},
                 depends_on=dependencies,
                 pass_name=Pass.EXPORT.value,
                 key=str(StepKey(Pass.EXPORT, assembly.get("name") or "assembly", "compose")),

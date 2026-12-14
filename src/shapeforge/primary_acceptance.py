@@ -13,12 +13,13 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .assembly import Identifier
+from .assembly_passes import digest_inputs
 from .geometry import Vec3
 from .path3d import add, cross, dot, mul, sub
 from .recipe_types import RecipeModel
 
 Tolerance = Annotated[float, Field(gt=0, le=0.05)]
-Tag = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_:-]{0,39}$")]
+Tag = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_:-]{0,511}$")]
 Axis = Literal["x", "y", "z"]
 _CONTACT = 1e-6
 
@@ -378,17 +379,23 @@ def placed_world(part: dict[str, Any], instance: Any, name: str) -> Placed:
     """
     from .core import Transform
 
-    vertices = [tuple(v) for v in part["vertices_m"]]
-    faces = [tuple(f) for f in part["faces"]]
+    vertices = part["vertices_m"]
+    # Instance.location is the box centre, not the local minimum.
+    cx, cy, cz = ((min(row) + max(row)) / 2 for row in zip(*vertices, strict=True))
     transform = Transform(location=tuple(instance.location), rotation=tuple(instance.rotation))
-    placed = [transform.apply(vertex) for vertex in vertices]
-    labels: list[str] = []
+    placed = [transform.apply((x - cx, y - cy, z - cz)) for x, y, z in vertices]
+    return Placed(name, placed, [(a, b, c) for a, b, c in part["faces"]], face_labels(part))
+
+
+def face_labels(part: dict[str, Any]) -> list[str]:
+    """Ranges refer to triangle indices, independent of JSON key order."""
+    labels = ["wall:outer"] * len(part["faces"])
     for surface, frame in (part.get("surfaces") or {}).items():
         for start, end in frame.get("face_ranges", []):
-            labels.extend([surface] * (end - start))
-    if len(labels) != len(faces):
-        labels = labels or ["wall:outer"] * len(faces)
-    return Placed(name, placed, faces, labels)
+            if not 0 <= start <= end <= len(labels):
+                raise ValueError(f"invalid face range for {surface}")
+            labels[start:end] = [surface] * (end - start)
+    return labels
 
 
 def accept_composition(
@@ -397,12 +404,15 @@ def accept_composition(
     """Run the F16 gate over every placed instance and publish one verdict."""
     problems: list[dict[str, str]] = []
     locks: dict[str, Any] = {}
+    digests: dict[str, str] = {}
     unverified: list[str] = []
     checked = 0
     # compose_assembly publishes a plain dict; the solver keeps a dataclass.
     # Accept either so the gate reads the same placements Blender receives.
     instances = (composition.instances if hasattr(composition, "instances")
                  else [_InstanceView(item) for item in composition.get("instances", ())])
+    if not instances:
+        problems.append({"rule": "missing_instances", "detail": "no placements to check", "route": "design"})
     for instance in instances:
         geometry = geometries.get(instance.part)
         if not geometry or not geometry.get("vertices_m"):
@@ -422,8 +432,13 @@ def accept_composition(
         for violation in accept_primary(placed, brief):
             problems.append(violation.to_dict())
         checked += 1
-        locks[instance.id] = {"bounds_m": [list(placed.bounds()[0]), list(placed.bounds()[1])],
-                              "surfaces": sorted(set(placed.labels))}
+        if instance.part not in digests:
+            digests[instance.part] = digest_inputs(geometry)
+        digest = digests[instance.part]
+        locks[instance.id] = PrimaryLock(
+            design=instance.part, reference_sha256=digest, check_sha256=digest,
+            bounds_m=placed.bounds(), surfaces=tuple(sorted(set(placed.labels))), max_deviation_m=1e-6,
+        ).model_dump(mode="json")
     if problems:
         verdict = "rejected"
     elif unverified:

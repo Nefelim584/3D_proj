@@ -40,6 +40,7 @@ __all__ = [
     "AnchorSpec",
     "AssemblyDraft",
     "AssemblyPlan",
+    "DetailIntent",
     "InstanceSpec",
     "JointEnd",
     "JointSpec",
@@ -98,6 +99,17 @@ class SurfaceIntent(_AssemblyModel):
     visible_pattern: StrictBool
 
 
+class DetailIntent(_AssemblyModel):
+    """What to refine, before the primary mesh supplies the working region."""
+
+    id: Identifier
+    purpose: Purpose
+    face: SignedAxis
+    kind: Literal["groove", "ribs", "bevel", "pad", "micro", "color"]
+    priority: Literal["requested", "necessary", "optional"]
+    depends_on: Annotated[tuple[Identifier, ...], Field(max_length=8)] = ()
+
+
 class _PartLayout(_AssemblyModel):
     """Local reference frame of a design before its joints are indexed."""
 
@@ -107,16 +119,23 @@ class _PartLayout(_AssemblyModel):
     up: SignedAxis
     front: SignedAxis
     surface: SurfaceIntent | None = None
+    detail: Annotated[tuple[DetailIntent, ...], Field(max_length=8)] = ()
 
     @model_serializer(mode="wrap")
     def _omit_unspecified_surface(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data = handler(self)
         if self.surface is None:
             data.pop("surface", None)
+        if not self.detail:
+            data.pop("detail", None)
         return data
 
     @model_validator(mode="after")
     def _validate_local_frame(self) -> Self:
+        if self.detail:
+            from .detail_plan import order_plans
+
+            order_plans(list(self.detail))
         if self.up[1] == self.front[1]:
             raise ValueError("up and front must be orthogonal signed axes")
         return self

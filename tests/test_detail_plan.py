@@ -1,11 +1,14 @@
 """F17: details are planned per region, ordered, proven and recorded."""
 
+from dataclasses import dataclass
+
 import pytest
 
 from shapeforge.detail_plan import (
     DetailLedger,
     DetailPlan,
     FeatureRegion,
+    apply_plan,
     conflicts,
     effect_measured,
     intact,
@@ -61,15 +64,15 @@ def test_micro_relief_and_colour_go_to_the_map_pass_not_geometry():
     ledger = plan_details([plan("grain", method="tag", impact="micro"),
                            plan("tint", method="tag", impact="color"),
                            plan("slot", method="extrude_faces")], {"wall:outer"})
-    assert ledger.geometry == ["slot"]
+    assert not ledger.geometry and "slot" in ledger.planned
     assert set(ledger.deferred) == {"grain", "tint"}
     assert ledger.report()["duplicated"] == []
 
 
-def test_optional_silhouette_change_is_deferred_but_requested_is_built():
+def test_optional_silhouette_is_rejected_without_claiming_unbuilt_geometry():
     ledger = plan_details([plan("bump", priority="optional", impact="silhouette"),
                            plan("groove", impact="silhouette")], {"wall:outer"})
-    assert ledger.geometry == ["groove"] and "bump" in ledger.deferred
+    assert ledger.geometry == [] and set(ledger.skipped) == {"bump"}
 
 
 def test_missing_surface_and_narrow_contact_are_reported_not_silently_built():
@@ -80,7 +83,7 @@ def test_missing_surface_and_narrow_contact_are_reported_not_silently_built():
                           {"wall:outer": .045})
     assert "less than" in ledger.skipped["rim"]
     ok = plan_details([plan("rim", keepout=.004, size=.008)], {"wall:outer"}, {"wall:outer": .045})
-    assert ok.geometry == ["rim"]
+    assert not ok.skipped and not ok.geometry
 
 
 def test_feature_region_requires_the_whole_tool_inside_the_bounds():
@@ -131,3 +134,108 @@ def test_method_and_impact_must_agree(method, impact, ok):
     else:
         with pytest.raises(ValueError):
             build()
+
+
+@dataclass(frozen=True)
+class _Part:
+    metrics: dict
+
+
+def _executor(delta, *, drop=(), raise_on=None):
+    def run(part, detail):
+        if raise_on == detail.id:
+            raise ValueError("inset is limited by the surface")
+        updated = {key: value for key, value in part.metrics.items() if key not in drop}
+        updated[detail.effect] = updated.get(detail.effect, 0.0) + delta
+        return _Part(updated)
+
+    return run
+
+
+def test_ledger_only_claims_what_the_executor_actually_applied():
+    base = _Part({"detail_depth": 0.0, "opening_area": .012})
+    applied, ledger = apply_plan(base, [plan("groove", size=.002)], _executor(.002))
+    assert ledger.geometry == ["groove"] and ledger.skipped == {}
+    assert applied.metrics["detail_depth"] == pytest.approx(.002)
+
+
+def test_rejected_patch_is_reported_skipped_and_the_part_is_untouched():
+    base = _Part({"detail_depth": 0.0, "opening_area": .012})
+    result, ledger = apply_plan(base, [plan("groove")], _executor(.002, raise_on="groove"))
+    assert ledger.geometry == [] and "inset is limited" in ledger.skipped["groove"]
+    assert result == base
+
+
+def test_patch_that_does_not_change_the_measurement_is_not_reported_as_built():
+    base = _Part({"detail_depth": 0.0})
+    _, ledger = apply_plan(base, [plan("groove", size=.002)], _executor(0.0))
+    assert ledger.geometry == [] and "changed by 0" in ledger.skipped["groove"]
+
+
+def test_patch_that_breaks_another_region_rolls_back_only_itself():
+    base = _Part({"detail_depth": 0.0, "opening_area": .012})
+    _, ledger = apply_plan(base, [plan("groove")], _executor(.002, drop=("opening_area",)))
+    assert ledger.geometry == [] and "opening_area disappeared" in ledger.skipped["groove"]
+
+
+def test_one_failed_optional_patch_does_not_stop_the_next_required_one():
+    base = _Part({"detail_depth": 0.0, "detail_count": 0})
+    plans = [plan("bad", priority="optional", effect="detail_count"),
+             plan("good", effect="detail_count")]
+    calls = []
+
+    def run(part, detail):
+        calls.append(detail.id)
+        if detail.id == "bad":
+            raise ValueError("no room")
+        return _Part({**part.metrics, "detail_count": 1})
+
+    _, ledger = apply_plan(base, plans, run)
+    # Requested runs before optional; the failed optional patch does not stop it.
+    assert calls == ["good", "bad"]
+    assert ledger.geometry == ["good"]
+    assert "no room" in ledger.skipped["bad"]
+
+
+def test_a_failing_patch_cannot_corrupt_the_state_the_next_patch_sees():
+    base = _Part({"detail_depth": 0.0, "opening_area": .012})
+    seen: list[float] = []
+
+    def careless(part, detail):
+        if detail.id == "first":
+            part.metrics["opening_area"] = 0.0  # writes in place, then fails
+            raise ValueError("no room")
+        seen.append(part.metrics["opening_area"])
+        return _Part({**part.metrics, "detail_depth": detail.size_m})
+
+    plans = [plan("first", priority="requested"), plan("second", size=.002)]
+    _, ledger = apply_plan(base, plans, careless)
+    assert base.metrics["opening_area"] == .012           # accepted mesh untouched
+    assert seen == [.012]                                  # next patch saw clean state
+    assert ledger.geometry == ["second"] and "no room" in ledger.skipped["first"]
+
+
+def test_failed_required_feature_is_recorded_apart_from_optional_decor():
+    base = _Part({"detail_depth": 0.0, "detail_count": 0})
+
+    def run(part, detail):
+        raise ValueError("no room on the surface")
+
+    required = plan("groove", priority="necessary", effect="detail_depth")
+    _, ledger = apply_plan(base, [required, plan("trim", priority="optional")], run)
+    assert set(ledger.required_failed) == {"groove"}
+    assert set(ledger.skipped) == {"groove", "trim"}
+    assert ledger.report()["required_failed"] == {"groove": "ValueError: no room on the surface"}
+
+
+def test_a_patch_that_trips_the_primary_lock_is_rolled_back():
+    base = _Part({"detail_depth": 0.0, "opening_area": .012})
+    _, ledger = apply_plan(base, [plan("groove")], _executor(.002),
+                           lock_check=lambda candidate: "opening area changed")
+    assert ledger.geometry == [] and "primary lock" in ledger.skipped["groove"]
+
+
+def test_nothing_applied_returns_the_accepted_mesh_unchanged():
+    base = _Part({"detail_depth": 0.0})
+    result, ledger = apply_plan(base, [plan("groove")], _executor(0.0))
+    assert result == base and ledger.geometry == []

@@ -8,6 +8,7 @@ deferred, so a relief is never produced twice (mesh *and* normal map).
 
 from __future__ import annotations
 
+import copy
 import math
 from collections import defaultdict
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field, model_validator
 
+from .assembly import DetailIntent
 from .geometry import Vec3
 from .recipe_types import RecipeModel
 
@@ -30,11 +32,11 @@ _METHOD_ORDER = {"solidify": 0, "extrude_faces": 1, "inset": 2, "edge_bevel": 3,
 
 class FeatureRegion(RecipeModel):
     """Where a detail may act, in the part's local metres."""
-    surface: Tag
+    surface: str = Field(min_length=1, max_length=511)
     origin_m: list[float] = Field(default_factory=lambda: [0., 0., 0.], min_length=3, max_length=3)
-    normal: list[float] | None = None
-    bounds_m: list[list[float]] | None = Field(default=None, max_length=2)
-    tool_radius_m: float = Field(gt=0, le=.5)
+    normal: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    bounds_m: list[list[float]] | None = Field(default=None, min_length=2, max_length=2)
+    tool_radius_m: float = Field(gt=0)
     keepout_m: float = Field(default=0., ge=0, le=.1)
 
     @model_validator(mode="after")
@@ -47,14 +49,11 @@ class FeatureRegion(RecipeModel):
 
     def contains(self, point: Vec3) -> bool:
         """The whole tool must fit: a centre inside a keep-out zone is not enough."""
-        x, y, z = self.origin_m
-        centre: Vec3 = (x, y, z)
-        if self.bounds_m is not None:
-            low, high = self.bounds_m
-            for i in range(3):
-                if point[i] - self.tool_radius_m < low[i] - 1e-12 or point[i] + self.tool_radius_m > high[i] + 1e-12:
-                    return False
-        return math.dist(point, centre) <= 1e9
+        if self.bounds_m is None:
+            return True
+        low, high = self.bounds_m
+        radius = self.tool_radius_m + self.keepout_m
+        return all(low[i] + radius - 1e-12 <= point[i] <= high[i] - radius + 1e-12 for i in range(3))
 
 
 class DetailPlan(RecipeModel):
@@ -82,23 +81,23 @@ class DetailPlan(RecipeModel):
         return self
 
 
-class Grid(RecipeModel):
-    """A repeating pattern, handed to the map pass instead of the mesh."""
-    id: Tag
-    region: FeatureRegion
-    pitch_m: Tolerance
-    depth_m: Tolerance
-
-
 class DetailLedger(RecipeModel):
     planned: list[Tag]
     geometry: list[Tag] = Field(default_factory=list)
     deferred: dict[Tag, str] = Field(default_factory=dict)
     skipped: dict[Tag, str] = Field(default_factory=dict)
+    #: A required feature that could not be built is a design failure, not decor.
+    required_failed: dict[Tag, str] = Field(default_factory=dict)
+
+    def refuse(self, feature: str, priority: Priority, reason: str) -> None:
+        self.skipped[feature] = reason
+        if priority != "optional":
+            self.required_failed[feature] = reason
 
     def report(self) -> dict[str, Any]:
         return {"planned": len(self.planned), "geometry": len(self.geometry),
                 "deferred": dict(self.deferred), "skipped": dict(self.skipped),
+                "required_failed": dict(self.required_failed),
                 "duplicated": sorted(set(self.geometry) & set(self.deferred))}
 
 
@@ -109,16 +108,23 @@ class Conflict:
     reason: str
 
 
-def order_plans(plans: list[DetailPlan]) -> list[DetailPlan]:
+def order_plans[T: (DetailIntent, DetailPlan)](plans: list[T]) -> list[T]:
     """Requested, then necessary, then optional; large work before its rims."""
     rank = {"requested": 0, "necessary": 1, "optional": 2}
-    ordered = sorted(plans, key=lambda p: (rank[p.priority], _METHOD_ORDER[p.method], p.id))
-    # A dependency may not follow its consumer, even if its priority is lower.
+
+    def key(p: DetailIntent | DetailPlan) -> tuple[int, int, float, str]:
+        if isinstance(p, DetailIntent):
+            return rank[p.priority], {'bevel': 3, 'micro': 4, 'color': 4}.get(p.kind, 1), 0., p.id
+        return rank[p.priority], _METHOD_ORDER[p.method], -p.size_m, p.id
+
+    ordered = sorted(plans, key=key)
     by_id = {plan.id: plan for plan in ordered}
-    done: list[DetailPlan] = []
+    if len(by_id) != len(plans):
+        raise ValueError("duplicate detail ID")
+    done: list[T] = []
     visiting: set[str] = set()
 
-    def emit(plan: DetailPlan) -> None:
+    def emit(plan: T) -> None:
         if plan.id in {done_plan.id for done_plan in done}:
             return
         if plan.id in visiting:
@@ -169,21 +175,19 @@ def plan_details(requested: list[DetailPlan], surfaces: set[str],
     ledger = DetailLedger(planned=[p.id for p in requested])
     for plan in requested:
         if plan.region.surface not in surfaces:
-            ledger.skipped[plan.id] = f"surface {plan.region.surface!r} does not exist"
+            ledger.refuse(plan.id, plan.priority, f"surface {plan.region.surface!r} does not exist")
             continue
         if plan.impact in ("micro", "color"):
             ledger.deferred[plan.id] = "belongs to the map pass"
             continue
         if (clearance := contacts.get(plan.region.surface)) is not None:
             if plan.region.keepout_m > clearance - plan.size_m:
-                ledger.skipped[plan.id] = (
-                    f"keep-out {plan.region.keepout_m:g} m leaves less than {plan.size_m:g} m "
-                    f"clear of the {clearance:g} m contact")
+                ledger.refuse(plan.id, plan.priority,
+                              f"keep-out {plan.region.keepout_m:g} m leaves less than {plan.size_m:g} m "
+                              f"clear of the {clearance:g} m contact")
                 continue
         if plan.priority == "optional" and plan.impact == "silhouette":
-            ledger.deferred[plan.id] = "optional silhouette change is not applied silently"
-            continue
-        ledger.geometry.append(plan.id)
+            ledger.refuse(plan.id, plan.priority, "optional silhouette change is not permitted")
     return ledger
 
 
@@ -193,9 +197,13 @@ def effect_measured(before: dict[str, Any], after: dict[str, Any], plan: DetailP
     if key not in after:
         return False, f"{plan.id}: no recorded measurement for {key!r}"
     delta = abs(after[key] - before.get(key, 0.0))
+    if not math.isfinite(delta):
+        return False, f"{plan.id}: invalid measurement for {key}"
     if plan.impact == "pattern":
         expected = plan.count
-        return (after[key] == expected, f"{plan.id}: {after[key]} elements, expected {expected}")
+        return (delta == expected, f"{plan.id}: {delta} elements, expected {expected}")
+    if plan.impact == "body":
+        return delta > 0, f"{plan.id}: area changed by {delta:.6g} m²"
     if delta < plan.size_m * 0.5:
         return False, f"{plan.id}: {key} changed by {delta:.6g} m, expected about {plan.size_m:g} m"
     return True, f"{plan.id}: {key} changed by {delta:.6g} m"
@@ -211,3 +219,44 @@ def intact(before: dict[str, Any], after: dict[str, Any], lock_tolerance: float)
             if abs(after[key] - value) > lock_tolerance and not key.startswith("detail_"):
                 broken.append(f"{key} moved by {after[key] - value:.6g}")
     return broken
+
+
+def apply_plan[T](part: T, plans: list[DetailPlan], executor: Any, lock_check: Any = None,
+                  *, ledger: DetailLedger | None = None) -> tuple[T, DetailLedger]:
+    """Only a measured, lock-preserving candidate replaces the current branch."""
+    if ledger is None:
+        ledger = DetailLedger(planned=[p.id for p in plans])
+        plans = order_plans(plans)
+    current = part
+    for plan in plans:
+        if plan.id in ledger.geometry:
+            raise ValueError(f'duplicate detail ID: {plan.id}')
+        if plan.id in ledger.skipped or plan.id in ledger.deferred:
+            continue
+        missing = [key for key in plan.depends_on if key not in ledger.geometry]
+        if missing:
+            ledger.refuse(plan.id, plan.priority, f"unbuilt dependencies: {missing}")
+            continue
+        if plan.impact in ("micro", "color"):
+            ledger.deferred[plan.id] = "belongs to the map pass"
+            continue
+        if plan.priority == "optional" and plan.impact == "silhouette":
+            ledger.refuse(plan.id, plan.priority, "optional silhouette change is not permitted")
+            continue
+        before = getattr(current, "metrics")
+        try:
+            candidate = executor(copy.deepcopy(current), plan)
+            after = candidate.metrics
+            produced, why = effect_measured(before, after, plan)
+            if not produced:
+                raise ValueError(why)
+            if broken := intact(before, after, plan.size_m):
+                raise ValueError("patch broke " + ", ".join(broken))
+            if lock_check is not None and (refusal := lock_check(candidate)):
+                raise ValueError(f"primary lock: {refusal}")
+        except (ValueError, RuntimeError) as exc:
+            ledger.refuse(plan.id, plan.priority, f"{type(exc).__name__}: {exc}")
+            continue
+        current = candidate
+        ledger.geometry.append(plan.id)
+    return current, ledger

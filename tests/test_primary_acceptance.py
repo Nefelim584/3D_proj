@@ -246,7 +246,7 @@ def test_orchestrator_publishes_the_primary_gate_from_a_real_composition(monkeyp
     from shapeforge.orchestrator import GenerativeAgent
     from shapeforge.types import ExecutionContext, PipelineBranch
 
-    composition = _scene()
+    composition = {"composition": _scene().to_dict(), "settings": {"joints": []}}
     monkeypatch.setattr(module, "compose_assembly", lambda *a, **k: _async(composition))
     agent = object.__new__(GenerativeAgent)
     agent.llm_client = None
@@ -308,7 +308,7 @@ def test_orchestrator_records_unverified_when_a_design_has_no_brief(monkeypatch)
     from shapeforge.orchestrator import GenerativeAgent
     from shapeforge.types import ExecutionContext, PipelineBranch
 
-    composition = _scene()
+    composition = {"composition": _scene().to_dict(), "settings": {"joints": []}}
     monkeypatch.setattr(module, "compose_assembly", lambda *a, **k: _async(composition))
     agent = object.__new__(GenerativeAgent)
     agent.llm_client = None
@@ -338,3 +338,50 @@ def test_gate_reads_the_serialized_composition_the_orchestrator_actually_has():
                             (-.05, -.05, .2), (.05, -.05, .2), (.05, .05, .2), (-.05, .05, .2)]
     rejected = accept_composition(serialized, {"pin": square}, {"pin": round_brief})
     assert rejected["verdict"] == "rejected"
+
+
+@pytest.mark.parametrize(("verdict", "runs"), [("ok", True), ("rejected", False), ("unverified", False)])
+def test_detail_step_actually_runs_or_is_blocked_by_the_primary_verdict(verdict, runs):
+    """The gate is exercised through the real executor, not just gate_blocks."""
+    import asyncio
+    from datetime import datetime
+
+    from shapeforge.assembly_passes import Outcome
+    from shapeforge.orchestrator import Orchestrator
+    from shapeforge.types import ExecutionContext, ExecutionPlan, PipelineBranch, PipelineStep, StepStatus
+
+    calls: list[str] = []
+
+    async def detail_work(*args, **kwargs):
+        calls.append("ran")
+        return {"patched": True}
+
+    orchestrator = Orchestrator(session_store=_store())
+    # Functions are registered on the agent that owns the step, not on the router.
+    orchestrator.agents["generative"].register_function("subdivide_part", detail_work)
+    plan = ExecutionPlan(
+        session_id="s", user_prompt="p", branch=PipelineBranch.ASSEMBLY, created_at=datetime.now(),
+        steps=[PipelineStep(id="detail", name="Detail", agent="generative",
+                            function="subdivide_part", params={},
+                            pass_name="detail")],
+    )
+    context = ExecutionContext(session_id="s", user_prompt="p", branch=PipelineBranch.ASSEMBLY)
+    context.metadata["gates"] = {"silhouette": "ok", "solid": "ok", "primary": verdict}
+    asyncio.run(orchestrator._execute_steps(plan, context))
+    step = plan.steps[0]
+    if runs:
+        assert calls == ["ran"] and step.status is StepStatus.COMPLETED
+    else:
+        assert calls == []
+        assert step.status is StepStatus.SKIPPED
+        assert step.outcome == Outcome.BLOCKED.value
+        assert "primary" in (step.error or "")
+
+
+def _store():
+    import tempfile
+    from pathlib import Path
+
+    from shapeforge.session import SessionStore
+
+    return SessionStore(Path(tempfile.mkdtemp()))

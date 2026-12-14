@@ -25,6 +25,8 @@ from .assembly_preview import preview_layout
 from .assembly_repair import structure_digest
 from .assembly_schema import fragment_schema, geometry_schema, with_refusal
 from .composition import Composition, PlacementConflict, compose, joint_roll_frames, parse_joint_placements
+from .detail_mesh import Branch, Dimensions, Patch, edit, local_view, plan_patch
+from .detail_plan import DetailLedger, apply_plan, order_plans
 from .generative import GenerativeError
 from .geometry_recipe import REGISTRY, FeaturePlan, Operation, build_recipe, check_graph, validate_fragment
 from .llm_clients import LLMClient
@@ -36,6 +38,7 @@ from .part_operations import (
     prepare_assembly_operations,
     tessellation_provenance,
 )
+from .primary_acceptance import PrimaryLock, accept_primary, briefs_from_plan, placed_world
 from .quality_profile import active_profile
 from .tracing import trace_completion
 from .wire_json import decode_json_object
@@ -61,6 +64,12 @@ surface: {"description":"this part's own color and material","visible_pattern":f
 Write purpose and surface.description in the user's language. Copy every requested color word verbatim
 into the corresponding surface.description, even on wood or metal. Keep other parts their natural color.
 Set visible_pattern true only for a requested visible pattern. Do not copy another part's finish.
+For secondary features add detail:[{"id":"channels","purpose":"three grooves 2 mm deep","face":"+z",
+"kind":"groove","priority":"requested","depends_on":[]}]. Copy exact counts and dimensions into purpose.
+Kinds: groove, ribs, bevel, pad, micro, color. face is the outward signed local axis.
+Use requested first, necessary only for construction, optional only for expressly permitted decor.
+Use visible planar faces without contacts. Reference a groove ID in depends_on for its bevel or a raised
+pad inside it. Exterior bevel changes the silhouette. No invented decoration; [] for smooth parts.
 instances lists every physical piece as {"id":"piece_id","part":"design_id"}. Reuse designs for identical pieces.
 root is one instance ID. Every other instance must connect to root through physical joints.
 A joint is {"a":{"instance":"piece_id","uv":[0.5,0.5],"normal":"+z"},
@@ -285,6 +294,7 @@ def _intent_schema(model: type[BaseModel]) -> dict[str, Any]:
         part = schema["$defs"]["_PartLayout"]
         part["properties"]["surface"] = {"$ref": "#/$defs/SurfaceIntent"}
         part["required"].append("surface")
+        part["required"].append("detail")
     return with_refusal(schema)
 
 
@@ -935,6 +945,8 @@ async def generate_assembly_part(
         "part": {key: value for key, value in part.items() if key != "size_m"},
     }
     request["part"]["extent_m"] = dict(zip("xyz", part["size_m"], strict=True))
+    if part.get("detail"):
+        request["secondary_pass"] = "Build the base only. Leave part.detail to the later local edits."
     sizes = request["part"]["extent_m"]
     revolve_axes = [axis for axis, u, v in ("xyz", "yzx", "zxy") if abs(sizes[u] - sizes[v]) <= 1e-9]
     request["part"]["revolve_axes"] = revolve_axes
@@ -987,13 +999,90 @@ async def generate_assembly_part(
     return result
 
 
+_DETAIL = """Size only this local feature in metres. Never replace the part or supply a mesh.
+Return size_m (depth, pad height or bevel amount), width_m and length_m of ONE element in u and v,
+center_uv_m:[u,v] of the group relative to origin_m, count and pitch_m along u (0 for a single groove).
+Ribs stand in a recessed field; leave one gap all around. Keep the entire footprint inside the outline.
+For bevel use count 1, pitch_m 0 and the region spans; it follows the perimeter or the specified groove.
+keepout_m is the minimum material and seam clearance, at least 0.00001. Respect the brief exactly."""
+
+
+async def refine_assembly_part(
+    client: LLMClient | None, plan: dict[str, Any], part_id: str, meshes: dict[str, dict[str, Any]],
+    primary: dict[str, Any], trace: dict[str, Any],
+) -> dict[str, Any]:
+    validated = AssemblyPlan.model_validate(plan)
+    part = next(p for p in validated.parts if p.id == part_id)
+    placements = parse_joint_placements(primary["settings"], validated)
+    brief = briefs_from_plan(plan)[part_id]
+    locks = {item.id: PrimaryLock.model_validate(primary["acceptance"]["locks"][item.id])
+             for item in validated.instances if item.part == part_id}
+    base = meshes[part_id]
+    branch = Branch.primary(base)
+    ledger = DetailLedger(planned=[item.id for item in part.detail])
+    maps = []
+    trace.update(plans=[], requests={}, model_calls=0)
+    neighbours = _part_input(plan, part_id)["interfaces"]
+
+    def verify(candidate: Branch) -> str | None:
+        data = {"vertices_m": candidate.solid.vertices, "faces": candidate.solid.faces}
+        scene = compose(validated, placements, {**meshes, part_id: data})
+        for instance in scene.instances:
+            if instance.part != part_id:
+                continue
+            lock = locks[instance.id]
+            placed = placed_world(data, instance, instance.id)
+            placed.labels[:] = candidate.solid.labels
+            if any(abs(a-b) > lock.max_deviation_m for pair, ref in zip(placed.bounds(), lock.bounds_m)
+                   for a, b in zip(pair, ref)):
+                return f"{instance.id}: bounds moved"
+            violations = accept_primary(placed, brief, lock)
+            if violations:
+                return "; ".join(v.detail for v in violations)
+        return None
+
+    for item in order_plans(list(part.detail)):
+        missing = [key for key in item.depends_on if key not in ledger.geometry]
+        if missing:
+            ledger.refuse(item.id, item.priority, f"unbuilt dependencies: {missing}")
+            continue
+        attempt: dict[str, Any] = {}
+        trace["requests"][item.id] = attempt
+        try:
+            view = local_view(branch.solid, item, part)
+            request = {"feature": item.model_dump(mode="json"), "region": view,
+                       "adjacent_parts": neighbours[:8]}
+            answer = await _generate_part_artifact(
+                client, f"Detail {part_id}/{item.id}", _DETAIL, request, 2048, "detail", attempt,
+                lambda value: Dimensions.model_validate(value).model_dump(), subject=f"detail {item.id}",
+                schema=with_refusal(Dimensions.model_json_schema()),
+            )
+            patch: Patch = plan_patch(item, view, Dimensions.model_validate(answer))
+        except (ValueError, GenerativeError) as exc:
+            ledger.refuse(item.id, item.priority, str(exc))
+            continue
+        finally:
+            trace["model_calls"] += attempt.get("attempts", 0)
+        record = patch.model_dump(mode="json")
+        trace["plans"].append(record)
+        branch, ledger = apply_plan(branch, [patch], lambda b, p: edit(b, p, part), verify, ledger=ledger)
+        if patch.id in ledger.deferred:
+            maps.append(record)
+    trace.update(ledger=ledger.model_dump(), measurements=branch.metrics)
+    if ledger.required_failed:
+        raise GenerativeError(f"{part_id}: required detail failed: {ledger.required_failed}")
+    return {"part_id": part_id, "geometry": branch.geometry(base), "maps": maps, "ledger": trace["ledger"]}
+
+
 def material_inputs(part: dict[str, Any], geometry: dict[str, Any]) -> dict[str, Any]:
     """The same part-local inputs govern material generation and reuse."""
     operations = geometry.get("operations", [])
     if "recipe" in geometry:
         operations = [{"op": step["op"], **step["params"]} for step in geometry["recipe"]["operations"]]
+    detail = geometry.get("details", {}).get("plans", [])
     return {
         "part": {key: part[key] for key in ("id", "purpose", "size_m", "up", "front", "surface") if key in part},
+        **({"built_relief": [p["id"] for p in detail]} if detail else {}),
         "geometry": {"method": geometry["method"], "operations": [
             {key: step[key] for key in ("op", "axis", "amount", "amount_m", "tag") if key in step}
             for step in operations
@@ -1029,11 +1118,20 @@ async def generate_assembly_material(
         "object": plan["name"],
         **material_inputs(part, geometry),
     }
+    if maps := trace.get("maps"):
+        request["maps"] = maps
+    if "built_relief" in request:
+        request["relief_rule"] = "Never duplicate built_relief in a texture or normal map."
 
     def validate(payload: dict[str, Any]) -> dict[str, Any]:
         if set(payload) != {"part", "material"} or payload["part"] != part_id:
             raise ValueError(f"expected only material and part={part_id!r}")
-        return parse_part_material(payload["material"]).to_dict()
+        material = parse_part_material(payload["material"])
+        if material.texture and material.texture.relief_m and "built_relief" in request:
+            micro = [p for p in request.get("maps", ()) if p["impact"] == "micro"]
+            if not micro or material.texture.relief_m > max(p["size_m"] for p in micro):
+                raise ValueError("relief already built in geometry; only deferred micro relief is allowed")
+        return material.to_dict()
 
     schema = with_refusal({
         "type": "object",

@@ -477,6 +477,29 @@ def _camera(scene: AssemblyScene, config: dict[str, Any], aspect: float) -> dict
 
 def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = False) -> dict[str, Any]:
     geometry = _object(value, f"geometry for part {part_id!r}")
+    if "details" in geometry:
+        from .detail_mesh import rebuild
+
+        details = _object(geometry["details"], "details")
+        if geometry.get("method") == "recipe":
+            _keys(details, "details", {"plans"})
+            source = {"method": "recipe", "recipe": geometry.get("recipe")}
+        else:
+            _keys(details, "details", {"primary", "plans"})
+            source = _object(details["primary"], "primary")
+            if "details" in source or source.get("method") not in ("mesh", "procedural"):
+                raise AssemblySceneError("invalid detail source")
+        base = _parse_geometry(source, part, part_id)
+        try:
+            regenerated = rebuild(base, part, details["plans"])
+        except ValueError as exc:
+            raise AssemblySceneError(f"invalid details for part {part_id!r}: {exc}") from exc
+        if set(geometry) != set(regenerated) or any(
+            geometry[key] != regenerated[key] for key in ("method", "details", "operations") if key in regenerated
+        ):
+            raise AssemblySceneError(f"stale detail source for {part_id!r}")
+        _check_cached_recipe(regenerated, geometry, part_id, dense=dense)
+        return regenerated
     if geometry.get("method") == "recipe":
         return _parse_recipe_geometry(geometry, part, part_id, dense=dense)
     # ``fit`` is optional because interpretation of ``vertices_m`` did not

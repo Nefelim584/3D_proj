@@ -932,7 +932,7 @@ def _build_assembly_report(
     metadata = execution.metadata if execution else {}
     geometry = stage != "plan"
     plan: dict[str, Any] = {}
-    designs = []
+    designs: dict[str, dict[str, Any]] = {}
     materials = []
     composition: dict[str, Any] = {}
     if execution is not None:
@@ -943,15 +943,18 @@ def _build_assembly_report(
                 materials.append(artifact)
             elif "composition" in artifact:
                 composition = artifact
-            elif "part_id" in artifact:
-                designs.append(artifact)
+            elif "part_id" in artifact and "instance" not in artifact:
+                key = artifact["part_id"]
+                if "ledger" in artifact or key not in designs:
+                    designs[key] = ({"part_id": key, "geometry": artifact["geometry"]}
+                                    if "ledger" in artifact else artifact)
     report: dict[str, Any] = {
         "status": "ok",
         "session_id": execution.session_id if execution else None,
         "prompt": prompt,
         "branch": execution.branch.value if execution else PipelineBranch.ASSEMBLY.value,
         "plan": plan,
-        "part_geometries" if geometry else "part_designs": designs,
+        "part_geometries" if geometry else "part_designs": list(designs.values()),
         "steps": metadata.get("steps", []),
         "outputs": {
             "plan": None,
@@ -960,6 +963,9 @@ def _build_assembly_report(
     }
     if "assembly_planning" in metadata:
         report["planning"] = metadata["assembly_planning"]
+    for section in ("primary_acceptance", "details"):
+        if section in metadata:
+            report[section] = metadata[section]
     if geometry:
         report["geometry"] = metadata.get("geometry", {})
         report["outputs"].update(geometry=None, blend=None)
