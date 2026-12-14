@@ -311,8 +311,11 @@ def _reject_cycles(nodes: Mapping[str, NodeSpec]) -> None:
 #: composition *produces*, so requiring it before composition would be circular.
 #: The same holds for ``REVIEW``, which runs *before* composition and whose job
 #: is to accept or reject the layout; only baking consumes a settled layout.
+#: ``primary`` is the F16 shape acceptance. No decorative work starts before
+#: the primary shape is accepted on its real meshes; refining a wrong draft is
+#: the most expensive mistake in the pipeline.
 GATE_REQUIREMENTS: dict[Pass, tuple[str, ...]] = {
-    Pass.DETAIL: ("silhouette", "solid"),
+    Pass.DETAIL: ("silhouette", "solid", "primary"),
     Pass.SURFACE: ("solid",),
     Pass.BAKE: ("silhouette", "solid", "layout"),
     Pass.REVIEW: ("silhouette", "solid"),

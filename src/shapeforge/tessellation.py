@@ -102,11 +102,23 @@ def achievable(radius_m: float, policy: TessellationPolicy) -> dict[str, object]
     target = policy.chord_m
     for camera in policy.cameras:
         target = min(target, policy.screen_px / camera.pixels_per_metre)
-    return {"segments": segments, "chord_error_m": sagitta, "target_chord_error_m": target,
-            "normal_error_deg": normal, "target_normal_deg": policy.normal_deg,
-            "met": sagitta <= target + 1e-12 and normal <= policy.normal_deg + 1e-12,
-            "limited_by": (None if sagitta <= target + 1e-12
-                           else "min_edge_m" if target < policy.min_edge_m else "segment_budget")}
+    # A closed ring of n segments needs 2n triangles. The policy's ceiling is
+    # part of the promise: a density that cannot be allocated is not "met".
+    triangles = 2 * segments
+    over_budget = triangles > policy.max_triangles
+    geometry_ok = sagitta <= target + 1e-12 and normal <= policy.normal_deg + 1e-12
+    if over_budget:
+        limited = "max_triangles"
+    elif geometry_ok:
+        limited = None
+    elif target < policy.min_edge_m:
+        limited = "min_edge_m"
+    else:
+        limited = "segment_budget"
+    return {"segments": segments, "triangles": triangles, "chord_error_m": sagitta,
+            "target_chord_error_m": target, "normal_error_deg": normal,
+            "target_normal_deg": policy.normal_deg, "met": geometry_ok and not over_budget,
+            "limited_by": limited}
 
 
 def arc_deviation(radius_m: float, segments: int) -> tuple[float, float]:
@@ -222,6 +234,12 @@ def subdivide(mesh: Subdivision, policy: TessellationPolicy, *, triangular: bool
         if faces > policy.max_triangles:
             stopped = "max_triangles"
             break
+        # A region that is already flat within tolerance gains nothing from a
+        # level: refining first and measuring afterwards would report success
+        # while still having doubled every face.
+        if _is_flat(current, policy.effective_chord_m, prior=last):
+            stopped = "already_flat"
+            break
         nxt = _refine(current, triangular=triangular)
         last = measure_deviation(current, nxt)
         done += 1
@@ -293,6 +311,34 @@ def _refine(mesh: Subdivision, *, triangular: bool) -> Subdivision:
         faces.extend(((a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)))
         tags.extend([mesh.tags[index] if index < len(mesh.tags) else ""] * 4)
     return Subdivision(vertices, faces, dict(mesh.creases), mesh.corners, tags)
+
+
+def _is_flat(mesh: Subdivision, tolerance: float, *, prior: dict[str, float] | None) -> bool:
+    """True when refining would add triangles without changing the surface.
+
+    Two independent signals, both needed: the previous level may already have
+    been within tolerance, and a mesh whose vertices are coplanar per face has
+    no curvature to resolve at any level. The second catches a flat sheet
+    before the first refinement, which the first cannot.
+    """
+    if prior is not None and prior["distance_m"] <= tolerance:
+        return True
+    planes = []
+    for a, b, c in mesh.faces:
+        normal = cross(sub(mesh.vertices[b], mesh.vertices[a]), sub(mesh.vertices[c], mesh.vertices[a]))
+        length = math.hypot(*normal)
+        if length > 1e-12:
+            unit: Vec3 = (normal[0] / length, normal[1] / length, normal[2] / length)
+            planes.append((mesh.vertices[a], unit))
+    if len(planes) < 2:
+        return False
+    origin, reference = planes[0]
+    # Every face parallel to the same plane, every vertex in it: a sheet.
+    return all(
+        abs(abs(dot(normal, reference)) - 1) <= 1e-9
+        and abs(dot(sub(point, origin), reference)) <= tolerance
+        for point, normal in planes
+    )
 
 
 def _opposite(face: Face, edge: tuple[int, int]) -> int:

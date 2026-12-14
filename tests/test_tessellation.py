@@ -54,9 +54,14 @@ def test_flat_region_is_not_subdivided_without_reason():
     flat = Subdivision([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)],
                        [(0, 1, 2), (1, 3, 2)])
     refined, report = subdivide(flat, TessellationPolicy(chord_m=.001), levels=None)
-    assert report["stopped"] == "tolerance"
-    assert report["levels"] == 1
-    assert refined.vertices[:4] == flat.vertices[:4] or report["last"]["distance_m"] <= .001
+    # A plane gains nothing from a level: no face is added and none is spent.
+    assert report["stopped"] == "already_flat"
+    assert report["levels"] == 0
+    assert refined.faces == flat.faces and refined.vertices == flat.vertices
+    # The same policy still refines a surface that actually curves.
+    bent = Subdivision([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, .5)], [(0, 1, 2), (1, 3, 2)])
+    curved, curved_report = subdivide(bent, TessellationPolicy(chord_m=.01, max_triangles=9999))
+    assert curved_report["levels"] >= 1 and len(curved.faces) > len(bent.faces)
 
 
 def test_catmull_clark_predicts_counts_exactly_and_respects_the_ceiling():
@@ -120,8 +125,17 @@ def test_unsatisfiable_tolerance_is_reported_not_disguised(radius, policy, fails
     report = achievable(radius, policy)
     assert (not report["met"]) is fails
     if fails:
-        assert report["limited_by"] == "min_edge_m"
-        assert report["chord_error_m"] > report["target_chord_error_m"]
+        assert report["limited_by"] in {"min_edge_m", "max_triangles", "segment_budget"}
+        assert (report["chord_error_m"] > report["target_chord_error_m"]
+                or report["limited_by"] == "max_triangles")
+
+
+def test_triangle_ceiling_is_part_of_the_promise():
+    tight = TessellationPolicy(chord_m=.0005, max_triangles=4)
+    report = achievable(.05, tight)
+    assert report["met"] is False and report["limited_by"] == "max_triangles"
+    assert report["triangles"] == 2 * report["segments"] > tight.max_triangles
+    assert achievable(.05, tight.model_copy(update={"max_triangles": 8192}))["met"] is True
 
 
 def _circle_sketch(radius=.2, center=(.2, .2)):
