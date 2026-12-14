@@ -1,0 +1,25 @@
+{
+  "type": "plan",
+  "session_id": "d00b4375",
+  "user_prompt": "\u0421\u0434\u0435\u043b\u0430\u0439 \u043c\u043e\u043b\u043e\u0442\u043e\u043a \u0441 \u0436\u0435\u043b\u0442\u043e\u0439 \u0440\u0443\u0447\u043a\u043e\u0439 \u0438 \u0441\u0438\u043d\u0438\u043c \u0431\u043e\u0439\u043a\u043e\u043c",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "d00b4375_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "failed",
+      "result": null,
+      "error": "Timed out calling model '/Users/nefelim584/models/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf'",
+      "started_at": "2026-12-12T09:20:12.562831",
+      "completed_at": "2026-12-12T09:22:12.603176"
+    }
+  ],
+  "created_at": "2026-12-12T09:20:12.560373",
+  "metadata": {
+    "assembly_stage": "compose"
+  }
+}

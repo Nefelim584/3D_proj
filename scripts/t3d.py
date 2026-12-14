@@ -536,6 +536,8 @@ def main(argv: list[str] | None = None) -> int:
         "NGL",
         "QWEN35_4B_UC_PATH",
     }
+    if mode == "a4" and os.environ.get("ASSEMBLY_VISUAL_REVIEW") == "1":
+        launcher_env.add("LLAMA_ARG_MMPROJ")
     env = {key: value for key, value in os.environ.items() if key in launcher_env}
     env.update(LLAMA_ARG_N_PARALLEL="1", LLAMA_ARG_SLOT_SAVE_PATH=str(slots))
     api_key = None

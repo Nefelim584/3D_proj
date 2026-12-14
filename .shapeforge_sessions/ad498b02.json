@@ -1,0 +1,211 @@
+{
+  "type": "plan",
+  "session_id": "ad498b02",
+  "user_prompt": "plaque",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "ad498b02_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "completed",
+      "result": {
+        "assembly_plan": {
+          "name": "plaque",
+          "size_m": [
+            0.2,
+            0.1,
+            0.05
+          ],
+          "root": "base",
+          "instances": [
+            {
+              "id": "base",
+              "part": "base"
+            },
+            {
+              "id": "pad",
+              "part": "pad"
+            }
+          ],
+          "parts": [
+            {
+              "id": "base",
+              "purpose": "plank",
+              "size_m": [
+                0.2,
+                0.1,
+                0.03
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    1.0
+                  ],
+                  "normal": "+z"
+                }
+              ]
+            },
+            {
+              "id": "pad",
+              "purpose": "pad",
+              "size_m": [
+                0.14,
+                0.06,
+                0.02
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    0.0
+                  ],
+                  "normal": "-z"
+                }
+              ]
+            }
+          ],
+          "joints": [
+            {
+              "parent": {
+                "instance": "base",
+                "anchor": "a0"
+              },
+              "child": {
+                "instance": "pad",
+                "anchor": "a0"
+              }
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T14:41:25.275920",
+      "completed_at": "2026-12-12T14:41:25.276049"
+    },
+    {
+      "id": "ad498b02_part_base",
+      "name": "Part Geometry: base",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "ad498b02_planner",
+        "part": "base"
+      },
+      "depends_on": [
+        "ad498b02_planner"
+      ],
+      "status": "failed",
+      "result": null,
+      "error": "part 'base' repeated the same rejected geometry verbatim: mesh has no faces",
+      "started_at": "2026-12-12T14:41:25.276063",
+      "completed_at": "2026-12-12T14:41:25.276334"
+    },
+    {
+      "id": "ad498b02_material_base",
+      "name": "Part Material: base",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "ad498b02_planner",
+        "geometry": "ad498b02_part_base"
+      },
+      "depends_on": [
+        "ad498b02_part_base"
+      ],
+      "status": "skipped",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "ad498b02_part_pad",
+      "name": "Part Geometry: pad",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "ad498b02_planner",
+        "part": "pad"
+      },
+      "depends_on": [
+        "ad498b02_planner"
+      ],
+      "status": "failed",
+      "result": null,
+      "error": "part 'pad' repeated the same rejected geometry verbatim: mesh has no faces",
+      "started_at": "2026-12-12T14:41:25.276337",
+      "completed_at": "2026-12-12T14:41:25.276472"
+    },
+    {
+      "id": "ad498b02_material_pad",
+      "name": "Part Material: pad",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "ad498b02_planner",
+        "geometry": "ad498b02_part_pad"
+      },
+      "depends_on": [
+        "ad498b02_part_pad"
+      ],
+      "status": "skipped",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "ad498b02_layout_review",
+      "name": "Assembly Visual Layout Review",
+      "agent": "generative",
+      "function": "assembly_visual_review",
+      "params": {
+        "planner": "ad498b02_planner"
+      },
+      "depends_on": [
+        "ad498b02_material_base",
+        "ad498b02_material_pad"
+      ],
+      "status": "skipped",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "ad498b02_compose",
+      "name": "Assembly Composition",
+      "agent": "generative",
+      "function": "assembly_compose",
+      "params": {
+        "planner": "ad498b02_planner"
+      },
+      "depends_on": [
+        "ad498b02_layout_review"
+      ],
+      "status": "skipped",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-12T14:41:25.275336",
+  "metadata": {
+    "assembly_stage": "compose",
+    "visual_review": true
+  }
+}

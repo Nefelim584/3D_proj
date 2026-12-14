@@ -251,10 +251,10 @@ def _profile(value: object, segments: int) -> tuple[Vec2, ...]:
             )
         points.append((radius, height))
     for i in range(len(points) - 1):
-        if not points[i][1] < points[i + 1][1]:
+        if points[i][1] >= points[i + 1][1]:
             raise PartOperationsError(
-                f"profile heights must strictly increase; points {i} and {i + 1} both use height "
-                f"{points[i][1]:g}. Keep one point per height and drop the duplicates"
+                f"profile heights must strictly increase; points {i} and {i + 1} have heights "
+                f"{points[i][1]:g} and {points[i + 1][1]:g}. Use one [radius,height] per level, bottom to top"
             )
     minimum = points[0][1]
     span = points[-1][1] - minimum
@@ -725,12 +725,47 @@ def _mirror(vertices: list[Vec3], faces: list[Face], axis: str) -> tuple[list[Ve
     return mirrored, [(a, c, b) for a, b, c in faces]
 
 
+def _prepare_revolve(base: dict[str, Any]) -> dict[str, Any]:
+    """Expand equally spaced radii or remove radial walks already filled by the end caps."""
+    segments = _segments(base.get("segments"), "revolve.segments")
+    limit = revolve_profile_limit(segments)
+    if "radii" in base:
+        _require_keys(base, {"op", "axis", "segments", "radii"}, "revolve")
+        radii = base["radii"]
+        if not isinstance(radii, list) or not 2 <= len(radii) <= limit:
+            raise PartOperationsError(f"revolve.radii must contain 2 to {limit} radii")
+        return {
+            "op": "revolve", "axis": base["axis"], "segments": segments,
+            "profile": [[radius, i / (len(radii) - 1)] for i, radius in enumerate(radii)],
+        }
+    profile = base.get("profile")
+    if not isinstance(profile, list) or not 2 <= len(profile) <= limit:
+        return base  # Leave malformed or over-budget inputs to the regular validator.
+    points = [_pair(point, f"profile[{i}]") for i, point in enumerate(profile)]
+    start, end = 0, len(points) - 1
+    while start < end and points[start][1] == points[start + 1][1] and 0 <= points[start][0] <= points[start + 1][0]:
+        start += 1
+    while end > start and points[end][1] == points[end - 1][1] and 0 <= points[end][0] <= points[end - 1][0]:
+        end -= 1
+    if start == end:
+        raise PartOperationsError(
+            "profile has zero height. Use radii instead of profile for equally spaced rings, e.g. radii:[1,1]"
+        )
+    if start == 0 and end == len(points) - 1:
+        return base
+    return {**base, "profile": profile[start:end + 1]}
+
+
 def prepare_assembly_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Normalize an authored extrusion without changing its aspect ratio."""
+    """Normalize model-authored operations without changing the solid."""
     if not 1 <= len(operations) <= MAX_OPERATIONS:
         raise PartOperationsError(f"operations must contain 1 to {MAX_OPERATIONS} entries")
     base = operations[0]
-    if _operation_name(base, 0) != "extrude":
+    name = _operation_name(base, 0)
+    if name == "revolve" and "segments" in base:
+        prepared = _prepare_revolve(base)
+        return operations if prepared is base else [prepared, *operations[1:]]
+    if name != "extrude":
         return operations
     points = base.get("outline")
     if not isinstance(points, list) or not 3 <= len(points) <= MAX_OUTLINE_POINTS:
@@ -746,7 +781,10 @@ def prepare_assembly_operations(operations: list[dict[str, Any]]) -> list[dict[s
     low_u, low_v = min(u), min(v)
     span = max(max(u) - low_u, max(v) - low_v)
     if not 0.0 < span < math.inf:
-        raise PartOperationsError("extrude.outline must have finite nonzero size")
+        raise PartOperationsError(
+            "extrude.outline must have finite nonzero size; give distinct perimeter corners, "
+            "not repeated dimensions. For a rectangle use [[0,0],[1,0],[1,1],[0,1]]"
+        )
     outline = [[(x - low_u) / span, (y - low_v) / span] for x, y in parsed]
     return [{**base, "outline": outline}, *operations[1:]]
 

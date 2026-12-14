@@ -13,7 +13,7 @@ from shapeforge.assembly_agent import _ask
 from shapeforge.assembly_budget import RING_SEGMENTS, revolve_profile_limit
 from shapeforge.assembly_schema import geometry_schema
 from shapeforge.llm_clients import LLMClient
-from shapeforge.part_operations import PartOperationsError, build_part_operations
+from shapeforge.part_operations import PartOperationsError, build_part_operations, prepare_assembly_operations
 
 
 def _variants(part_id: str = "handle") -> list[dict[str, Any]]:
@@ -59,8 +59,8 @@ def _recipe(properties: dict[str, Any], count: int) -> list[dict[str, Any]]:
         operations = [{"op": "extrude", "axis": "z", "outline": _circle(count)}]
     elif name == "revolve":
         profile = [[0.2 + 0.001 * i, i / (count - 1)] for i in range(count)]
-        operations = [{"op": "revolve", "axis": "z", "segments": base["segments"]["const"],
-                       "profile": profile}]
+        data = {"radii": [r for r, _ in profile]} if "radii" in base else {"profile": profile}
+        operations = [{"op": "revolve", "axis": "z", "segments": base["segments"]["const"], **data}]
     elif name == "loft":
         sections = [[i / (count - 1), 0.8, 0.8] for i in range(count)]
         operations = [{"op": "loft", "axis": "z", "segments": base["segments"]["const"],
@@ -80,13 +80,13 @@ def test_each_cap_is_the_largest_count_the_builder_accepts(
     properties: dict[str, Any], name: str, pinned: int,
 ) -> None:
     spec = properties["base"]["properties"]
-    key = {"extrude": "outline", "revolve": "profile", "loft": "sections"}[name]
+    key = next(field for field in ("outline", "profile", "radii", "sections") if field in spec)
     cap = spec[key]["maxItems"]
     # A reply at the advertised cap must build; the grammar may not promise more.
-    build_part_operations(_recipe(properties, cap))
+    build_part_operations(prepare_assembly_operations(_recipe(properties, cap)))
     # And one entry past it must fail; the cap may not hide a fitting recipe.
     with pytest.raises(PartOperationsError):
-        build_part_operations(_recipe(properties, cap + 1))
+        build_part_operations(prepare_assembly_operations(_recipe(properties, cap + 1)))
 
 
 def test_curve_extrude_never_promises_more_samples_than_the_builder_takes() -> None:
@@ -103,7 +103,10 @@ def test_every_revolve_variant_caps_the_profile_at_the_tessellation_budget() -> 
     capped = {}
     for properties, name, pinned in _bases():
         if name == "revolve":
-            capped[pinned] = properties["base"]["properties"]["profile"]["maxItems"]
+            spec = properties["base"]["properties"]
+            key = "radii" if "radii" in spec else "profile"
+            capped[pinned] = spec[key]["maxItems"]
+            assert capped[pinned] == revolve_profile_limit(pinned)
     # 980-point profiles in the failed run came from a cap that ignored segments.
     assert capped == {segments: revolve_profile_limit(segments) for segments in RING_SEGMENTS}
 

@@ -156,6 +156,20 @@ def test_missing_requirements_file_stops_before_the_model(tmp_path: Path, monkey
 # ─── Snapshot isolation ─────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("review", ["0", "1"])
+def test_projector_is_available_only_to_visual_review(tmp_path, monkeypatch, review):
+    captures = {}
+    _fake_llama(monkeypatch, captures)
+    monkeypatch.setenv("LLAMA_ARG_MMPROJ", "vision.gguf")
+    monkeypatch.setenv("ASSEMBLY_VISUAL_REVIEW", review)
+    monkeypatch.setattr(launcher, "read_prompt", lambda mode: "plaque")
+    monkeypatch.setattr(launcher, "print_output", lambda mode, output: None)
+    cli = _install_run(monkeypatch)
+    assert launcher.main(["a4", "--output", str(tmp_path)]) == 0
+    assert captures["server_env"].get("LLAMA_ARG_MMPROJ") == ("vision.gguf" if review == "1" else None)
+    assert ("--visual-review" in cli["command"]) == (review == "1")
+
+
 def test_launcher_passes_a_frozen_requirements_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

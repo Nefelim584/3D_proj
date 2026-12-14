@@ -112,22 +112,23 @@ def _curve_extrude(steps: int | None) -> dict[str, Any]:
     }
 
 
-def _revolve(segments: int) -> dict[str, Any]:
-    # The cap follows the tessellation budget, not one global maximum.
+def _revolve(segments: int, axes: list[str], *, evenly_spaced: bool) -> dict[str, Any]:
+    # Both forms consume one ring per entry.
+    key = "radii" if evenly_spaced else "profile"
     return {
         "type": "object",
         "properties": {
             "op": {"const": "revolve"},
-            "axis": _AXIS,
+            "axis": {"enum": axes},
             "segments": {"const": segments},
-            "profile": {
+            key: {
                 "type": "array",
                 "minItems": 2,
                 "maxItems": revolve_profile_limit(segments),
-                "items": _PAIR,
+                "items": {"type": "number", "minimum": 0} if evenly_spaced else _PAIR,
             },
         },
-        "required": ["op", "axis", "segments", "profile"],
+        "required": ["op", "axis", "segments", key],
         "additionalProperties": False,
     }
 
@@ -177,7 +178,7 @@ def with_refusal(schema: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def geometry_schema(part_id: str) -> dict[str, Any]:
+def geometry_schema(part_id: str, *, revolve_axes: list[str] | None = None) -> dict[str, Any]:
     """JSON Schema accepting one closed solid for ``part_id`` or a refusal."""
     part = {"const": part_id}
     procedural = {"part": part, "method": {"const": "procedural"}}
@@ -214,6 +215,10 @@ def geometry_schema(part_id: str) -> dict[str, Any]:
     for steps in range(2, 9):
         variants.append(variant(_extrude(steps), _round(steps)))
         variants.append(variant(_curve_extrude(steps), _round(steps)))
-    variants.extend(variant(_revolve(segments)) for segments in RING_SEGMENTS)
+    axes = list("xyz") if revolve_axes is None else revolve_axes
+    if axes:
+        for segments in RING_SEGMENTS:
+            variants.append(variant(_revolve(segments, axes, evenly_spaced=True)))
+            variants.append(variant(_revolve(segments, axes, evenly_spaced=False)))
     variants.extend(variant(_loft(segments)) for segments in RING_SEGMENTS)
     return with_refusal({"anyOf": variants})

@@ -1,0 +1,25 @@
+{
+  "type": "plan",
+  "session_id": "c979d1ed",
+  "user_prompt": "plaque",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "c979d1ed_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "failed",
+      "result": null,
+      "error": "HTTP 503 from model 'stub-model'",
+      "started_at": "2026-12-12T17:22:07.409633",
+      "completed_at": "2026-12-12T17:22:07.429578"
+    }
+  ],
+  "created_at": "2026-12-12T17:22:07.408380",
+  "metadata": {
+    "assembly_stage": "compose"
+  }
+}

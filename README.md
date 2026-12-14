@@ -400,8 +400,14 @@ address-space limit for this worker.
 
 Each geometry request receives the original prompt and that design's local
 requirements. Outline validation names the offending source edges. Material
-requests use the planner's optional per-design `surface` intent; if a visible
-pattern is requested there but the recipe is uniform, the CLI reports a warning.
+requests use only that design's `surface` brief when assigned, so a color for
+one part doesn't carry over to its neighbors. The local planner supplies a
+brief for every design. If a visible pattern is requested but the recipe is
+uniform, the CLI reports a warning. A circular `revolve` needs equal transverse
+dimensions; use `loft` for an oval. For evenly spaced rings, `revolve` accepts
+`radii` instead of `profile` (for example, `[1, 1]` for a cylinder). The
+saved recipe contains the expanded profile. The builder closes the ends automatically
+and removes redundant radial samples on the cap disks.
 The planner specifies a joint endpoint as an outward face normal and two
 coordinates on that face, so it cannot contradict the face with a third
 coordinate. Saved assembly plans still store three-dimensional anchors.
@@ -421,7 +427,9 @@ front, side, top and three-quarter renders of the generated meshes at zero
 joint roll. It runs after meshes and materials are ready, immediately before
 composition. No Blender render is needed for this check.
 A known parallel or perpendicular relation on a direct joint is also checked
-against the solver: approval cannot bypass an impossible roll axis.
+against the solver: approval cannot bypass an impossible roll axis or a
+specified end versus side contact. Mapped long-axis relationships are checked
+again after the final joint rotations, not just in the preview.
 A rejection returns to `Assembly Planning` without composing or exporting that
 round. If only a mesh is wrong, the planner can keep the same plan and its
 affected designs are regenerated with the review feedback. Unaffected
@@ -504,7 +512,9 @@ For example:
 }
 ```
 
-`part` matches an exact design ID in `assembly_plan.json`. `size` measures a
+`part` matches an exact design ID in `assembly_plan.json`. The planner is
+asked to name designs by their role (singular English noun), not by material
+or primitive shape. Only instance IDs distinguish copies. `size` measures a
 world-axis span of every instance of that design, or the whole assembly if
 `part` is omitted. `thin_axis` checks the smallest world-axis span of a panel.
 `joint` measures where two designs actually touch along one world axis:

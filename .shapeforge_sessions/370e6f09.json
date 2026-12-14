@@ -1,0 +1,484 @@
+{
+  "type": "plan",
+  "session_id": "370e6f09",
+  "user_prompt": "plaque",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "370e6f09_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "completed",
+      "result": {
+        "assembly_plan": {
+          "name": "plaque",
+          "size_m": [
+            0.2,
+            0.1,
+            0.05
+          ],
+          "root": "base",
+          "instances": [
+            {
+              "id": "base",
+              "part": "base"
+            },
+            {
+              "id": "pad",
+              "part": "pad"
+            }
+          ],
+          "parts": [
+            {
+              "id": "base",
+              "purpose": "plank",
+              "size_m": [
+                0.2,
+                0.1,
+                0.03
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    1.0
+                  ],
+                  "normal": "+z"
+                }
+              ]
+            },
+            {
+              "id": "pad",
+              "purpose": "pad",
+              "size_m": [
+                0.14,
+                0.06,
+                0.02
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    0.0
+                  ],
+                  "normal": "-z"
+                }
+              ]
+            }
+          ],
+          "joints": [
+            {
+              "parent": {
+                "instance": "base",
+                "anchor": "a0"
+              },
+              "child": {
+                "instance": "pad",
+                "anchor": "a0"
+              }
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T14:38:31.369175",
+      "completed_at": "2026-12-12T14:38:31.369292"
+    },
+    {
+      "id": "370e6f09_part_base",
+      "name": "Part Geometry: base",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "370e6f09_planner",
+        "part": "base"
+      },
+      "depends_on": [
+        "370e6f09_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "base",
+        "geometry": {
+          "method": "mesh",
+          "vertices_m": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.2,
+              0.0,
+              0.0
+            ],
+            [
+              0.2,
+              0.1,
+              0.0
+            ],
+            [
+              0.0,
+              0.1,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.03
+            ],
+            [
+              0.2,
+              0.0,
+              0.03
+            ],
+            [
+              0.2,
+              0.1,
+              0.03
+            ],
+            [
+              0.0,
+              0.1,
+              0.03
+            ]
+          ],
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T14:38:31.369303",
+      "completed_at": "2026-12-12T14:38:31.369629"
+    },
+    {
+      "id": "370e6f09_material_base",
+      "name": "Part Material: base",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "370e6f09_planner",
+        "geometry": "370e6f09_part_base"
+      },
+      "depends_on": [
+        "370e6f09_part_base"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "base",
+        "material": {
+          "base_color": "#8b4513",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T14:38:31.369813",
+      "completed_at": "2026-12-12T14:38:31.369859"
+    },
+    {
+      "id": "370e6f09_part_pad",
+      "name": "Part Geometry: pad",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "370e6f09_planner",
+        "part": "pad"
+      },
+      "depends_on": [
+        "370e6f09_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "pad",
+        "geometry": {
+          "method": "mesh",
+          "vertices_m": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.14,
+              0.0,
+              0.0
+            ],
+            [
+              0.14,
+              0.06,
+              0.0
+            ],
+            [
+              0.0,
+              0.06,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.02
+            ],
+            [
+              0.14,
+              0.0,
+              0.02
+            ],
+            [
+              0.14,
+              0.06,
+              0.02
+            ],
+            [
+              0.0,
+              0.06,
+              0.02
+            ]
+          ],
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T14:38:31.369631",
+      "completed_at": "2026-12-12T14:38:31.369809"
+    },
+    {
+      "id": "370e6f09_material_pad",
+      "name": "Part Material: pad",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "370e6f09_planner",
+        "geometry": "370e6f09_part_pad"
+      },
+      "depends_on": [
+        "370e6f09_part_pad"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "pad",
+        "material": {
+          "base_color": "#cc0000",
+          "roughness": 0.7,
+          "metallic": 0.0
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T14:38:31.369861",
+      "completed_at": "2026-12-12T14:38:31.369890"
+    },
+    {
+      "id": "370e6f09_compose",
+      "name": "Assembly Composition",
+      "agent": "generative",
+      "function": "assembly_compose",
+      "params": {
+        "planner": "370e6f09_planner"
+      },
+      "depends_on": [
+        "370e6f09_material_base",
+        "370e6f09_material_pad"
+      ],
+      "status": "completed",
+      "result": {
+        "settings": {
+          "joints": [
+            {
+              "child": "pad",
+              "roll_deg": 0.0
+            }
+          ]
+        },
+        "composition": {
+          "instances": [
+            {
+              "id": "base",
+              "part": "base",
+              "location": [
+                0.0,
+                0.0,
+                0.015
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            },
+            {
+              "id": "pad",
+              "part": "pad",
+              "location": [
+                0.0,
+                0.0,
+                0.04
+              ],
+              "rotation": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          ],
+          "bounds": {
+            "min": [
+              -0.1,
+              -0.05,
+              0.0
+            ],
+            "max": [
+              0.1,
+              0.05,
+              0.05
+            ]
+          },
+          "size_m": [
+            0.2,
+            0.1,
+            0.05
+          ],
+          "warnings": []
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T14:38:31.369894",
+      "completed_at": "2026-12-12T14:38:31.370147"
+    }
+  ],
+  "created_at": "2026-12-12T14:38:31.368567",
+  "metadata": {
+    "assembly_stage": "compose"
+  }
+}

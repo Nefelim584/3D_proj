@@ -1,0 +1,193 @@
+{
+  "type": "plan",
+  "session_id": "56f43cda",
+  "user_prompt": "plaque",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "56f43cda_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "completed",
+      "result": {
+        "assembly_plan": {
+          "name": "plaque",
+          "size_m": [
+            0.6,
+            0.4,
+            0.15
+          ],
+          "root": "base",
+          "instances": [
+            {
+              "id": "base",
+              "part": "base"
+            },
+            {
+              "id": "panel",
+              "part": "panel"
+            }
+          ],
+          "parts": [
+            {
+              "id": "base",
+              "purpose": "supporting plank",
+              "size_m": [
+                0.6,
+                0.4,
+                0.05
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    1.0
+                  ],
+                  "normal": "+z"
+                }
+              ]
+            },
+            {
+              "id": "panel",
+              "purpose": "panel on top",
+              "size_m": [
+                0.5,
+                0.1,
+                0.1
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    0.0
+                  ],
+                  "normal": "-z"
+                }
+              ]
+            }
+          ],
+          "joints": [
+            {
+              "parent": {
+                "instance": "base",
+                "anchor": "a0"
+              },
+              "child": {
+                "instance": "panel",
+                "anchor": "a0"
+              }
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T15:40:28.863211",
+      "completed_at": "2026-12-11T15:40:28.863491"
+    },
+    {
+      "id": "56f43cda_part_base",
+      "name": "Part Geometry: base",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "56f43cda_planner",
+        "part": "base"
+      },
+      "depends_on": [
+        "56f43cda_planner"
+      ],
+      "status": "failed",
+      "result": null,
+      "error": "part 'base' failed after 3 attempts: expected part, method and exactly vertices/faces for mesh or operations for procedural",
+      "started_at": "2026-12-11T15:40:28.863509",
+      "completed_at": "2026-12-11T15:40:28.863773"
+    },
+    {
+      "id": "56f43cda_material_base",
+      "name": "Part Material: base",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "56f43cda_planner",
+        "geometry": "56f43cda_part_base"
+      },
+      "depends_on": [
+        "56f43cda_part_base"
+      ],
+      "status": "skipped",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "56f43cda_part_panel",
+      "name": "Part Geometry: panel",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "56f43cda_planner",
+        "part": "panel"
+      },
+      "depends_on": [
+        "56f43cda_planner"
+      ],
+      "status": "failed",
+      "result": null,
+      "error": "part 'panel' failed after 3 attempts: expected part, method and exactly vertices/faces for mesh or operations for procedural",
+      "started_at": "2026-12-11T15:40:28.863776",
+      "completed_at": "2026-12-11T15:40:28.863897"
+    },
+    {
+      "id": "56f43cda_material_panel",
+      "name": "Part Material: panel",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "56f43cda_planner",
+        "geometry": "56f43cda_part_panel"
+      },
+      "depends_on": [
+        "56f43cda_part_panel"
+      ],
+      "status": "skipped",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "56f43cda_compose",
+      "name": "Assembly Composition",
+      "agent": "generative",
+      "function": "assembly_compose",
+      "params": {
+        "planner": "56f43cda_planner"
+      },
+      "depends_on": [
+        "56f43cda_material_base",
+        "56f43cda_material_panel"
+      ],
+      "status": "skipped",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-11T15:40:28.858946",
+  "metadata": {
+    "assembly_stage": "compose"
+  }
+}

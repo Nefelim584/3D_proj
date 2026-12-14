@@ -1,0 +1,1525 @@
+{
+  "type": "plan",
+  "session_id": "ff03ed6b",
+  "user_prompt": "\u0421\u0434\u0435\u043b\u0430\u0439 2 \u0441\u043f\u0430\u043b\u044c\u043d\u0443\u044e \u043a\u0440\u043e\u0432\u0430\u0442\u044c, \u043a\u0440\u0430\u0441\u043d\u043e\u0435 \u043f\u043e\u043a\u0440\u044b\u0432\u0430\u043b\u043e \u0438 2 \u043f\u043e\u0434\u0443\u0448\u043a\u0438, \u0438\u0437\u0433\u043e\u043b\u043e\u0432\u044c\u0435 \u043d\u0435 \u0441\u0438\u043c\u043c\u0435\u0442\u0440\u0438\u0447\u043d\u043e\u0435, \u0441 \u043f\u0435\u0440\u0435\u043a\u043e\u0441\u043e\u043c \u0432\u043b\u0435\u0432\u043e",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "ff03ed6b_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "completed",
+      "result": {
+        "assembly_plan": {
+          "name": "bed_set",
+          "size_m": [
+            1.6,
+            2.0,
+            0.65
+          ],
+          "root": "frame_left_leg",
+          "instances": [
+            {
+              "id": "frame_left_leg",
+              "part": "frame_leg"
+            },
+            {
+              "id": "frame_right_leg",
+              "part": "frame_leg"
+            },
+            {
+              "id": "frame_top",
+              "part": "frame_top"
+            },
+            {
+              "id": "headboard",
+              "part": "headboard"
+            },
+            {
+              "id": "mattress",
+              "part": "mattress"
+            },
+            {
+              "id": "cover",
+              "part": "cover"
+            },
+            {
+              "id": "pillow_left",
+              "part": "pillow"
+            },
+            {
+              "id": "pillow_right",
+              "part": "pillow"
+            }
+          ],
+          "parts": [
+            {
+              "id": "frame_leg",
+              "purpose": "rectangular leg supporting the bed frame, positioned at corners",
+              "size_m": [
+                0.08,
+                0.45,
+                0.15
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    1.0
+                  ],
+                  "normal": "+z"
+                }
+              ]
+            },
+            {
+              "id": "frame_top",
+              "purpose": "horizontal frame piece connecting legs and supporting mattress, slightly angled left",
+              "size_m": [
+                1.55,
+                0.18,
+                0.05
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.05,
+                    0.5,
+                    0.0
+                  ],
+                  "normal": "-z"
+                },
+                {
+                  "id": "a1",
+                  "position": [
+                    0.95,
+                    0.5,
+                    0.0
+                  ],
+                  "normal": "-z"
+                },
+                {
+                  "id": "a2",
+                  "position": [
+                    0.5,
+                    0.5,
+                    1.0
+                  ],
+                  "normal": "+z"
+                },
+                {
+                  "id": "a3",
+                  "position": [
+                    0.5,
+                    1.0,
+                    0.5
+                  ],
+                  "normal": "+y"
+                }
+              ]
+            },
+            {
+              "id": "headboard",
+              "purpose": "asymmetrical headboard panel with leftward tilt, mounted vertically against frame back",
+              "size_m": [
+                0.8,
+                1.2,
+                0.04
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.0,
+                    0.5
+                  ],
+                  "normal": "-y"
+                }
+              ]
+            },
+            {
+              "id": "mattress",
+              "purpose": "rectangular sleeping surface resting on frame top, standard thickness",
+              "size_m": [
+                1.5,
+                2.0,
+                0.25
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    0.0
+                  ],
+                  "normal": "-z"
+                },
+                {
+                  "id": "a1",
+                  "position": [
+                    0.5,
+                    0.5,
+                    1.0
+                  ],
+                  "normal": "+z"
+                }
+              ]
+            },
+            {
+              "id": "cover",
+              "purpose": "red fabric sheet covering the mattress, draping over edges",
+              "size_m": [
+                1.6,
+                2.1,
+                0.02
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    0.0
+                  ],
+                  "normal": "-z"
+                },
+                {
+                  "id": "a1",
+                  "position": [
+                    0.25,
+                    0.5,
+                    1.0
+                  ],
+                  "normal": "+z"
+                },
+                {
+                  "id": "a2",
+                  "position": [
+                    0.75,
+                    0.5,
+                    1.0
+                  ],
+                  "normal": "+z"
+                }
+              ]
+            },
+            {
+              "id": "pillow",
+              "purpose": "rectangular sleeping pillow placed on top of the cover",
+              "size_m": [
+                0.7,
+                0.5,
+                0.2
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    0.0
+                  ],
+                  "normal": "-z"
+                }
+              ]
+            }
+          ],
+          "joints": [
+            {
+              "parent": {
+                "instance": "frame_left_leg",
+                "anchor": "a0"
+              },
+              "child": {
+                "instance": "frame_top",
+                "anchor": "a0"
+              }
+            },
+            {
+              "parent": {
+                "instance": "frame_top",
+                "anchor": "a1"
+              },
+              "child": {
+                "instance": "frame_right_leg",
+                "anchor": "a0"
+              }
+            },
+            {
+              "parent": {
+                "instance": "frame_top",
+                "anchor": "a2"
+              },
+              "child": {
+                "instance": "mattress",
+                "anchor": "a0"
+              }
+            },
+            {
+              "parent": {
+                "instance": "mattress",
+                "anchor": "a1"
+              },
+              "child": {
+                "instance": "cover",
+                "anchor": "a0"
+              }
+            },
+            {
+              "parent": {
+                "instance": "cover",
+                "anchor": "a1"
+              },
+              "child": {
+                "instance": "pillow_left",
+                "anchor": "a0"
+              }
+            },
+            {
+              "parent": {
+                "instance": "cover",
+                "anchor": "a2"
+              },
+              "child": {
+                "instance": "pillow_right",
+                "anchor": "a0"
+              }
+            },
+            {
+              "parent": {
+                "instance": "frame_top",
+                "anchor": "a3"
+              },
+              "child": {
+                "instance": "headboard",
+                "anchor": "a0"
+              }
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:06:50.256607",
+      "completed_at": "2026-12-11T17:08:33.339935"
+    },
+    {
+      "id": "ff03ed6b_part_frame_leg",
+      "name": "Part Geometry: frame_leg",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "part": "frame_leg"
+      },
+      "depends_on": [
+        "ff03ed6b_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "frame_leg",
+        "geometry": {
+          "method": "procedural",
+          "vertices_m": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.08,
+              0.0,
+              0.0
+            ],
+            [
+              0.08,
+              0.45,
+              0.0
+            ],
+            [
+              0.0,
+              0.45,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.15
+            ],
+            [
+              0.08,
+              0.0,
+              0.15
+            ],
+            [
+              0.08,
+              0.45,
+              0.15
+            ],
+            [
+              0.0,
+              0.45,
+              0.15
+            ]
+          ],
+          "faces": [
+            [
+              3,
+              2,
+              1
+            ],
+            [
+              3,
+              1,
+              0
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ],
+          "operations": [
+            {
+              "op": "extrude",
+              "axis": "z",
+              "outline": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  0.08,
+                  0
+                ],
+                [
+                  0.08,
+                  0.15
+                ],
+                [
+                  0,
+                  0.15
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:08:33.340627",
+      "completed_at": "2026-12-11T17:08:40.172090"
+    },
+    {
+      "id": "ff03ed6b_material_frame_leg",
+      "name": "Part Material: frame_leg",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "geometry": "ff03ed6b_part_frame_leg"
+      },
+      "depends_on": [
+        "ff03ed6b_part_frame_leg"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "frame_leg",
+        "material": {
+          "base_color": "#8b4513",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:09:12.416339",
+      "completed_at": "2026-12-11T17:09:16.072081"
+    },
+    {
+      "id": "ff03ed6b_part_frame_top",
+      "name": "Part Geometry: frame_top",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "part": "frame_top"
+      },
+      "depends_on": [
+        "ff03ed6b_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "frame_top",
+        "geometry": {
+          "method": "procedural",
+          "vertices_m": [
+            [
+              0.031000000000000003,
+              0.031000000000000003,
+              0.0
+            ],
+            [
+              1.519,
+              0.031000000000000003,
+              0.0
+            ],
+            [
+              1.519,
+              0.149,
+              0.0
+            ],
+            [
+              0.031000000000000003,
+              0.149,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.001
+            ],
+            [
+              1.55,
+              0.0,
+              0.001
+            ],
+            [
+              1.55,
+              0.18,
+              0.001
+            ],
+            [
+              0.0,
+              0.18,
+              0.001
+            ],
+            [
+              0.0,
+              0.0,
+              0.049
+            ],
+            [
+              1.55,
+              0.0,
+              0.049
+            ],
+            [
+              1.55,
+              0.18,
+              0.049
+            ],
+            [
+              0.0,
+              0.18,
+              0.049
+            ],
+            [
+              0.031000000000000003,
+              0.031000000000000003,
+              0.05
+            ],
+            [
+              1.519,
+              0.031000000000000003,
+              0.05
+            ],
+            [
+              1.519,
+              0.149,
+              0.05
+            ],
+            [
+              0.031000000000000003,
+              0.149,
+              0.05
+            ]
+          ],
+          "faces": [
+            [
+              3,
+              1,
+              0
+            ],
+            [
+              1,
+              3,
+              2
+            ],
+            [
+              15,
+              12,
+              13
+            ],
+            [
+              13,
+              14,
+              15
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ],
+            [
+              4,
+              5,
+              9
+            ],
+            [
+              4,
+              9,
+              8
+            ],
+            [
+              5,
+              6,
+              10
+            ],
+            [
+              5,
+              10,
+              9
+            ],
+            [
+              6,
+              7,
+              11
+            ],
+            [
+              6,
+              11,
+              10
+            ],
+            [
+              7,
+              4,
+              8
+            ],
+            [
+              7,
+              8,
+              11
+            ],
+            [
+              8,
+              9,
+              13
+            ],
+            [
+              8,
+              13,
+              12
+            ],
+            [
+              9,
+              10,
+              14
+            ],
+            [
+              9,
+              14,
+              13
+            ],
+            [
+              10,
+              11,
+              15
+            ],
+            [
+              10,
+              15,
+              14
+            ],
+            [
+              11,
+              8,
+              12
+            ],
+            [
+              11,
+              12,
+              15
+            ]
+          ],
+          "operations": [
+            {
+              "op": "extrude",
+              "axis": "z",
+              "outline": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1.55,
+                  0
+                ],
+                [
+                  1.55,
+                  0.18
+                ],
+                [
+                  0,
+                  0.18
+                ]
+              ]
+            },
+            {
+              "op": "bevel",
+              "amount": 0.02
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:08:40.172161",
+      "completed_at": "2026-12-11T17:08:46.065854"
+    },
+    {
+      "id": "ff03ed6b_material_frame_top",
+      "name": "Part Material: frame_top",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "geometry": "ff03ed6b_part_frame_top"
+      },
+      "depends_on": [
+        "ff03ed6b_part_frame_top"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "frame_top",
+        "material": {
+          "base_color": "#8b0000",
+          "roughness": 0.3,
+          "metallic": 0.1
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:09:16.072198",
+      "completed_at": "2026-12-11T17:09:18.443953"
+    },
+    {
+      "id": "ff03ed6b_part_headboard",
+      "name": "Part Geometry: headboard",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "part": "headboard"
+      },
+      "depends_on": [
+        "ff03ed6b_planner"
+      ],
+      "status": "failed",
+      "result": null,
+      "error": "part 'headboard' repeated the same rejected geometry verbatim: outline doubles back along an edge",
+      "started_at": "2026-12-11T17:08:46.065987",
+      "completed_at": "2026-12-11T17:08:59.811992"
+    },
+    {
+      "id": "ff03ed6b_material_headboard",
+      "name": "Part Material: headboard",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "geometry": "ff03ed6b_part_headboard"
+      },
+      "depends_on": [
+        "ff03ed6b_part_headboard"
+      ],
+      "status": "skipped",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    },
+    {
+      "id": "ff03ed6b_part_mattress",
+      "name": "Part Geometry: mattress",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "part": "mattress"
+      },
+      "depends_on": [
+        "ff03ed6b_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "mattress",
+        "geometry": {
+          "method": "procedural",
+          "vertices_m": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              1.5,
+              0.0,
+              0.0
+            ],
+            [
+              1.5,
+              2.0,
+              0.0
+            ],
+            [
+              0.0,
+              2.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.25
+            ],
+            [
+              1.5,
+              0.0,
+              0.25
+            ],
+            [
+              1.5,
+              2.0,
+              0.25
+            ],
+            [
+              0.0,
+              2.0,
+              0.25
+            ]
+          ],
+          "faces": [
+            [
+              3,
+              2,
+              1
+            ],
+            [
+              3,
+              1,
+              0
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ],
+          "operations": [
+            {
+              "op": "extrude",
+              "axis": "z",
+              "outline": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1.5,
+                  0
+                ],
+                [
+                  1.5,
+                  2
+                ],
+                [
+                  0,
+                  2
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:08:59.812915",
+      "completed_at": "2026-12-11T17:09:03.880660"
+    },
+    {
+      "id": "ff03ed6b_material_mattress",
+      "name": "Part Material: mattress",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "geometry": "ff03ed6b_part_mattress"
+      },
+      "depends_on": [
+        "ff03ed6b_part_mattress"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "mattress",
+        "material": {
+          "base_color": "#8b4513",
+          "roughness": 0.7,
+          "metallic": 0.0
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:09:18.443977",
+      "completed_at": "2026-12-11T17:09:20.514724"
+    },
+    {
+      "id": "ff03ed6b_part_cover",
+      "name": "Part Geometry: cover",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "part": "cover"
+      },
+      "depends_on": [
+        "ff03ed6b_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "cover",
+        "geometry": {
+          "method": "procedural",
+          "vertices_m": [
+            [
+              0.021000000000000005,
+              0.021,
+              0.0
+            ],
+            [
+              1.579,
+              0.021,
+              0.0
+            ],
+            [
+              1.579,
+              2.079,
+              0.0
+            ],
+            [
+              0.021000000000000005,
+              2.079,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0002
+            ],
+            [
+              1.6,
+              0.0,
+              0.0002
+            ],
+            [
+              1.6,
+              2.1,
+              0.0002
+            ],
+            [
+              0.0,
+              2.1,
+              0.0002
+            ],
+            [
+              0.0,
+              0.0,
+              0.0198
+            ],
+            [
+              1.6,
+              0.0,
+              0.0198
+            ],
+            [
+              1.6,
+              2.1,
+              0.0198
+            ],
+            [
+              0.0,
+              2.1,
+              0.0198
+            ],
+            [
+              0.021000000000000005,
+              0.021,
+              0.02
+            ],
+            [
+              1.579,
+              0.021,
+              0.02
+            ],
+            [
+              1.579,
+              2.079,
+              0.02
+            ],
+            [
+              0.021000000000000005,
+              2.079,
+              0.02
+            ]
+          ],
+          "faces": [
+            [
+              3,
+              1,
+              0
+            ],
+            [
+              1,
+              3,
+              2
+            ],
+            [
+              15,
+              12,
+              13
+            ],
+            [
+              13,
+              14,
+              15
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ],
+            [
+              4,
+              5,
+              9
+            ],
+            [
+              4,
+              9,
+              8
+            ],
+            [
+              5,
+              6,
+              10
+            ],
+            [
+              5,
+              10,
+              9
+            ],
+            [
+              6,
+              7,
+              11
+            ],
+            [
+              6,
+              11,
+              10
+            ],
+            [
+              7,
+              4,
+              8
+            ],
+            [
+              7,
+              8,
+              11
+            ],
+            [
+              8,
+              9,
+              13
+            ],
+            [
+              8,
+              13,
+              12
+            ],
+            [
+              9,
+              10,
+              14
+            ],
+            [
+              9,
+              14,
+              13
+            ],
+            [
+              10,
+              11,
+              15
+            ],
+            [
+              10,
+              15,
+              14
+            ],
+            [
+              11,
+              8,
+              12
+            ],
+            [
+              11,
+              12,
+              15
+            ]
+          ],
+          "operations": [
+            {
+              "op": "extrude",
+              "axis": "z",
+              "outline": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1.6,
+                  0
+                ],
+                [
+                  1.6,
+                  2.1
+                ],
+                [
+                  0,
+                  2.1
+                ]
+              ]
+            },
+            {
+              "op": "bevel",
+              "amount": 0.01
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:09:03.880741",
+      "completed_at": "2026-12-11T17:09:08.686313"
+    },
+    {
+      "id": "ff03ed6b_material_cover",
+      "name": "Part Material: cover",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "geometry": "ff03ed6b_part_cover"
+      },
+      "depends_on": [
+        "ff03ed6b_part_cover"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "cover",
+        "material": {
+          "base_color": "#cc0000",
+          "roughness": 0.6,
+          "metallic": 0.0,
+          "texture": {
+            "pattern": {
+              "op": "weave",
+              "axis": "z",
+              "spacing_m": 0.001
+            },
+            "color": "#aa0000",
+            "roughness": 0.6,
+            "relief_m": 0.0001
+          }
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:09:20.514757",
+      "completed_at": "2026-12-11T17:09:28.307193"
+    },
+    {
+      "id": "ff03ed6b_part_pillow",
+      "name": "Part Geometry: pillow",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "part": "pillow"
+      },
+      "depends_on": [
+        "ff03ed6b_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "pillow",
+        "geometry": {
+          "method": "procedural",
+          "vertices_m": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.7,
+              0.0,
+              0.0
+            ],
+            [
+              0.7,
+              0.5,
+              0.0
+            ],
+            [
+              0.0,
+              0.5,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.2
+            ],
+            [
+              0.7,
+              0.0,
+              0.2
+            ],
+            [
+              0.7,
+              0.5,
+              0.2
+            ],
+            [
+              0.0,
+              0.5,
+              0.2
+            ]
+          ],
+          "faces": [
+            [
+              3,
+              2,
+              1
+            ],
+            [
+              3,
+              1,
+              0
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ],
+          "operations": [
+            {
+              "op": "extrude",
+              "axis": "z",
+              "outline": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  0.7,
+                  0
+                ],
+                [
+                  0.7,
+                  0.5
+                ],
+                [
+                  0,
+                  0.5
+                ]
+              ]
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:09:08.686400",
+      "completed_at": "2026-12-11T17:09:12.416258"
+    },
+    {
+      "id": "ff03ed6b_material_pillow",
+      "name": "Part Material: pillow",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "ff03ed6b_planner",
+        "geometry": "ff03ed6b_part_pillow"
+      },
+      "depends_on": [
+        "ff03ed6b_part_pillow"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "pillow",
+        "material": {
+          "base_color": "#cc0000",
+          "roughness": 0.3,
+          "metallic": 0.0
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-11T17:09:28.307408",
+      "completed_at": "2026-12-11T17:09:30.368078"
+    },
+    {
+      "id": "ff03ed6b_compose",
+      "name": "Assembly Composition",
+      "agent": "generative",
+      "function": "assembly_compose",
+      "params": {
+        "planner": "ff03ed6b_planner"
+      },
+      "depends_on": [
+        "ff03ed6b_material_frame_leg",
+        "ff03ed6b_material_frame_top",
+        "ff03ed6b_material_headboard",
+        "ff03ed6b_material_mattress",
+        "ff03ed6b_material_cover",
+        "ff03ed6b_material_pillow"
+      ],
+      "status": "skipped",
+      "result": null,
+      "error": null,
+      "started_at": null,
+      "completed_at": null
+    }
+  ],
+  "created_at": "2026-12-11T17:06:50.255088",
+  "metadata": {
+    "assembly_stage": "compose"
+  }
+}

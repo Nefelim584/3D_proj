@@ -77,6 +77,27 @@ class GeometryModel(LLMClient):
         return {"choices": [{"message": {"content": json.dumps(payload)}}]}
 
 
+def test_wrong_revolution_axis_is_repaired_before_the_circle_is_stretched(monkeypatch, tmp_path):
+    class RoundModel(GeometryModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            if json.loads(messages[1]["content"]).get("part", {}).get("id") != "upright":
+                return await super().chat_with_functions(messages, functions, function_call)
+            axis = "x" if len(messages) == 2 else "z"
+            payload = {"part": "upright", "method": "procedural",
+                       "base": {"op": "revolve", "axis": axis, "segments": 16, "profile": [[1, 0], [1, 1]]}}
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    monkeypatch.chdir(tmp_path)
+    result = asyncio.run(Orchestrator(llm_client=RoundModel()).run(
+        "A bench with two cylindrical uprights", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "geometry"},
+    ))
+    assert "error" not in result.metadata
+    upright = next(item["geometry"] for item in result.artifacts.values() if item.get("part_id") == "upright")
+    assert upright["operations"][0]["axis"] == "z"
+    assert "distorts_section" not in upright["fit"]
+    assert "ellipse" in result.metadata["geometry"]["upright"]["validation_errors"][0]
+
+
 def test_repairs_only_the_bad_part_and_keeps_model_selected_geometry(monkeypatch, tmp_path) -> None:
     monkeypatch.chdir(tmp_path)
     model = GeometryModel()
@@ -250,6 +271,7 @@ def test_pattern_warning_is_scoped_and_geometry_receives_original_prompt(monkeyp
     scopes = {request["part"]["id"]: request["part"]["surface"] for request, _ in model.materials}
     assert scopes["base"]["description"] == "red coating"
     assert scopes["upright"]["description"] == "visible vertical wood grain"
+    assert all("red" not in request["prompt"] for request, _ in model.materials if request["part"]["id"] == "upright")
     geometry = next(messages for part, messages in model.calls if part == "upright")
     assert json.loads(geometry[1]["content"])["prompt"] == _MATERIAL_PROMPT
 

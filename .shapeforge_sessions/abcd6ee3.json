@@ -1,0 +1,25 @@
+{
+  "type": "plan",
+  "session_id": "abcd6ee3",
+  "user_prompt": "plaque",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "abcd6ee3_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "failed",
+      "result": null,
+      "error": "'part'",
+      "started_at": "2026-12-11T15:28:25.557201",
+      "completed_at": "2026-12-11T15:28:25.557500"
+    }
+  ],
+  "created_at": "2026-12-11T15:28:25.556538",
+  "metadata": {
+    "assembly_stage": "compose"
+  }
+}

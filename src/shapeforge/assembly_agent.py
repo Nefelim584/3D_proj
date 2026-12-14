@@ -23,7 +23,7 @@ from .assembly_budget import (
 from .assembly_limits import check_prompt_budget
 from .assembly_preview import preview_layout
 from .assembly_schema import geometry_schema, with_refusal
-from .composition import PlacementConflict, compose, joint_roll_frames, parse_joint_placements
+from .composition import Composition, PlacementConflict, compose, joint_roll_frames, parse_joint_placements
 from .generative import GenerativeError
 from .llm_clients import LLMClient
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
@@ -33,15 +33,26 @@ from .tracing import trace_completion
 from .wire_json import decode_json_object
 
 _PLANNER = """Decompose the requested physical object into independently modelable parts.
-Return only compact JSON with keys name, size_m, root, parts, instances, joints.
+Return only compact JSON with keys name, size_m, root, instances, axis_relations, parts, joints.
+Before sizing parts, identify their long-axis relationships. Use instance IDs. Example for a T-shaped object:
+"axis_relations":[{"first":"crossbar","second":"stem","relation":"perpendicular",
+"first_contact":"side","second_contact":"end"}]. For aligned pieces use "parallel".
+For each contact use "end" along the long axis, "side" across it or "any" if unspecified.
+Do not invent relations for parts with no distinct long axis; use [] if none.
 size_m is [X,Y,Z] in meters. Object size_m is the full assembled envelope; every part gets its own extents.
-Use a long extent only along the length axis. A vertical part 0.30m long and 0.03m in diameter is [0.03,0.03,0.30].
-Design in the intended assembly pose: X width, Y depth, Z height. A crosswise length goes on a different axis.
-parts lists unique designs (1–12), each with id, purpose, size_m, up and front. In purpose describe the silhouette,
-function and length/thickness axis in up to 200 characters. Keep numerical dimensions in size_m.
-up and front are orthogonal signed axes; use "+z" up and "-y" front for the root and for parts using the same frame.
-If the user requests a finish for that design, add surface: {"description":"its finish","visible_pattern":false}.
-Set visible_pattern true only for a requested visible pattern, not for plain color.
+Use one shared frame: X width, Y depth, Z height. Design each part in its assembled orientation.
+Decide how the pieces meet before sizing. In a T profile a horizontal member [0.20,0.04,0.04] meets
+a vertical member [0.03,0.03,0.30] at its underside (-z to +z), giving [0.20,0.04,0.34] overall.
+For an inline profile put both lengths along the same axis. For a cylinder use equal transverse dimensions.
+For pieces below a support use -z on the support. For pieces on top use +z. Check the total spans on all axes.
+parts lists unique designs (1–12). Use the singular English role noun from the request as the design ID,
+not a shape, material or color. For a single piece use the object's noun. Reuse this exact ID in instances.part.
+Number copies in instances.id only. For each design give:
+purpose (shape, cross-section and length axis, up to 200 characters), size_m, up "+z", front "-y", and
+surface: {"description":"this part's own color and material","visible_pattern":false}.
+Write purpose and surface.description in the user's language. Copy every requested color word verbatim
+into the corresponding surface.description, even on wood or metal. Keep other parts their natural color.
+Set visible_pattern true only for a requested visible pattern. Do not copy another part's finish.
 instances lists every physical piece as {"id":"piece_id","part":"design_id"}. Reuse designs for identical pieces.
 root is one instance ID. Every other instance must connect to root through physical joints.
 A joint is {"a":{"instance":"piece_id","uv":[0.5,0.5],"normal":"+z"},
@@ -62,14 +73,19 @@ parts and joints unchanged. Return the complete corrected plan in the same forma
 When the source is visual_review, reconcile the expected and observed layout, not just the prose.
 If repair.conflict.geometry_only is true, the rendered mesh is wrong but the plan can still be correct.
 Keep the plan unchanged if its shapes, dimensions, and attachments are already correct; geometry will be rebuilt.
-After changing a part's length axis, check that anchors still meet on the intended end or side."""
+Keep instance IDs stable. For each axis constraint, end means the contact face normal must be along the longest
+dimension, side means it must be across it. Change size_m to put length on the correct axis. Changing up/front
+does not move the long dimension. Preserve the required end or side when correcting an angle."""
 
 _LAYOUT_INTENT = """Describe the expected spatial arrangement and shape from the user's object request.
 Name the main components, their distinguishing profiles, proportions, and how they meet.
 Identify any necessary long-axis relationships. Use ordinary object geometry when the request leaves it unstated,
 but do not assume dimensions or a world orientation.
 Ignore color and material. Return only {"expected_layout":"short spatial description","axis_relations":[
-{"first":"component role","second":"component role","relation":"perpendicular"}]}.
+{"first":"component role","second":"component role","relation":"perpendicular",
+"first_contact":"side","second_contact":"end"}]}.
+For each role specify where it meets the other: "end" for a terminal face along its length, "side" for a
+lateral face, "any" if not required or not directly connected. A stem ends at the side of a crosspiece.
 Only describe relationships between distinct parts. A cross-section, profile, or texture is not a joint direction.
 Use parallel or perpendicular for true long-axis requirements; use an empty list when neither applies."""
 
@@ -101,44 +117,31 @@ _GEOMETRY = """Generate geometry for only the given part. The assembly and neigh
 The part's extent_m names its fixed X/Y/Z extents; only model this part. Use its purpose as the shape brief,
 the original request for missing details, and the interfaces for contact surfaces. Do not copy a neighboring silhouette.
 When review_feedback is provided, correct the specific mesh discrepancy it describes.
-Choose an operation by the intended shape, not by which JSON is shortest. For a round section along a length,
-use revolve on that length axis; for changing elliptical sections or folds, use loft. An extrusion outline
-describes the section perpendicular to the sweep axis, never the object's entire side silhouette by default.
-Use a direct mesh only if operations cannot express the shape. Do not subdivide a flat area just to add triangles.
-Return compact JSON. Mesh: {"part":"given ID","method":"mesh","vertices":[[x,y,z]],"faces":[[a,b,c]]}.
-Provide one closed solid and obey mesh_budget. Procedural: {"part":"given ID","method":"procedural","base":{...}}.
-Base is one operation object, never a list. A shape with multiple surface features still has only one base.
-- {"op":"extrude","axis":"x|y|z","outline":[[u,v],...]} for a simple implicitly closed outline.
-  For axis z the outline coordinates are X,Y; for x they are Y,Z; for y they are Z,X. Depth is the full unit axis.
-  Draw a single simple perimeter in order. Don't repeat corners or retrace edges. A straight side needs one segment.
-  Use the actual, possibly curved outline only in those two axes. The part cannot contain disconnected solids.
-  Keep the outline's aspect ratio; units may be meters.
-  Work in the design's local frame; use its own anchor positions and normals regardless of the eventual pose.
-- {"op":"curve_extrude","axis":"x|y|z","start":[u,v],"curves":[[[u1,v1],[u2,v2],[end_u,end_v]]],"steps":6}.
-  Each cubic segment gives two controls and its endpoint; the final endpoint must equal start. Use 2–16 segments,
-  2–12 steps per segment and at most 128 total samples. Use straight spans only where the part is really straight.
-- {"op":"revolve","axis":"x|y|z","profile":[[radius,height],...],"segments":24}.
-  Radii must not be negative and heights must strictly increase. A radius of 0 is allowed only
-  at the first or last point, where it closes that end in a sharp point, as a cone tip.
-  Values may use any consistent local units and origin.
-  Use the fewest points that describe the silhouette: a straight taper is two points. Never sample a smooth side
-  into many points. Follow mesh_budget.revolve.max_profile_points_by_segments for the selected segment count.
-  Example of a capped taper: {"op":"revolve","axis":"z","profile":[[2,0],[1,1]],"segments":12}.
-- {"op":"loft","axis":"z","sections":[[0,0.65,0.65],[0.5,1,1],[1,0.65,0.65]],"power":4,"segments":32,
-  "wave":{"count":4,"amount":0.08}}.
-  Each section is [height,width,depth] in fractions, not meters. First height is 0, middle heights are between 0
-  and 1, and last height is 1. End caps are flat. Power 2 is elliptical; up to 8 produces squarer rings.
-  Omit wave unless shape needs radial folds. If specified, use at least 4 segments per wave and amount at most 0.2.
-  Revolve and loft allow 8, 12, 16, 24, 32, 48, or 64 segments. Rings × segments + 2 is the vertex count.
-For a convex extrusion only, a rounded cap example (format only, not a default shape):
-{"part":"given ID","method":"procedural","base":{"op":"extrude","axis":"z","outline":[[0,0],[1,0],[1,1],[0,1]]},
-"edge":{"op":"round","amount":0.06,"steps":4}}.
-The edge field is a sibling of base, never inside it. Use 2–8 round steps, or use bevel with amount and no steps.
-Amount is a fraction of part dimensions. Optional mirror is also top-level: "mirror":"x" (x, y or z).
-Coordinates may use any consistent local unit and origin; give the part a nonzero size on every axis
-and keep its proportions. The result is fitted to the part's own extent_m box, never the whole object.
-Keep every anchor on a surface facing its signed normal, at its supplied position.
-Do not add surfaces for other parts, materials, transforms, filenames or code.
+Return one closed solid. All coordinates below are RELATIVE fractions, NOT meters. The builder scales
+each axis to the exact supplied extent_m. Keep anchors on the surface with the required outward normal.
+Return {"part":"given ID","method":"procedural","base":{...}} with ONE base chosen by cross-section.
+Use the part's function to infer the section if omitted: surfaces meant for a hand to grip are usually oval
+or circular, not sharp rectangles. Keep straight structural edges straight. Model changes of width and taper.
+- Circular section: {"op":"revolve","axis":"z","segments":24,"radii":[1,1]}.
+  Use ONLY an axis from part.revolve_axes. Give relative radii at evenly spaced levels from bottom to top.
+  Use [1,1] for a cylinder, [1,0.8] for a taper. Caps are automatic.
+  Only for uneven spacing replace radii with profile of [radius,height] pairs with strictly increasing heights.
+  Use radius 0 only for a pointed tip at the first or last point. Do not sample rings by hand.
+- Oval or varying section: {"op":"loft","axis":"z","segments":24,"sections":[[0,1,1],[1,0.85,0.85]],"power":2}.
+  Each section is [height,width,depth] in fractions. Start at height 0, finish at 1. Power 2 is elliptical,
+  up to 8 is squarer. For radial folds only add "wave":{"count":4,"amount":0.08} inside base.
+  For both revolve and loft choose the length axis, use 8,12,16,24,32,48 or 64 segments and obey mesh_budget.
+  Keep full width at a side attachment. Do not approximate round parts with boxes.
+- Rectangular section: {"op":"extrude","axis":"x","outline":[[0,0],[1,0],[1,1],[0,1]]}.
+  For other polygonal shapes draw their actual perimeter once, no repeated corners or crossing edges.
+  The sweep axis is the direction of constant section. For x give [y,z], for y [z,x], for z [x,y].
+  For convex outlines optionally round cap edges with "edge":{"op":"round","amount":0.04,"steps":4}
+  NEXT TO base, or use bevel with amount and no steps. Amount is a fraction. Round steps: 2 to 8.
+- Curves: {"op":"curve_extrude","axis":"y","start":[u,v],"curves":[[[u1,v1],[u2,v2],[end_u,end_v]]],"steps":6}.
+  Use 2–16 cubic segments with two controls and an endpoint, ending at start. Use 2–12 steps, at most 128 samples.
+Optional top-level "mirror":"x" reflects the finished shape. All axes can be x, y or z; choose for this part.
+Only for other shapes use {"part":"given ID","method":"mesh","vertices":[[x,y,z]],"faces":[[a,b,c]]}.
+Do not add materials, transforms, filenames or code.
 If constraints cannot be met, return {"refusal":"specific reason"}."""
 
 _COMPOSITION = """Place the already designed parts of one object.
@@ -147,12 +150,14 @@ Return only {"joints":[{"child":"instance_id","roll_deg":0}]} with exactly one e
 Use roll_frames: child_axes_at_zero_roll gives the directions of the child's local +X/+Y/+Z in its parent's
 coordinates at roll 0. A positive angle follows the right-hand rule around positive_roll_axis in that same frame.
 Use the part extents and actual construction to check the silhouette and orientation against the original request.
+If axis_constraints are supplied, the final long axes must satisfy each relation after all joint rolls.
 Use roll 0 when that pose already fits. Fractional angles in [-360,360] are allowed. A roll can turn projected
 lengths in the joint plane, but cannot tilt the normal or change either anchor. Contact is allowed, overlap is not.
 If the object cannot be assembled, return {"refusal":"specific reason"}."""
 
 _MATERIAL = """Design the surface of ONLY the supplied part after geometry.
-Use the part's surface field for the assigned finish. Read the original request only for details applying to this part.
+Use the assigned surface description. A painted or stained color overrides the natural substrate color.
+Use high metallic for bare metal, zero for paint, wood or plastic. Use the request only if no surface was assigned.
 Do not copy a finish from a different part. Keep a plain color uniform unless visible pattern or texture was requested;
 if surface.visible_pattern is true, use a visible procedural pattern instead of texture:null.
 Invent values; do not select a stock material, shader name or material preset. Return compact JSON:
@@ -197,6 +202,11 @@ class _AxisRelation(BaseModel):
     relation: Literal["parallel", "perpendicular"]
 
 
+class _AxisIntent(_AxisRelation):
+    first_contact: Literal["end", "side", "any"] = "any"
+    second_contact: Literal["end", "side", "any"] = "any"
+
+
 _LayoutNote = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=2048)]
 
 
@@ -204,7 +214,7 @@ class _LayoutIntent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_layout: _LayoutNote
-    axis_relations: list[_AxisRelation] = Field(default_factory=list, max_length=12)
+    axis_relations: list[_AxisIntent] = Field(default_factory=list, max_length=12)
 
 
 class _LayoutReview(BaseModel):
@@ -231,9 +241,31 @@ class _Placements(BaseModel):
     joints: list[_Placement] = Field(max_length=MAX_INSTANCES - 1)
 
 
-_PLAN_SCHEMA = with_refusal(AssemblyDraft.model_json_schema())
+class _PlannerDraft(AssemblyDraft):
+    # These are design constraints, not evidence that the final object meets the request.
+    axis_relations: list[_AxisIntent] = Field(default_factory=list, max_length=12)
+
+
+def _intent_schema(model: type[BaseModel]) -> dict[str, Any]:
+    schema = model.model_json_schema()
+    schema["$defs"]["_AxisIntent"]["required"].extend(["first_contact", "second_contact"])
+    schema["required"].append("axis_relations")
+    if model is _PlannerDraft:
+        # llama.cpp emits properties in schema order. Decide relationships before
+        # committing to sizes, and bind finishes before the per-part calls.
+        props = schema["properties"]
+        schema["properties"] = {key: props[key] for key in (
+            "name", "size_m", "root", "instances", "axis_relations", "parts", "joints",
+        )}
+        part = schema["$defs"]["_PartLayout"]
+        part["properties"]["surface"] = {"$ref": "#/$defs/SurfaceIntent"}
+        part["required"].append("surface")
+    return with_refusal(schema)
+
+
+_PLAN_SCHEMA = _intent_schema(_PlannerDraft)
 _PART_SCHEMA = with_refusal(_PartDesign.model_json_schema())
-_LAYOUT_INTENT_SCHEMA = with_refusal(_LayoutIntent.model_json_schema())
+_LAYOUT_INTENT_SCHEMA = _intent_schema(_LayoutIntent)
 _LAYOUT_REVIEW_SCHEMA = with_refusal(_LayoutReview.model_json_schema())
 _PLACEMENTS_SCHEMA = with_refusal(_Placements.model_json_schema())
 
@@ -309,7 +341,9 @@ async def plan_assembly(
 ) -> dict[str, Any]:
     request: dict[str, Any] = {"prompt": prompt}
     instruction = _PLANNER if repair is None else _PLANNER + _PLAN_REPAIR
+    constraints: list[_AxisIntent] = []
     if repair is not None:
+        constraints = [_AxisIntent.model_validate(item) for item in repair["conflict"].get("axis_constraints", [])]
         request["repair"] = {"previous_plan": _inline_plan(repair["plan"]), "conflict": repair["conflict"]}
     correction: list[dict[str, Any]] = []
     trace.update(attempts=0, validation_errors=[])
@@ -319,7 +353,29 @@ async def plan_assembly(
             client, "A1 Planner", instruction, request, 49_152, correction=correction, schema=_PLAN_SCHEMA,
         )
         try:
-            plan = AssemblyDraft.model_validate(payload).to_plan().model_dump(mode="json")
+            draft = _PlannerDraft.model_validate(payload)
+            candidate = draft.to_plan()
+            if not constraints and draft.axis_relations:
+                known = {item.id for item in candidate.instances}
+                for pair in draft.axis_relations:
+                    if pair.first == pair.second or {pair.first, pair.second} - known:
+                        raise ValueError("axis_relations must name two different instance IDs")
+                    # An end normal follows its long axis, a side normal is orthogonal.
+                    # Never lock a contradictory first guess across retries.
+                    contacts = {pair.first_contact, pair.second_contact}
+                    if "end" in contacts and "any" not in contacts:
+                        required = "parallel" if contacts == {"end"} else "perpendicular"
+                        if pair.relation != required:
+                            raise ValueError(
+                                f"{pair.first} ({pair.first_contact}) to {pair.second} ({pair.second_contact}) "
+                                f"requires relation={required}. Correct the relation and size the parts accordingly"
+                            )
+                constraints = draft.axis_relations
+            if constraints:
+                trace["axis_constraints"] = [pair.model_dump() for pair in constraints]
+                if proof := _locked_axis_conflict(candidate, joint_roll_frames(candidate), constraints):
+                    raise ValueError(proof[1])
+            plan = candidate.model_dump(mode="json")
             if repair is not None and not repair["conflict"].get("geometry_only") and (
                 _conflict_signature(plan) == _conflict_signature(repair["plan"])
             ):
@@ -396,7 +452,14 @@ async def review_assembly_layout(
         elif verdict.geometry_only:
             raise ValueError("geometry_only is only valid for a revision")
         result = verdict.model_dump(mode="json")
-        if proof := _locked_axis_conflict(validated, frames, verdict.axis_pairs):
+        # The reviewer only binds roles to instances. It cannot change the
+        # required contact faces inferred independently from the request.
+        constraints = [
+            _AxisIntent(**{**relation, "first": pair.first, "second": pair.second})
+            for pair, relation in zip(verdict.axis_pairs, relations, strict=True) if pair is not None
+        ]
+        result["axis_constraints"] = [pair.model_dump() for pair in constraints]
+        if proof := _locked_axis_conflict(validated, frames, constraints):
             pair_ids, diagnostic = proof
             trace["model_verdict"] = verdict.verdict
             result.update(verdict="revise", instances=list(pair_ids), diagnostic=diagnostic, geometry_only=False)
@@ -413,33 +476,62 @@ async def review_assembly_layout(
     return result
 
 
-def _locked_axis_conflict(
-    plan: AssemblyPlan, frames: dict[str, dict[str, Any]], pairs: list[_AxisRelation | None],
-) -> tuple[tuple[str, str], str] | None:
-    """Prove a direct joint cannot reach a requested axis relation at any roll."""
-    if not pairs:
-        return None
+def _long_axes(plan: AssemblyPlan) -> dict[str, str | None]:
     axes: dict[str, str] = {}
     for part in plan.parts:
         longest = max(part.size_m)
         major = [axis for axis, extent in zip("xyz", part.size_m) if math.isclose(extent, longest)]
         if len(major) == 1:
             axes[part.id] = major[0]
-    by_instance = {instance.id: axes.get(instance.part) for instance in plan.instances}
+    return {instance.id: axes.get(instance.part) for instance in plan.instances}
+
+
+def _locked_axis_conflict(
+    plan: AssemblyPlan, frames: dict[str, dict[str, Any]], pairs: list[_AxisIntent],
+) -> tuple[tuple[str, str], str] | None:
+    """Prove a direct joint cannot reach a requested axis or contact at any roll."""
+    if not pairs:
+        return None
+    by_instance = _long_axes(plan)
+    parts = {part.id: part for part in plan.parts}
+    designs = {instance.id: parts[instance.part] for instance in plan.instances}
     for pair in pairs:
-        if pair is None:
-            continue
         parent, child = pair.first, pair.second
+        if parent not in by_instance or child not in by_instance:
+            return (parent, child), f"Keep both constrained instance IDs {parent} and {child} in the plan"
         parent_frame = frames.get(parent)
         if parent_frame and parent_frame["parent"] == child:
             parent, child = child, parent
         frame = frames.get(child)
         parent_axis, child_axis = by_instance[parent], by_instance[child]
-        if frame is None or frame["parent"] != parent or parent_axis is None or child_axis is None:
+        if frame is None or frame["parent"] != parent:
             continue
         roll_axis = frame["positive_roll_axis"][1]
+        child_normal = next(axis for axis, world in frame["child_axes_at_zero_roll"].items() if world[1] == roll_axis)
+        mismatches = []
+        for instance, axis, normal in ((parent, parent_axis, roll_axis), (child, child_axis, child_normal)):
+            contact = pair.first_contact if instance == pair.first else pair.second_contact
+            if contact != "any" and axis is not None and (axis == normal) != (contact == "end"):
+                size = list(designs[instance].size_m)
+                source = "xyz".index(axis)
+                target = "xyz".index(normal) if contact == "end" else max(
+                    (i for i in range(3) if i != source), key=size.__getitem__,
+                )
+                size[source], size[target] = size[target], size[source]
+                mismatches.append(
+                    f"{instance} must meet the other piece at its {contact}. Its longest extent is {axis}, "
+                    f"but the contact normal is along {normal}. With this face use size_m={size} "
+                    f"for {designs[instance].id} (length along {'xyz'[target]})."
+                )
+        if mismatches:
+            return (parent, child), (
+                " ".join(mismatches) + f" Change size_m or the contact face; keep the two long axes {pair.relation}. "
+                "Joint roll cannot move a contact face."
+            )
+        if parent_axis is None or child_axis is None:
+            continue
         parent_locked = parent_axis == roll_axis
-        child_locked = frame["child_axes_at_zero_roll"][child_axis][1] == roll_axis
+        child_locked = child_axis == child_normal
         expected = pair.relation
         if (expected == "perpendicular" and parent_locked and child_locked) or (
             expected == "parallel" and parent_locked != child_locked
@@ -451,6 +543,27 @@ def _locked_axis_conflict(
                 "another axis, move the contact face, or change the joint. Renaming purpose or finish cannot fix it."
             )
     return None
+
+
+def _check_placed_axes(plan: AssemblyPlan, composition: Composition, constraints: list[_AxisIntent]) -> None:
+    """Compare undirected long axes after all rotations, including those of ancestors."""
+    axes = _long_axes(plan)
+    directions = {
+        item.id: tuple(row["xyz".index(axis)] for row in item.matrix)
+        for item in composition.instances if (axis := axes[item.id]) is not None
+    }
+    for pair in constraints:
+        if pair.first not in directions or pair.second not in directions:
+            continue
+        a, b = directions[pair.first], directions[pair.second]
+        cosine = abs(sum(x * y for x, y in zip(a, b, strict=True)))
+        target = 1.0 if pair.relation == "parallel" else 0.0
+        if abs(cosine - target) > 1e-6:
+            raise PlacementConflict(
+                (pair.first, pair.second),
+                f"Final long axes of {pair.first} and {pair.second} must be {pair.relation}; "
+                f"measured {math.degrees(math.acos(min(1.0, cosine))):.3f} degrees. Correct the roll",
+            )
 
 
 def _correction(payload: dict[str, Any], detail: str) -> list[dict[str, Any]]:
@@ -533,6 +646,10 @@ def _reject_wrong_geometry_keys(keys: set[str]) -> None:
     raise ValueError("base is missing; procedural geometry needs one base operation with an op field")
 
 
+class _ProfileContactError(ValueError):
+    """The model needs a new cross-section, not a copy of the rejected samples."""
+
+
 def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
     if payload.get("part") != part["id"]:
         raise ValueError(f"geometry must target part {part['id']!r}")
@@ -560,7 +677,10 @@ def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[st
             operations.append(edge)
         if "mirror" in payload:
             operations.append({"op": "mirror", "axis": payload["mirror"]})
-        raw_vertices, raw_faces = build_part_operations(prepare_assembly_operations(operations))
+        prepared = prepare_assembly_operations(operations)
+        raw_vertices, raw_faces = build_part_operations(prepared)
+        if base.get("op") == "revolve":
+            operations = prepared  # Persist the profile actually tessellated, without redundant caps.
         max_vertices, max_triangles = procedural_limit(base.get("op"))
     elif method == "procedural":
         _reject_wrong_geometry_keys(keys)
@@ -576,7 +696,23 @@ def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[st
     vertices, faces = validate_solid_mesh(
         fitted_vertices, fitted_faces, max_vertices=max_vertices, max_triangles=max_triangles,
     )
-    validate_part_anchors(vertices, faces, part["anchors"])
+    try:
+        validate_part_anchors(vertices, faces, part["anchors"])
+    except ValueError as exc:
+        if method != "procedural" or base["op"] not in ("revolve", "loft"):
+            raise
+        axis = base["axis"]
+        levels = [
+            anchor["position"]["xyz".index(axis)] for anchor in part["anchors"]
+            if anchor["normal"][1] != axis
+        ]
+        if not levels:
+            raise
+        raise _ProfileContactError(
+            f"{exc}. The {base['op']} along {axis} needs full width at side contacts at {axis}={levels} "
+            "in normalized coordinates. Do not taper through a joint. For a circular section use radii:[1,1]; "
+            "for a flat contact use extrude with the intended perimeter. Redraw the profile from scratch"
+        ) from exc
     width, depth, height = part["size_m"]
     authored = tuple(
         max(vertex[axis] for vertex in vertices) - min(vertex[axis] for vertex in vertices)
@@ -632,6 +768,9 @@ async def generate_assembly_part(
         "part": {key: value for key, value in part.items() if key != "size_m"},
     }
     request["part"]["extent_m"] = dict(zip("xyz", part["size_m"], strict=True))
+    sizes = request["part"]["extent_m"]
+    revolve_axes = [axis for axis, u, v in ("xyz", "yzx", "zxy") if abs(sizes[u] - sizes[v]) <= 1e-9]
+    request["part"]["revolve_axes"] = revolve_axes
     if review_feedback is not None:
         request["review_feedback"] = review_feedback
     request["mesh_budget"] = {
@@ -646,9 +785,19 @@ async def generate_assembly_part(
             segments: revolve_profile_limit(segments) for segments in RING_SEGMENTS
         },
     }
+
+    def validate(payload: dict[str, Any]) -> dict[str, Any]:
+        base = payload.get("base")
+        if isinstance(base, dict) and base.get("op") == "revolve" and base.get("axis") not in revolve_axes:
+            raise ValueError(
+                f"revolve about {base.get('axis')} would stretch the circle to an ellipse. "
+                f"Allowed revolve axes: {revolve_axes}; use loft for unequal section dimensions"
+            )
+        return _validate_geometry(payload, part)
+
     result = await _generate_part_artifact(
         client, f"A2 Geometry {part_id}", _GEOMETRY, request, 65_536, "geometry", trace,
-        lambda payload: _validate_geometry(payload, part), schema=geometry_schema(part_id),
+        validate, schema=geometry_schema(part_id, revolve_axes=revolve_axes),
     )
     trace["method"] = result["method"]
     trace["triangles"] = len(result["faces"])
@@ -688,7 +837,7 @@ async def generate_assembly_material(
 ) -> dict[str, Any]:
     part = next(p for p in plan["parts"] if p["id"] == part_id)
     request = {
-        "prompt": prompt,
+        "prompt": part["surface"]["description"] if part.get("surface") else prompt,
         "object": plan["name"],
         **material_inputs(part, geometry),
     }
@@ -725,13 +874,13 @@ async def compose_assembly(
     plan: dict[str, Any],
     geometries: Mapping[str, dict[str, Any]],
     trace: dict[str, Any],
-    *, prompt: str,
+    *, prompt: str, axis_constraints: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Ask the model for joint rolls, solve the scene and retry invalid placements."""
     validated = AssemblyPlan.model_validate(plan)
     _check_geometry_matches_plan(validated, geometries)
     check_triangle_budget({part: len(mesh["faces"]) for part, mesh in geometries.items()}, validated.instances)
-    request = {
+    request: dict[str, Any] = {
         "prompt": prompt,
         "object": {"name": validated.name, "size_m": list(validated.size_m)},
         "instances": [
@@ -767,6 +916,9 @@ async def compose_assembly(
         },
     }
 
+    constraints = [_AxisIntent.model_validate(item) for item in axis_constraints or ()]
+    if constraints:
+        request["axis_constraints"] = axis_constraints
     conflict = None
 
     def validate(payload: dict[str, Any]) -> dict[str, Any]:
@@ -774,9 +926,12 @@ async def compose_assembly(
         placements = parse_joint_placements(payload, validated)
         try:
             composition = compose(validated, placements, geometries)
+            if constraints:
+                _check_placed_axes(validated, composition, constraints)
         except PlacementConflict as exc:
             conflict = {
                 "instances": list(exc.instances), "diagnostic": str(exc), "bounds_m": exc.bounds,
+                **({"axis_constraints": axis_constraints} if constraints else {}),
                 "rolls": [{"child": placement.child, "roll_deg": placement.roll_deg} for placement in placements],
             }
             raise
@@ -861,7 +1016,7 @@ async def _generate_part_artifact(
                 raise GenerativeError(f"{label} failed after {attempt} attempts: {diagnostic}") from exc
             last_payload = payload
             correction = []
-            if payload is not None:
+            if payload is not None and not isinstance(exc, _ProfileContactError):
                 previous = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 if len(previous) <= 4096:
                     correction.append({"role": "assistant", "content": previous})

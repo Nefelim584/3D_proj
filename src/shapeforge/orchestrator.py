@@ -441,6 +441,7 @@ class GenerativeAgent(ToolAgent):
                     "expected_layout": trace["layout_intent"]["expected_layout"],
                     "observed_layout": trace["observed_layout"],
                     "geometry_only": result["geometry_only"],
+                    "axis_constraints": result["axis_constraints"],
                 }
                 raise GenerativeError(f"layout review requires revision: {result['diagnostic']}")
         except (GenerativeError, LLMError) as exc:
@@ -507,6 +508,8 @@ class GenerativeAgent(ToolAgent):
         try:
             result = await compose_assembly(
                 self.llm_client, planner["assembly_plan"], geometries, trace, prompt=context.user_prompt,
+                axis_constraints=context.metadata.get("visual_review", {}).get("axis_constraints")
+                or context.metadata["assembly_planning"].get("axis_constraints"),
             )
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)

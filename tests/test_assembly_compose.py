@@ -532,6 +532,106 @@ def test_visual_approval_cannot_override_a_locked_joint_axis(
     assert model.calls.count("composition") == 1
 
 
+def test_repair_cannot_trade_a_required_end_for_a_side_to_obtain_the_right_angle(tmp_path, monkeypatch):
+    class EndJointModel(ComposeModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            pair = {"first": "panel", "second": "base", "relation": "perpendicular"}
+            if system.startswith("Describe the expected spatial arrangement"):
+                payload = {"expected_layout": "Stem ends at crossbar",
+                           "axis_relations": [{**pair, "first_contact": "end", "second_contact": "side"}]}
+            elif system.startswith("Review a proposed part layout"):
+                payload = {"verdict": "approve", "instances": [], "observed_layout": "Looks good",
+                           "axis_pairs": [pair]}
+            else:
+                if system.startswith("Decompose") and "repair" in json.loads(messages[1]["content"]):
+                    if len(messages) == 2:
+                        # Old false approval: the stem now meets the crossbar halfway along its length.
+                        self.draft["joints"][0]["b"]["normal"] = "+y"
+                    else:
+                        self.draft["joints"][0]["b"]["normal"] = "-z"
+                        self.draft["parts"][0]["size_m"] = [.12, .08, .08]
+                return await super().chat_with_functions(messages, functions, function_call)
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    draft = deepcopy(DRAFT)
+    draft["parts"][0]["size_m"] = [.08, .08, .12]
+    draft["parts"][1]["size_m"] = [.04, .04, .23]
+    model = EndJointModel(draft=draft)
+    monkeypatch.chdir(tmp_path)
+    result = asyncio.run(Orchestrator(llm_client=model).run(
+        "Stem ends at crossbar", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "visual_review": True},
+    ))
+    assert "error" not in result.metadata
+    first, repaired = result.metadata["assembly_repair"]["rounds"]
+    assert "at its side" in first["visual_review"]["diagnostic"]
+    assert "at its end" in repaired["planning"]["validation_errors"][0]
+    assert model.calls.count("geometry:panel") == 1
+    scene = next(item["composition"] for item in result.artifacts.values() if "composition" in item)
+    assert scene["size_m"] == pytest.approx([.12, .08, .31])
+
+
+@pytest.mark.parametrize("contradiction", [False, True])
+def test_text_only_plan_repairs_long_axis_before_spending_geometry_calls(monkeypatch, tmp_path, contradiction):
+    class PlanningModel(ComposeModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            if messages[0]["content"].startswith("Decompose"):
+                if len(messages) == 2:
+                    self.draft["axis_relations"] = [{
+                        "first": "base", "second": "panel",
+                        "relation": "parallel" if contradiction else "perpendicular",
+                        "first_contact": "side", "second_contact": "end",
+                    }]
+                elif contradiction and self.draft["axis_relations"][0]["relation"] == "parallel":
+                    self.draft["axis_relations"][0]["relation"] = "perpendicular"
+                else:
+                    self.draft.pop("axis_relations", None)
+                    self.draft["parts"][0]["size_m"] = [.12, .08, .08]
+            return await super().chat_with_functions(messages, functions, function_call)
+
+    draft = deepcopy(DRAFT)
+    draft["parts"][0]["size_m"] = [.08, .08, .12]
+    draft["parts"][1]["size_m"] = [.04, .04, .23]
+    model = PlanningModel(draft=draft)
+    monkeypatch.chdir(tmp_path)
+    result = _run(model)
+    assert "error" not in result.metadata
+    assert model.calls.count("planner") == 2 + int(contradiction)
+    assert model.calls.count("geometry:base") == 1
+    scene = next(item["composition"] for item in result.artifacts.values() if "composition" in item)
+    assert scene["size_m"] == pytest.approx([.12, .08, .31])
+
+
+def test_reviewed_relation_must_hold_after_final_roll(tmp_path, monkeypatch):
+    class RollingModel(ComposeModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            pair = {"first": "base", "second": "panel", "relation": "parallel"}
+            if system.startswith("Describe the expected spatial arrangement"):
+                payload = {"expected_layout": "Parallel beams", "axis_relations": [pair]}
+            elif system.startswith("Review a proposed part layout"):
+                payload = {"verdict": "approve", "instances": [], "observed_layout": "Parallel at zero roll",
+                           "axis_pairs": [pair]}
+            else:
+                if system.startswith("Place the already designed parts"):
+                    self.rolls["panel"] = 90 if len(messages) == 2 else 180
+                return await super().chat_with_functions(messages, functions, function_call)
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    monkeypatch.chdir(tmp_path)
+    model = RollingModel()
+    result = asyncio.run(Orchestrator(llm_client=model).run(
+        "Parallel beams", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "visual_review": True},
+    ))
+    assert "error" not in result.metadata
+    assert "measured 90" in result.metadata["composition"]["validation_errors"][0]
+    scene = next(item["composition"] for item in result.artifacts.values() if "composition" in item)
+    assert scene["size_m"] == pytest.approx([.6, .4, .15])
+    assert model.calls.count("planner") == model.calls.count("geometry:panel") == 1
+
+
 def test_scene_document_round_trip_keeps_materials_and_transforms() -> None:
     document = _document()
     scene = parse_scene_document(document)
@@ -559,6 +659,44 @@ def test_geometry_names_the_key_mismatch_instead_of_a_generic_shape_error() -> N
     unknown_method = {"part": "panel", "method": "solid"}
     with pytest.raises(ValueError, match="method must be 'mesh' or 'procedural'"):
         _validate_geometry(unknown_method, part)
+
+
+def test_radii_expand_along_the_full_length_without_inventing_a_missing_profile_height():
+    part = {**PLAN["parts"][1], "size_m": [.04, .04, .25]}
+    base = {"op": "revolve", "axis": "z", "segments": 24}
+    payload = {"part": "panel", "method": "procedural"}
+    solid = _validate_geometry({**payload, "base": {**base, "radii": [1, .9, .8]}}, part)
+    assert solid["operations"] == [{**base, "profile": [[1, 0], [.9, .5], [.8, 1]]}]
+    assert {v[2] for v in solid["vertices_m"]} == {0, .125, .25}
+    with pytest.raises(ValueError, match="zero height"):
+        _validate_geometry({**payload, "base": {**base, "profile": [[.02, .0125], [.02, .0125]]}}, part)
+
+
+def test_taper_must_reach_the_side_contact_not_only_the_profile_bounds():
+    part = {**PLAN["parts"][0], "size_m": [.18, .12, .12]}
+    base = {"op": "revolve", "axis": "x", "segments": 24}
+    payload = {"part": "base", "method": "procedural"}
+    with pytest.raises(ValueError, match=r"side contacts at x=\[0\.5\]"):
+        _validate_geometry({**payload, "base": {**base, "radii": [1, .25]}}, part)
+    solid = _validate_geometry({**payload, "base": {**base, "radii": [.8, 1, .8]}}, part)
+    assert any(vertex == pytest.approx([.09, .06, .12]) for vertex in solid["vertices_m"])
+
+
+def test_redundant_radial_cap_points_preserve_the_solid_and_its_rebuild_recipe():
+    part = PLAN["parts"][1]
+
+    def solid(profile):
+        return _validate_geometry({
+            "part": "panel", "method": "procedural",
+            "base": {"op": "revolve", "axis": "z", "segments": 16, "profile": profile},
+        }, part)
+
+    clean = [[.04, .01], [.025, .065], [.015, .095]]
+    assert solid([[0, .01], *clean, [.01, .095], [.005, .095], [.005, .095], [0, .095]]) == solid(clean)
+    with pytest.raises(ValueError, match="strictly increase"):
+        solid([*clean, [.02, .095]])  # A lip extending beyond the solid cannot be silently removed.
+    with pytest.raises(ValueError, match="strictly increase"):
+        solid([*clean, [.01, .095], [.005, .10]])  # Not an end cap.
 
 
 def test_dense_revolve_survives_geometry_validation_and_offline_rebuild() -> None:

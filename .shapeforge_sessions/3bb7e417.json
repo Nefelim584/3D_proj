@@ -1,0 +1,425 @@
+{
+  "type": "plan",
+  "session_id": "3bb7e417",
+  "user_prompt": "plaque",
+  "branch": "assembly",
+  "steps": [
+    {
+      "id": "3bb7e417_planner",
+      "name": "Assembly Planning",
+      "agent": "generative",
+      "function": "assembly_plan",
+      "params": {},
+      "depends_on": [],
+      "status": "completed",
+      "result": {
+        "assembly_plan": {
+          "name": "plaque",
+          "size_m": [
+            0.6,
+            0.4,
+            0.15
+          ],
+          "root": "base",
+          "instances": [
+            {
+              "id": "base",
+              "part": "base"
+            },
+            {
+              "id": "panel",
+              "part": "panel"
+            }
+          ],
+          "parts": [
+            {
+              "id": "base",
+              "purpose": "supporting plank",
+              "size_m": [
+                0.6,
+                0.4,
+                0.05
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    1.0
+                  ],
+                  "normal": "+z"
+                }
+              ]
+            },
+            {
+              "id": "panel",
+              "purpose": "panel on top",
+              "size_m": [
+                0.5,
+                0.1,
+                0.1
+              ],
+              "up": "+z",
+              "front": "-y",
+              "anchors": [
+                {
+                  "id": "a0",
+                  "position": [
+                    0.5,
+                    0.5,
+                    0.0
+                  ],
+                  "normal": "-z"
+                }
+              ]
+            }
+          ],
+          "joints": [
+            {
+              "parent": {
+                "instance": "base",
+                "anchor": "a0"
+              },
+              "child": {
+                "instance": "panel",
+                "anchor": "a0"
+              }
+            }
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T17:23:46.054646",
+      "completed_at": "2026-12-12T17:23:46.054808"
+    },
+    {
+      "id": "3bb7e417_part_base",
+      "name": "Part Geometry: base",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "3bb7e417_planner",
+        "part": "base"
+      },
+      "depends_on": [
+        "3bb7e417_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "base",
+        "geometry": {
+          "method": "mesh",
+          "vertices_m": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.6,
+              0.0,
+              0.0
+            ],
+            [
+              0.6,
+              0.4,
+              0.0
+            ],
+            [
+              0.0,
+              0.4,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.05
+            ],
+            [
+              0.6,
+              0.0,
+              0.05
+            ],
+            [
+              0.6,
+              0.4,
+              0.05
+            ],
+            [
+              0.0,
+              0.4,
+              0.05
+            ]
+          ],
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T17:23:46.054820",
+      "completed_at": "2026-12-12T17:23:46.055126"
+    },
+    {
+      "id": "3bb7e417_material_base",
+      "name": "Part Material: base",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "3bb7e417_planner",
+        "geometry": "3bb7e417_part_base"
+      },
+      "depends_on": [
+        "3bb7e417_part_base"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "base",
+        "material": {
+          "base_color": "#8a6a44",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T17:23:46.055327",
+      "completed_at": "2026-12-12T17:23:46.055381"
+    },
+    {
+      "id": "3bb7e417_part_panel",
+      "name": "Part Geometry: panel",
+      "agent": "generative",
+      "function": "assembly_part_geometry",
+      "params": {
+        "planner": "3bb7e417_planner",
+        "part": "panel"
+      },
+      "depends_on": [
+        "3bb7e417_planner"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "panel",
+        "geometry": {
+          "method": "mesh",
+          "vertices_m": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.5,
+              0.0,
+              0.0
+            ],
+            [
+              0.5,
+              0.1,
+              0.0
+            ],
+            [
+              0.0,
+              0.1,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.1
+            ],
+            [
+              0.5,
+              0.0,
+              0.1
+            ],
+            [
+              0.5,
+              0.1,
+              0.1
+            ],
+            [
+              0.0,
+              0.1,
+              0.1
+            ]
+          ],
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T17:23:46.055129",
+      "completed_at": "2026-12-12T17:23:46.055323"
+    },
+    {
+      "id": "3bb7e417_material_panel",
+      "name": "Part Material: panel",
+      "agent": "generative",
+      "function": "assembly_part_material",
+      "params": {
+        "planner": "3bb7e417_planner",
+        "geometry": "3bb7e417_part_panel"
+      },
+      "depends_on": [
+        "3bb7e417_part_panel"
+      ],
+      "status": "completed",
+      "result": {
+        "part_id": "panel",
+        "material": {
+          "base_color": "#b02030",
+          "roughness": 0.7,
+          "metallic": 0.0
+        }
+      },
+      "error": null,
+      "started_at": "2026-12-12T17:23:46.055382",
+      "completed_at": "2026-12-12T17:23:46.055421"
+    },
+    {
+      "id": "3bb7e417_compose",
+      "name": "Assembly Composition",
+      "agent": "generative",
+      "function": "assembly_compose",
+      "params": {
+        "planner": "3bb7e417_planner"
+      },
+      "depends_on": [
+        "3bb7e417_material_base",
+        "3bb7e417_material_panel"
+      ],
+      "status": "failed",
+      "result": null,
+      "error": "composition of 'plaque' repeated the same rejected placement verbatim: joints[0] references unknown child instance 'ghost'",
+      "started_at": "2026-12-12T17:23:46.055424",
+      "completed_at": "2026-12-12T17:23:46.055577"
+    }
+  ],
+  "created_at": "2026-12-12T17:23:46.054036",
+  "metadata": {
+    "assembly_stage": "compose"
+  }
+}
