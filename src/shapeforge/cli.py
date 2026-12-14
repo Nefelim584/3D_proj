@@ -35,6 +35,7 @@ from .assembly_limits import MAX_SCENE_BYTES, check_artifact_size, check_prompt_
 from .assembly_measurements import REPLAY_NAME, MeasuredAssemblyClient, ReplayAssemblyClient, assembly_configuration
 from .assembly_publication import AssemblyAttempt, stage_assembly_attempt
 from .assembly_quality import AssemblyRequirements, bind_roles, evaluate_design, evaluate_requirements
+from .assembly_scene_file import read_scene_file, write_scene
 from .assets import AssetDatabase, AssetError
 from .core import REGISTRY, StructureError
 from .llm_clients import (
@@ -59,7 +60,6 @@ from .scene import Scene
 from .tracing import observation, redact_content, trace_pipeline
 from .types import ExecutionContext, PipelineBranch
 from .units import UnitError, format_length, parse_length
-from .wire_json import read_json_object
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 ENTRY = PACKAGE_DIR / "blender" / "entry.py"
@@ -462,6 +462,20 @@ async def _execute_pipeline(
         await orchestrator.aclose()
 
 
+def _write_scene_file(output_dir: Path, document: dict[str, Any]) -> Path:
+    """Keep the readable JSON form while it fits; use the binary container above it."""
+    encoded = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    path = output_dir / ASSEMBLY_SCENE_FILENAME
+    if len(encoded) <= MAX_SCENE_BYTES:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(document, indent=2, default=str) + "\n", encoding="utf-8")
+        return path
+    write_scene(output_dir / CONTAINER_SCENE_FILENAME, document)
+    if path.exists():
+        path.unlink()
+    return output_dir / CONTAINER_SCENE_FILENAME
+
+
 def _write_report(output_dir: Path, filename: str, report: dict[str, Any]) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / filename
@@ -849,6 +863,7 @@ ASSEMBLY_BLEND_FILENAME = "parts.blend"
 ASSEMBLY_MATERIALS_FILENAME = "assembly_materials.json"
 ASSEMBLY_GLB_FILENAME = "parts.glb"
 ASSEMBLY_SCENE_FILENAME = "assembly_scene.json"
+CONTAINER_SCENE_FILENAME = "assembly_scene.sfsc"
 _AssemblyStage = Literal["plan", "geometry", "materials", "compose"]
 
 
@@ -1260,7 +1275,7 @@ async def _export_assembly_composition(
             composition["composition"], quality=report.get("quality"),
         )
         scene = parse_scene_document(document)
-        scene_path = _write_report(output_dir, ASSEMBLY_SCENE_FILENAME, document)
+        scene_path = _write_scene_file(output_dir, document)
     except (AssemblySceneError, OSError) as exc:
         error = str(exc)
         report.update(status="failed", failed_step="Assembly scene", error=error)
@@ -1302,7 +1317,7 @@ async def _export_assembly_composition(
                     **document["render_settings"],
                     "camera": dict(result["camera"]),
                 }
-                _write_report(output_dir, ASSEMBLY_SCENE_FILENAME, document)
+                _write_scene_file(output_dir, document)
                 report["outputs"].update(
                     render=result["render"], blend=result["blend"], glb=result["glb"],
                 )
@@ -1327,8 +1342,8 @@ def cmd_assembly_compose(args: argparse.Namespace) -> int:
 def cmd_assembly_rebuild(args: argparse.Namespace) -> int:
     output_dir = _assembly_output_dir(args.output)
     try:
-        document = read_json_object(Path(args.scene), max_bytes=MAX_SCENE_BYTES)
-        scene = parse_scene_document(document)
+        document, dense = read_scene_file(Path(args.scene))
+        scene = parse_scene_document(document, dense=dense)
         resolution = resolution_from_scene(scene.quality) if scene.quality else resolve_profile("preview")
         blender = args.blender or find_blender()
     except (AssemblySceneError, OSError, ValueError, SystemExit) as exc:

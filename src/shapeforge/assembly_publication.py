@@ -19,6 +19,7 @@ from PIL import Image
 from .assembly_export import ASSEMBLY_BLEND_FILENAME, ASSEMBLY_GLB_FILENAME, ASSEMBLY_RENDER_FILENAME
 from .assembly_limits import MAX_SCENE_BYTES, check_artifact_size, check_render_budget
 from .assembly_measurements import REPLAY_NAME
+from .assembly_scene_file import CONTAINER_SCENE_FILENAME, SceneContainerError, unpack_scene
 from .tracing import redact_content
 from .wire_json import decode_json_object
 
@@ -68,6 +69,16 @@ def _check_glb(path: Path) -> None:
 def _check_exports(staging: Path, outputs: dict[str, Any]) -> None:
     for key, name in OUTPUT_NAMES.items():
         path = staging / name
+        if key == "scene":
+            # A scene that outgrew the readable JSON form is published as a container.
+            candidate = Path(outputs.get(key) or "")
+            if candidate.name == CONTAINER_SCENE_FILENAME:
+                path = staging / CONTAINER_SCENE_FILENAME
+            if outputs.get(key) != str(path):
+                raise ValueError(f"missing current-attempt {key} output")
+            check_artifact_size(path, path.name)
+            _check_scene(path)
+            continue
         if outputs.get(key) != str(path):
             raise ValueError(f"missing current-attempt {key} output")
         check_artifact_size(path, name)
@@ -79,6 +90,21 @@ def _check_exports(staging: Path, outputs: dict[str, Any]) -> None:
     with Image.open(staging / ASSEMBLY_RENDER_FILENAME, formats=("PNG",)) as preview:
         check_render_budget(*preview.size, 1)
         preview.verify()
+
+
+def _check_scene(path: Path) -> None:
+    """A published scene must parse with its own reader before anyone relies on it."""
+    from .assembly_export import parse_scene_document
+
+    data = path.read_bytes()
+    try:
+        if data.startswith(b"SFSC"):
+            document = unpack_scene(data, root=path.parent)
+        else:
+            document = decode_json_object(data, max_bytes=MAX_SCENE_BYTES)
+        parse_scene_document(document, dense=data.startswith(b"SFSC"))
+    except SceneContainerError as exc:
+        raise ValueError(f"published scene is invalid: {exc}") from None
 
 
 def _publication_status(report: dict[str, Any]) -> PublicationStatus:

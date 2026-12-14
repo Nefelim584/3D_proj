@@ -17,3 +17,5 @@ out/
 # IDE and OS
 .idea/
 .DS_Store
+.shapeforge_sessions
+.omp

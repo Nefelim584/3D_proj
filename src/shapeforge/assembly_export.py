@@ -156,9 +156,16 @@ def build_scene_document(
 
 
 def parse_scene_document(
-    value: object, settings: dict[str, Any] | None = None,
+    value: object, settings: dict[str, Any] | None = None, *, dense: bool = False,
 ) -> AssemblyScene:
-    """Validate a saved scene document or a freshly built one."""
+    """Validate a saved scene document or a freshly built one.
+
+    ``dense`` marks a v2 container: its meshes were authored by an executor
+    rather than emitted in one model reply, so a part is bounded by the
+    assembly triangle budget instead of the frozen 128/252 reply cell. The
+    total is still enforced by :func:`check_triangle_budget`, so this never
+    raises the profile ceiling. A v1 JSON scene keeps the reply cell.
+    """
     data = _object(value, "scene")
     allowed = {
         "schema_version", "prompt", "plan", "parts", "instances", "bounds", "size_m",
@@ -194,7 +201,7 @@ def parse_scene_document(
             raise AssemblySceneError(f"scene part {part_id!r} is not declared by the plan")
         if part_id in parts:
             raise AssemblySceneError(f"scene has two entries for part {part_id!r}")
-        geometry = _parse_geometry(part["geometry"], declared[part_id], part_id)
+        geometry = _parse_geometry(part["geometry"], declared[part_id], part_id, dense=dense)
         try:
             material = parse_part_material(part["material"]).to_dict()
         except ValueError as exc:
@@ -457,7 +464,7 @@ def _camera(scene: AssemblyScene, config: dict[str, Any], aspect: float) -> dict
     return {"location": list(location), "rotation": list(rotation), "focal_length": focal}
 
 
-def _parse_geometry(value: object, part: Any, part_id: str) -> dict[str, Any]:
+def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = False) -> dict[str, Any]:
     geometry = _object(value, f"geometry for part {part_id!r}")
     # ``fit`` is optional because interpretation of ``vertices_m`` did not
     # change: those metres remain the single source of truth. When recorded it
@@ -481,7 +488,13 @@ def _parse_geometry(value: object, part: Any, part_id: str) -> dict[str, Any]:
     else:
         if operations:
             raise AssemblySceneError(f"mesh for part {part_id!r} cannot include operations")
-        max_vertices, max_triangles = DIRECT_LIMIT
+        if dense:
+            # A container mesh is executor output, not one model reply. The
+            # assembly ceiling still bounds every part through the total check.
+            ceiling = active_profile().assembly.triangles
+            max_vertices, max_triangles = ceiling, ceiling
+        else:
+            max_vertices, max_triangles = DIRECT_LIMIT
     vertices = geometry.get("vertices_m")
     faces = geometry.get("faces")
     if not isinstance(vertices, list) or not isinstance(faces, list) or not vertices:
