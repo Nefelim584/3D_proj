@@ -11,6 +11,7 @@ import pytest
 from shapeforge.llm_clients import LLMClient
 from shapeforge.orchestrator import Orchestrator
 from shapeforge.types import PipelineBranch
+from tests.planning_replies import planning_reply
 
 
 def _plan() -> dict[str, Any]:
@@ -56,7 +57,7 @@ class DesignModel(LLMClient):
         if "part" not in request:
             if self.wrong == "length":
                 return {"choices": [{"message": {"content": "{"}, "finish_reason": "length"}]}
-            reply = self.plan
+            reply = planning_reply(self.plan, messages)
         else:
             part = request["part"]
             reply = {
@@ -76,8 +77,11 @@ def test_assembly_fans_out_once_per_design_with_only_neighbor_interfaces(monkeyp
     orch = Orchestrator(llm_client=model)
     result = asyncio.run(orch.run("Design a hand coffee grinder", branch=PipelineBranch.ASSEMBLY))
     assert "error" not in result.metadata
-    planner, blockout, *steps = result.metadata["steps"]
-    assert planner["depends_on"] == []
+    stages = result.metadata["steps"]
+    assert stages[0]["depends_on"] == []
+    index = next(i for i, stage in enumerate(stages) if stage["name"] == "Assembly Planning")
+    planner, blockout, *steps = stages[index:]
+    assert planner["depends_on"]
     # The blockout fixes proportions before any design work (F05).
     assert blockout["name"] == "Assembly Blockout" and blockout["status"] == "completed"
     assert blockout["depends_on"] == [planner["id"]]
@@ -86,8 +90,9 @@ def test_assembly_fans_out_once_per_design_with_only_neighbor_interfaces(monkeyp
     }
     assert all(s["status"] == "completed" and s["depends_on"] == [blockout["id"]] for s in steps)
     assert model.requests[0] == {"prompt": "Design a hand coffee grinder"}
-    assert len(model.requests) == 5
-    requests = {ask["part"]["id"]: ask for ask in model.requests[1:]}
+    briefs = [ask for ask in model.requests if "part" in ask]
+    assert len(briefs) == 4
+    requests = {ask["part"]["id"]: ask for ask in briefs}
     assert requests["pad"]["instances"] == ["left-pad", "right-pad"]
     assert {mate["neighbor"]["anchor"]["position"][0] for mate in requests["pad"]["interfaces"]} == {0.0, 1.0}
     assert len(requests["pad"]["part"]["anchors"]) == 2
@@ -106,10 +111,10 @@ def test_invalid_assembly_plan_cannot_dispatch_part_calls(monkeypatch, tmp_path)
     model = DesignModel(draft)
     orch = Orchestrator(llm_client=model)
     result = asyncio.run(orch.run("Design a hand coffee grinder", branch=PipelineBranch.ASSEMBLY))
-    assert result.metadata["failed_step"] == "Assembly Planning"
+    assert result.metadata["failed_step"] == "A1 connections: root"
     assert "does-not-exist" in result.metadata["error"]
-    # The planner retries with a correction, then stops before any part call.
-    assert len(model.requests) == 3 and not result.artifacts
+    assert "repair" in model.requests[-1] and not any("part" in r for r in model.requests)
+    assert not any("assembly_plan" in artifact for artifact in result.artifacts.values())
 
 
 @pytest.mark.parametrize("wrong", ["part", "anchor"])
@@ -120,7 +125,7 @@ def test_part_brief_cannot_relabel_a_design_or_invent_its_interface(monkeypatch,
     result = asyncio.run(orch.run("Design a hand coffee grinder", branch=PipelineBranch.ASSEMBLY))
     assert result.metadata["failed_step"] == "Part Design: body"
     assert not any("brief" in artifact for artifact in result.artifacts.values())
-    assert len(model.requests) == 2
+    assert [r["part"]["id"] for r in model.requests if "part" in r] == ["body"]
 
 
 def test_truncated_assembly_is_not_used_to_dispatch_parts(monkeypatch, tmp_path) -> None:
@@ -128,6 +133,6 @@ def test_truncated_assembly_is_not_used_to_dispatch_parts(monkeypatch, tmp_path)
     model = DesignModel(_plan(), wrong="length")
     orch = Orchestrator(llm_client=model)
     result = asyncio.run(orch.run("Design a hand coffee grinder", branch=PipelineBranch.ASSEMBLY))
-    assert result.metadata["failed_step"] == "Assembly Planning"
+    assert result.metadata["failed_step"] == "A1 intent: root"
     assert "output token limit" in result.metadata["error"]
     assert len(model.requests) == 1 and not result.artifacts

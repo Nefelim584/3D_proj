@@ -887,7 +887,7 @@ def _build_assembly_orchestrator(args: argparse.Namespace) -> Orchestrator:
     provider = (args.provider or "llamacpp").lower().strip()
     client: LLMClient
     if replay := getattr(args, "replay", None):
-        return Orchestrator(llm_client=MeasuredAssemblyClient(ReplayAssemblyClient(Path(replay))))
+        return Orchestrator(llm_client=MeasuredAssemblyClient(ReplayAssemblyClient(Path(replay)), budget=args.budget))
     if getattr(args, "visual_review", False) and provider == "gemini":
         raise ValueError("--visual-review requires an OpenAI-compatible endpoint accepting images")
     if provider in {"llamacpp", "llama.cpp"}:
@@ -974,7 +974,7 @@ def _build_assembly_report(
     }
     if "assembly_planning" in metadata:
         report["planning"] = metadata["assembly_planning"]
-    for section in ("primary_acceptance", "details", "soft"):
+    for section in ("nodes", "blockout", "unfinished", "budget_exceeded", "primary_acceptance", "details", "soft"):
         if section in metadata:
             report[section] = metadata[section]
     if geometry:

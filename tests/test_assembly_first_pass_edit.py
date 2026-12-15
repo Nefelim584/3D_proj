@@ -129,7 +129,7 @@ def test_the_first_pass_stops_after_the_blockout_and_continues(tmp_path) -> None
     session_id = halted.session_id
     assert halted.metadata["halted_after"].endswith("_blockout")
     # Only the planner ran: no geometry, no materials, no composition.
-    assert first.calls == ["planner"]
+    assert first.calls and all(call.startswith("A1 ") for call in first.calls)
     blockout = halted.metadata["blockout"]
     assert blockout["lock"]["joints"], "the first pass must record its lock"
     assert [step["status"] for step in halted.metadata["steps"]].count("pending") >= 5

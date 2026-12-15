@@ -551,6 +551,10 @@ not a joint rotation. ShapeForge checks that anchors meet with opposing
 normals and rejects positive-volume mesh intersections, not mere contact
 or overlapping bounding boxes. It grounds the assembled meshes and reports
 differences from the planner's estimated envelope as warnings.
+For direct joints with two long axes in the contact plane, the requested
+parallel or perpendicular relationship leaves two possible rotations.
+ShapeForge suggests a set of angles that keeps the part boxes clear when it
+finds one. The final placement still has to pass the mesh and joint checks.
 
 `assembly_scene.json` is the offline contract: the validated plan, each part's
 mesh and material, and the solved instance transforms. Rebuild it with no model

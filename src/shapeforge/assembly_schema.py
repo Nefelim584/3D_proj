@@ -189,6 +189,20 @@ def _closed(properties: dict[str, Any], optional: str | None = None) -> dict[str
             "required": [key for key in properties if key != optional]}
 
 
+def placements_schema(children: list[str], choices: dict[str, tuple[int, int]]) -> dict[str, Any]:
+    """One position per selecting joint, including parents that are themselves children."""
+    rows = [
+        _closed({"child": {"const": child}, "roll_deg": (
+            {"enum": list(choices[child])} if child in choices
+            else {"type": "number", "minimum": -360, "maximum": 360}
+        )})
+        for child in children
+    ]
+    joints = ({"type": "array", "prefixItems": rows, "minItems": len(rows), "maxItems": len(rows)}
+              if rows else {"const": []})
+    return with_refusal(_closed({"joints": joints}))
+
+
 def _features(part_id: str) -> dict[str, Any]:
     """Describe wiring only. Concrete parameter grammars follow the checked plan."""
     name = TypeAdapter(Identifier).json_schema()

@@ -6,11 +6,12 @@ import base64
 import json
 import math
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from .assembly import MAX_INSTANCES, AssemblyDraft, AssemblyPlan, Identifier
+from .assembly import AssemblyPlan
 from .assembly_budget import (
     DIRECT_LIMIT,
     PROCEDURAL_LIMIT,
@@ -21,14 +22,22 @@ from .assembly_budget import (
     revolve_profile_limit,
 )
 from .assembly_limits import check_prompt_budget
+from .assembly_measurements import MeasuredAssemblyClient
 from .assembly_preview import preview_layout
 from .assembly_repair import structure_digest
-from .assembly_schema import fragment_schema, geometry_schema, with_refusal
-from .composition import Composition, PlacementConflict, compose, joint_roll_frames, parse_joint_placements
+from .assembly_schema import fragment_schema, geometry_schema, placements_schema, with_refusal
+from .composition import (
+    Composition,
+    PlacementConflict,
+    compose,
+    joint_roll_frames,
+    parse_joint_placements,
+    suggest_joint_rolls,
+)
 from .detail_mesh import Branch, Dimensions, Patch, edit, local_view, plan_patch
 from .detail_plan import DetailLedger, apply_plan, order_plans
 from .generative import GenerativeError
-from .geometry_recipe import REGISTRY, FeaturePlan, Operation, build_recipe, check_graph, validate_fragment
+from .geometry_recipe import REGISTRY, Feature, FeaturePlan, Operation, build_recipe, check_graph, validate_fragment
 from .instance_geometry import points, triangle_count
 from .llm_clients import LLMClient
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
@@ -40,69 +49,9 @@ from .part_operations import (
     tessellation_provenance,
 )
 from .primary_acceptance import PrimaryLock, accept_primary, briefs_from_plan, placed_world
-from .quality_profile import active_profile
+from .quality_profile import BudgetExceeded, active_profile
 from .tracing import trace_completion
 from .wire_json import decode_json_object
-
-_PLANNER = """Decompose the requested physical object into independently modelable parts.
-Return only compact JSON with keys name, size_m, root, instances, axis_relations, parts, joints.
-Before sizing parts, identify their long-axis relationships. Use instance IDs. Example for a T-shaped object:
-"axis_relations":[{"first":"crossbar","second":"stem","relation":"perpendicular",
-"first_contact":"side","second_contact":"end"}]. For aligned pieces use "parallel".
-For each contact use "end" along the long axis, "side" across it or "any" if unspecified.
-Do not invent relations for parts with no distinct long axis; use [] if none.
-size_m is [X,Y,Z] in meters. Object size_m is the full assembled envelope; every part gets its own extents.
-Use one shared frame: X width, Y depth, Z height. Design each part in its assembled orientation.
-Decide how the pieces meet before sizing. In a T profile a horizontal member [0.20,0.04,0.04] meets
-a vertical member [0.03,0.03,0.30] at its underside (-z to +z), giving [0.20,0.04,0.34] overall.
-For an inline profile put both lengths along the same axis. For a cylinder use equal transverse dimensions.
-For pieces below a support use -z on the support. For pieces on top use +z. Check the total spans on all axes.
-parts lists unique designs (1–12). Use the singular English role noun from the request as the design ID,
-not a shape, material or color. For a single piece use the object's noun. Reuse this exact ID in instances.part.
-Number copies in instances.id only. For each design give:
-purpose (shape, cross-section and length axis, up to 200 characters), size_m, up "+z", front "-y", and
-surface: {"description":"this part's own color and material","visible_pattern":false}.
-Write purpose and surface.description in the user's language. Copy every requested color word verbatim
-into the corresponding surface.description, even on wood or metal. Keep other parts their natural color.
-Set visible_pattern true only for a requested visible pattern. Do not copy another part's finish.
-For secondary features add detail:[{"id":"channels","purpose":"three grooves 2 mm deep","face":"+z",
-"kind":"groove","priority":"requested","depends_on":[]}]. Copy exact counts and dimensions into purpose.
-Kinds: groove, ribs, bevel, pad, micro, color. face is the outward signed local axis.
-Use requested first, necessary only for construction, optional only for expressly permitted decor.
-Use visible planar faces without contacts. Reference a groove ID in depends_on for its bevel or a raised
-pad inside it. Exterior bevel changes the silhouette. No invented decoration; [] for smooth parts.
-instances lists every physical piece as {"id":"piece_id","part":"design_id"}. Reuse designs for identical pieces.
-root is one instance ID. Every other instance must connect to root through physical joints.
-A joint is {"a":{"instance":"piece_id","uv":[0.5,0.5],"normal":"+z"},
-"b":{"instance":"other_piece_id","uv":[0.5,0.5],"normal":"-z"}}. Either endpoint may come first.
-Each normal is the outward normal of the actual contact face. Attach an end to a face across the other part's
-length for crosswise joints. Use opposite normals for parts in the same frame, not matching signs.
-The solver aligns the anchors with opposite normals and can only roll around that axis, not change either face.
-uv is two fractions in [0,1] on that face: +/-x uses [y,z], +/-y uses [x,z], +/-z uses [x,y].
-The normal supplies the third coordinate (0 for minus, 1 for plus). Space attachments by their full footprints.
-Use lowercase ASCII IDs starting with a letter. For one instance use empty joints and the same output keys.
-Do not return meshes, code, shader or catalog IDs. If impossible, return {"refusal":"reason"}.
-
-Also return "silhouette": a reading of the request, not of your plan.
-{"description":"one sentence on the overall outline",
- "construction_groups":["the few groups a person would name"],
- "repetition":["what repeats and how many times"],
- "proportions":["the characteristic ratio worth keeping, e.g. 'seat four times longer than deep'"],
- "negative_space":["an opening the shape must keep, e.g. 'open under the seat'"]}.
-Describe what is seen and asked for. Do not invent small construction details that the request
-does not imply, and do not repeat coordinates or vertex counts."""
-
-_PLAN_REPAIR = """
-The request includes repair.previous_plan and repair.conflict. Use the diagnostic and affected instances to
-correct their orientation, attachment positions, contact faces or part sizes. Do not duplicate designs or instances
-to create more contact points. Preserve the user's explicit counts, orientation and finishes and leave unrelated
-parts and joints unchanged. Return the complete corrected plan in the same format.
-When the source is visual_review, reconcile the expected and observed layout, not just the prose.
-If repair.conflict.geometry_only is true, the rendered mesh is wrong but the plan can still be correct.
-Keep the plan unchanged if its shapes, dimensions, and attachments are already correct; geometry will be rebuilt.
-Keep instance IDs stable. For each axis constraint, end means the contact face normal must be along the longest
-dimension, side means it must be across it. Change size_m to put length on the correct axis. Changing up/front
-does not move the long dimension. Preserve the required end or side when correcting an angle."""
 
 _LAYOUT_INTENT = """Describe the expected spatial arrangement and shape from the user's object request.
 Name the main components, their distinguishing profiles, proportions, and how they meet.
@@ -154,7 +103,10 @@ For circular holes use difference with only body; a series of holes is one featu
 {"part":"given ID","method":"features","operations":[
 {"id":"core","op":"extrude","inputs":{},"result":"body"},
 {"id":"lip","op":"round","inputs":{"body":"core"},"result":"body"}],"output":"lip"}.
-Use earlier ids only. You will supply parameters in meters separately. Use the available features in the request.
+Inputs are earlier operation IDs, never part IDs or result types. First operation: inputs {}.
+For extrude or sweep use {} unless you already declared a profile node. Supply the outline later in parameters.
+Omit array.surface except for scatter on an earlier body. Apply booleans BEFORE array: instances cannot be
+unioned with a body. Use the available features in the request. You will supply parameters in meters separately.
 For a simple one-shot solid, use the following legacy format. Its coordinates are RELATIVE fractions. The builder scales
 each axis to the exact supplied extent_m. Keep anchors on the surface with the required outward normal.
 Return {"part":"given ID","method":"procedural","base":{...}} with ONE base chosen by cross-section.
@@ -185,6 +137,9 @@ If constraints cannot be met, return {"refusal":"specific reason"}."""
 _COMPOSITION = """Place the already designed parts of one object.
 The plan fixes parts, sizes, local frames, instances, anchors and joints. Do not add, remove or reconnect anything.
 Return only {"joints":[{"child":"instance_id","roll_deg":0}]} with exactly one entry per non-root instance.
+Follow child_order exactly. Even a parent needs a placement unless it is the root.
+If suggested_joints is supplied, prefer it: its estimated boxes do not overlap and it accounts for direct
+axis constraints. Keep these angles together; changing one may cause an overlap elsewhere.
 Use roll_frames: child_axes_at_zero_roll gives the directions of the child's local +X/+Y/+Z in its parent's
 coordinates at roll 0. A positive angle follows the right-hand rule around positive_roll_axis in that same frame.
 Use the part extents and actual construction to check the silhouette and orientation against the original request.
@@ -266,47 +221,16 @@ class _LayoutReview(BaseModel):
     axis_pairs: list[_AxisRelation | None] = Field(default_factory=list, max_length=12)
 
 
-class _Placement(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    child: Identifier
-    roll_deg: Annotated[float, Field(strict=True, ge=-360, le=360, allow_inf_nan=False)]
-
-
-class _Placements(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    joints: list[_Placement] = Field(max_length=MAX_INSTANCES - 1)
-
-
-class _PlannerDraft(AssemblyDraft):
-    # These are design constraints, not evidence that the final object meets the request.
-    axis_relations: list[_AxisIntent] = Field(default_factory=list, max_length=12)
-
-
 def _intent_schema(model: type[BaseModel]) -> dict[str, Any]:
     schema = model.model_json_schema()
     schema["$defs"]["_AxisIntent"]["required"].extend(["first_contact", "second_contact"])
     schema["required"].append("axis_relations")
-    if model is _PlannerDraft:
-        # llama.cpp emits properties in schema order. Decide relationships before
-        # committing to sizes, and bind finishes before the per-part calls.
-        props = schema["properties"]
-        schema["properties"] = {key: props[key] for key in (
-            "name", "size_m", "root", "instances", "axis_relations", "parts", "joints",
-        )}
-        part = schema["$defs"]["_PartLayout"]
-        part["properties"]["surface"] = {"$ref": "#/$defs/SurfaceIntent"}
-        part["required"].append("surface")
-        part["required"].append("detail")
     return with_refusal(schema)
 
 
-_PLAN_SCHEMA = _intent_schema(_PlannerDraft)
 _PART_SCHEMA = with_refusal(_PartDesign.model_json_schema())
 _LAYOUT_INTENT_SCHEMA = _intent_schema(_LayoutIntent)
 _LAYOUT_REVIEW_SCHEMA = with_refusal(_LayoutReview.model_json_schema())
-_PLACEMENTS_SCHEMA = with_refusal(_Placements.model_json_schema())
 
 
 async def _ask(
@@ -326,11 +250,13 @@ async def _ask(
     response_format = None
     if schema is not None and getattr(client, "supports_json_schema", False):
         response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
-    response = await trace_completion(client, name, [
-        {"role": "system", "content": prompt},
-        {"role": "user", "content": user_content},
-        *(correction or ()),
-    ], response_format=response_format)
+    retry = bool(correction or "repair" in request or "review_feedback" in request)
+    with client.decision(max_bytes, retry=retry) if isinstance(client, MeasuredAssemblyClient) else nullcontext():
+        response = await trace_completion(client, name, [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": user_content},
+            *(correction or ()),
+        ], response_format=response_format)
     choices = response.get("choices")
     choice = choices[0] if isinstance(choices, list) and choices else None
     if isinstance(choice, dict) and choice.get("finish_reason") == "length":
@@ -373,99 +299,6 @@ def _conflict_signature(plan: dict[str, Any]) -> str:
         for part in plan.get("parts", [])
     ]
     return json.dumps(structural, sort_keys=True, separators=(",", ":"))
-
-
-def _check_silhouette(payload: Mapping[str, Any], plan: AssemblyPlan) -> None:
-    """Reject a silhouette reading that contradicts the decomposition it came with.
-
-    The reading is cheap to validate and expensive to get wrong: a group the
-    outline names but no design covers means the model described one object and
-    sized another. Missing readings are allowed; false ones are not.
-    """
-    reading = payload.get("silhouette")
-    if reading is None:
-        return
-    if not isinstance(reading, Mapping):
-        raise ValueError("silhouette must be an object with description and construction_groups")
-    groups = reading.get("construction_groups")
-    if not isinstance(groups, list) or not groups:
-        raise ValueError("silhouette.construction_groups must list at least one group")
-    purposes = " ".join(part.purpose.lower() for part in plan.parts)
-    known = {part.id.lower() for part in plan.parts}
-    uncovered: list[str] = []
-    for group in groups:
-        if not isinstance(group, str) or not group.strip():
-            raise ValueError("every silhouette group must be a non-empty string")
-        words = [word for word in group.lower().replace("-", " ").split() if len(word) > 3]
-        if not words:
-            continue
-        if any(word in purposes or word in known for word in words):
-            continue
-        uncovered.append(group)
-    if uncovered and len(uncovered) == len(groups):
-        raise ValueError(
-            f"silhouette names groups {uncovered} that no part purpose or design ID covers; "
-            "either the reading or the decomposition is describing a different object"
-        )
-
-
-async def plan_assembly(
-    client: LLMClient | None, prompt: str, trace: dict[str, Any], *, repair: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    request: dict[str, Any] = {"prompt": prompt}
-    instruction = _PLANNER if repair is None else _PLANNER + _PLAN_REPAIR
-    constraints: list[_AxisIntent] = []
-    if repair is not None:
-        constraints = [_AxisIntent.model_validate(item) for item in repair["conflict"].get("axis_constraints", [])]
-        request["repair"] = {"previous_plan": _inline_plan(repair["plan"]), "conflict": repair["conflict"]}
-    correction: list[dict[str, Any]] = []
-    trace.update(attempts=0, validation_errors=[])
-    for attempt in range(1, 4):
-        trace["attempts"] = attempt
-        payload = await _ask(
-            client, "A1 Planner", instruction, request, 49_152, correction=correction, schema=_PLAN_SCHEMA,
-        )
-        try:
-            draft = _PlannerDraft.model_validate(payload)
-            candidate = draft.to_plan()
-            if not constraints and draft.axis_relations:
-                known = {item.id for item in candidate.instances}
-                for pair in draft.axis_relations:
-                    if pair.first == pair.second or {pair.first, pair.second} - known:
-                        raise ValueError("axis_relations must name two different instance IDs")
-                    # An end normal follows its long axis, a side normal is orthogonal.
-                    # Never lock a contradictory first guess across retries.
-                    contacts = {pair.first_contact, pair.second_contact}
-                    if "end" in contacts and "any" not in contacts:
-                        required = "parallel" if contacts == {"end"} else "perpendicular"
-                        if pair.relation != required:
-                            raise ValueError(
-                                f"{pair.first} ({pair.first_contact}) to {pair.second} ({pair.second_contact}) "
-                                f"requires relation={required}. Correct the relation and size the parts accordingly"
-                            )
-                constraints = draft.axis_relations
-            if constraints:
-                trace["axis_constraints"] = [pair.model_dump() for pair in constraints]
-                if proof := _locked_axis_conflict(candidate, joint_roll_frames(candidate), constraints):
-                    raise ValueError(proof[1])
-            _check_silhouette(payload, candidate)
-            plan = candidate.model_dump(mode="json")
-            if repair is not None and not repair["conflict"].get("geometry_only") and (
-                _conflict_signature(plan) == _conflict_signature(repair["plan"])
-            ):
-                raise ValueError(
-                    "the repair left the conflicting geometry unchanged; change a size_m, up, front, "
-                    "an anchor or a joint. Rewording purpose, surface or the object name cannot fix it"
-                )
-        except ValueError as exc:
-            detail = _describe_validation(exc) if isinstance(exc, ValidationError) else str(exc)
-            trace["validation_errors"].append(detail)
-            if attempt == 3:
-                raise GenerativeError(f"invalid assembly plan: {detail}") from exc
-            correction = _correction(payload, detail)
-            continue
-        return plan
-    raise GenerativeError("invalid assembly plan: no attempts were made")
 
 
 async def review_assembly_layout(
@@ -560,6 +393,116 @@ def _long_axes(plan: AssemblyPlan) -> dict[str, str | None]:
     return {instance.id: axes.get(instance.part) for instance in plan.instances}
 
 
+def _joint_axes(
+    frames: dict[str, dict[str, Any]], first: str, second: str,
+) -> tuple[str, str, str, str] | None:
+    """Return each direct endpoint's normal axis in its own local frame, parent first."""
+    if first in frames and frames[first]["parent"] == second:
+        first, second = second, first
+    frame = frames.get(second)
+    if frame is None or frame["parent"] != first:
+        return None
+    normal = frame["positive_roll_axis"][1]
+    other = next(axis for axis, world in frame["child_axes_at_zero_roll"].items() if world[1] == normal)
+    return first, second, normal, other
+
+
+def _resolve_inferred_contacts(
+    plan: AssemblyPlan, frames: dict[str, dict[str, Any]], pairs: list[_AxisIntent],
+) -> list[_AxisIntent]:
+    """Disambiguate a planner's side/side guess when the joint already forms a T."""
+    axes = _long_axes(plan)
+    resolved = pairs
+    for index, pair in enumerate(pairs):
+        if pair.relation != "perpendicular" or pair.first_contact != "side" or pair.second_contact != "side":
+            continue
+        joint = _joint_axes(frames, pair.first, pair.second)
+        if joint is None:
+            continue
+        parent, child, normal, other = joint
+        if axes[parent] is None or axes[child] is None:
+            continue
+        # Exactly one long axis follows the joint normal: perpendicular at every roll.
+        # If both follow it, the angle itself is wrong and needs a real plan repair.
+        if (axes[parent] == normal) == (axes[child] == other):
+            continue
+        stem = parent if axes[parent] == normal else child
+        field = "first_contact" if pair.first == stem else "second_contact"
+        if resolved is pairs:
+            resolved = pairs.copy()
+        resolved[index] = pair.model_copy(update={field: "end"})
+    return resolved
+
+
+def _relations_hold(
+    assignment: Mapping[str, str],
+    resolved: list[tuple[_AxisIntent, str, str, str, str]],
+    design_of: Mapping[str, str],
+) -> bool:
+    """Check the relations whose two designs already have an assigned axis."""
+    for pair, parent, child, roll_axis, child_normal in resolved:
+        parent_axis = assignment.get(design_of[parent])
+        child_axis = assignment.get(design_of[child])
+        if parent_axis is None or child_axis is None:
+            continue
+        parent_locked = parent_axis == roll_axis
+        child_locked = child_axis == child_normal
+        if pair.relation == "perpendicular" and parent_locked and child_locked:
+            return False
+        if pair.relation == "parallel" and parent_locked != child_locked:
+            return False
+    return True
+
+
+def _solve_axes(
+    order: list[str],
+    options: Mapping[str, list[str]],
+    resolved: list[tuple[_AxisIntent, str, str, str, str]],
+    design_of: Mapping[str, str],
+    current: Mapping[str, str | None],
+) -> dict[str, str] | None:
+    """One long axis per design satisfying every contact and every relation.
+
+    A design's present axis is tried first: moving a face that was never wrong
+    would send the model after a conflict the plan does not have.
+    """
+    # An already valid plan is returned untouched. Searching first let a sibling's
+    # axis stand in for this design's and reported a move nobody needed.
+    present: dict[str, str] = {}
+    for design in order:
+        chosen = current.get(design)
+        if chosen is None or chosen not in options[design]:
+            break
+        present[design] = chosen
+    else:
+        if _relations_hold(present, resolved, design_of):
+            return present
+
+    assignment: dict[str, str] = {}
+
+    def order_for(design: str) -> list[str]:
+        preferred = current.get(design)
+        candidates = options[design]
+        if preferred in candidates:
+            return [preferred, *(axis for axis in candidates if axis != preferred)]
+        return list(candidates)
+
+    def walk(index: int) -> dict[str, str] | None:
+        if index == len(order):
+            return dict(assignment)
+        design = order[index]
+        for axis in order_for(design):
+            assignment[design] = axis
+            if _relations_hold(assignment, resolved, design_of):
+                found = walk(index + 1)
+                if found is not None:
+                    return found
+        assignment.pop(design, None)
+        return None
+
+    return walk(0)
+
+
 def _locked_axis_conflict(
     plan: AssemblyPlan, frames: dict[str, dict[str, Any]], pairs: list[_AxisIntent],
 ) -> tuple[tuple[str, str], str] | None:
@@ -569,39 +512,172 @@ def _locked_axis_conflict(
     by_instance = _long_axes(plan)
     parts = {part.id: part for part in plan.parts}
     designs = {instance.id: parts[instance.part] for instance in plan.instances}
+    design_of = {instance.id: designs[instance.id].id for instance in plan.instances}
+    resolved: list[tuple[_AxisIntent, str, str, str, str]] = []
+    # design id -> instance -> list of (normal, contact, neighbor instance, pair)
+    demands: dict[str, dict[str, list[tuple[str, str, str, _AxisIntent]]]] = {}
     for pair in pairs:
         parent, child = pair.first, pair.second
         if parent not in by_instance or child not in by_instance:
             return (parent, child), f"Keep both constrained instance IDs {parent} and {child} in the plan"
-        parent_frame = frames.get(parent)
-        if parent_frame and parent_frame["parent"] == child:
-            parent, child = child, parent
-        frame = frames.get(child)
-        parent_axis, child_axis = by_instance[parent], by_instance[child]
-        if frame is None or frame["parent"] != parent:
+        joint = _joint_axes(frames, parent, child)
+        if joint is None:
             continue
-        roll_axis = frame["positive_roll_axis"][1]
-        child_normal = next(axis for axis, world in frame["child_axes_at_zero_roll"].items() if world[1] == roll_axis)
-        mismatches = []
-        for instance, axis, normal in ((parent, parent_axis, roll_axis), (child, child_axis, child_normal)):
+        parent, child, roll_axis, child_normal = joint
+        resolved.append((pair, parent, child, roll_axis, child_normal))
+        for instance, normal in ((parent, roll_axis), (child, child_normal)):
             contact = pair.first_contact if instance == pair.first else pair.second_contact
-            if contact != "any" and axis is not None and (axis == normal) != (contact == "end"):
-                size = list(designs[instance].size_m)
-                source = "xyz".index(axis)
-                target = "xyz".index(normal) if contact == "end" else max(
-                    (i for i in range(3) if i != source), key=size.__getitem__,
+            if contact == "any":
+                continue
+            neighbor = pair.second if instance == pair.first else pair.first
+            entry = demands.setdefault(design_of[instance], {}).setdefault(instance, [])
+            entry.append((normal, contact, neighbor, pair))
+
+    # Every design in a resolved pair joins the solver, including one whose
+    # contacts are all "any": its axis still has to honour the relation.
+    order: list[str] = []
+    for _, parent, child, _, _ in resolved:
+        for instance in (parent, child):
+            design_id = design_of[instance]
+            if design_id not in order:
+                order.append(design_id)
+    options: dict[str, list[str]] = {}
+    for design_id in order:
+        required = [demand for entry in demands.get(design_id, {}).values() for demand in entry]
+        options[design_id] = [
+            candidate for candidate in "xyz"
+            if all((candidate == normal) == (contact == "end") for normal, contact, _, _ in required)
+        ]
+    current_axes = {design_of[instance]: axis for instance, axis in by_instance.items() if axis is not None}
+    instances_of: dict[str, list[str]] = {}
+    for item in plan.instances:
+        instances_of.setdefault(design_of[item.id], []).append(item.id)
+
+    solution = _solve_axes(order, options, resolved, design_of, current_axes) if all(options.values()) else None
+    if solution is not None:
+        advice: list[tuple[_AxisIntent, str]] = []
+        unrelated: list[str] = []
+        for design_id in order:
+            target = solution[design_id]
+            axis = current_axes.get(design_id)
+            if axis is None or axis == target:
+                continue
+            required = [demand for entry in demands.get(design_id, {}).values() for demand in entry]
+            size = list(designs[instances_of[design_id][0]].size_m)
+            source, destination = "xyz".index(axis), "xyz".index(target)
+            size[source], size[destination] = size[destination], size[source]
+            if required:
+                named = " and ".join(
+                    dict.fromkeys(
+                        f"{neighbor} at its {contact} along {normal}"
+                        for normal, contact, neighbor, _ in required
+                    )
                 )
-                size[source], size[target] = size[target], size[source]
-                mismatches.append(
-                    f"{instance} must meet the other piece at its {contact}. Its longest extent is {axis}, "
-                    f"but the contact normal is along {normal}. With this face use size_m={size} "
-                    f"for {designs[instance].id} (length along {'xyz'[target]})."
-                )
-        if mismatches:
-            return (parent, child), (
-                " ".join(mismatches) + f" Change size_m or the contact face; keep the two long axes {pair.relation}. "
-                "Joint roll cannot move a contact face."
+                advice.append((required[0][3], (
+                    f"{design_id} must meet its neighbors at {named}. Its longest extent is {axis}, and with "
+                    f"this face use size_m={size} (length along {target})."
+                )))
+            else:
+                # Only relations constrain this design. Its size must move too, or
+                # the advice satisfies one part and breaks the relation.
+                unrelated.append(f"{design_id} use size_m={size} (length along {target})")
+        if unrelated:
+            advice.append((resolved[0][0], " ".join(f"{text}." for text in unrelated)))
+        if advice:
+            pair = advice[0][0]
+            relation = (
+                f" keep the two long axes {pair.relation}."
+                if len(advice) == 1 and not unrelated else ""
             )
+            return (pair.first, pair.second), (
+                " ".join(text for _, text in advice)
+                + f" Change size_m or the contact face;{relation} Joint roll cannot move a contact face."
+            )
+
+    # Unsatisfiable: report every blocked design in one reply. Returning at the
+    # first one made the model repair serially and exhaust its attempts before the
+    # size advice was ever reached.
+    infeasible = [design_id for design_id in order if not options[design_id]]
+    if infeasible:
+        # Pick the polarity the relations actually admit, not the majority vote.
+        # Voting named "end" for an all-perpendicular cluster, where two "end"
+        # contacts force both long axes onto the same normal and perpendicularity
+        # then cannot hold: the advice was unsatisfiable, so retrying could not win.
+        # A polarity is admissible only when some axis assignment satisfies the
+        # whole set under it, which is exactly what the solver answers.
+        agreed = "none"
+        for candidate in ("side", "end"):
+            probed = {
+                design_id: [
+                    (normal, candidate) for normal, _, _, _ in
+                    (demand for entry in demands.get(design_id, {}).values() for demand in entry)
+                ]
+                for design_id in order
+            }
+            probe_options = {
+                design_id: [
+                    axis for axis in "xyz"
+                    if all((axis == normal) == (contact == "end") for normal, contact in probed[design_id])
+                ]
+                for design_id in order
+            }
+            if all(probe_options.values()) and _solve_axes(
+                order, probe_options, resolved, design_of, {},
+            ) is not None:
+                agreed = candidate
+                break
+        blocked: list[tuple[tuple[str, str], str]] = []
+        for design_id in infeasible:
+            required = [demand for entry in demands.get(design_id, {}).values() for demand in entry]
+            named = " and ".join(
+                dict.fromkeys(
+                    f"{neighbor} at its {contact} along {normal}"
+                    for normal, contact, neighbor, _ in required
+                )
+            )
+            pair = required[0][3]
+            normals = {normal for normal, _, _, _ in required}
+            if len(normals) == 1 and len(required) > 1:
+                neighbors = " and ".join(dict.fromkeys(neighbor for _, _, neighbor, _ in required))
+                blocked.append(((pair.first, pair.second), (
+                    f"{design_id} cannot meet its neighbors at {named}: every one of its contacts is on the "
+                    f"same {normals.pop()} face, so its single longest extent cannot be both along and across "
+                    f"it. Make all {len(required)} contacts {agreed} ({neighbors}), or attach one of those "
+                    "joints to a different face. Joint roll cannot move a contact face."
+                )))
+            else:
+                blocked.append(((pair.first, pair.second), (
+                    f"{design_id} cannot meet its neighbors at {named}: no single size_m satisfies every "
+                    f"contact at once. Make those contacts agree ({agreed}), or attach one of the joints to "
+                    "a different face. Joint roll cannot move a contact face."
+                )))
+        if blocked:
+            return blocked[0][0], " ".join(text for _, text in blocked)
+
+    # No assignment exists, but every design has at least one feasible axis: the
+    # relations alone make the set impossible. Falling through to the loop below
+    # tested only the plan's *current* axes, so a set that the solver had already
+    # proved unsatisfiable was accepted with None.
+    if solution is None and all(options.values()):
+        clauses = []
+        for pair, parent, child, roll_axis, child_normal in resolved:
+            parent_axis = current_axes.get(design_of[parent])
+            child_axis = current_axes.get(design_of[child])
+            if parent_axis is None or child_axis is None:
+                continue
+            clauses.append(
+                f"{parent} and {child} must be {pair.relation}, but their contacts force both long axes "
+                f"along {roll_axis}/{child_normal}"
+            )
+        detail = "; ".join(dict.fromkeys(clauses)) or "the requested contacts and relations disagree"
+        return (resolved[0][1], resolved[0][2]), (
+            f"No size_m assignment satisfies every contact and relation at once: {detail}. "
+            "Change one contact face, make the contacts of a part agree, or change the relation. "
+            "Joint roll cannot move a contact face."
+        )
+
+    for pair, parent, child, roll_axis, child_normal in resolved:
+        parent_axis, child_axis = by_instance[parent], by_instance[child]
         if parent_axis is None or child_axis is None:
             continue
         parent_locked = parent_axis == roll_axis
@@ -640,34 +716,6 @@ def _check_placed_axes(plan: AssemblyPlan, composition: Composition, constraints
             )
 
 
-def _correction(payload: dict[str, Any], detail: str) -> list[dict[str, Any]]:
-    return [
-        {"role": "assistant", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
-        {"role": "user", "content": f"Invalid assembly plan: {detail}. Correct only the plan."},
-    ]
-
-
-def _inline_plan(plan: dict[str, Any]) -> dict[str, Any]:
-    """Translate canonical anchor references back into the planner's draft format."""
-    parts = {p["id"]: p for p in plan["parts"]}
-    anchors = {p["id"]: {a["id"]: a for a in p["anchors"]} for p in parts.values()}
-    instance_parts = {i["id"]: i["part"] for i in plan["instances"]}
-
-    def endpoint(end: dict[str, Any]) -> dict[str, Any]:
-        instance = end["instance"]
-        anchor = anchors[instance_parts[instance]][end["anchor"]]
-        normal = anchor["normal"]
-        axis = "xyz".index(normal[1])
-        position = anchor["position"]
-        return {"instance": instance, "uv": position[:axis] + position[axis + 1:], "normal": normal}
-
-    return {
-        **plan,
-        "parts": [{k: v for k, v in p.items() if k != "anchors"} for p in parts.values()],
-        "joints": [{"a": endpoint(j["parent"]), "b": endpoint(j["child"])} for j in plan["joints"]],
-    }
-
-
 def _part_input(plan: dict[str, Any], part_id: str) -> dict[str, Any]:
     parts = {p["id"]: p for p in plan["parts"]}
     instance_map = {i["id"]: i["part"] for i in plan["instances"]}
@@ -686,8 +734,33 @@ def _part_input(plan: dict[str, Any], part_id: str) -> dict[str, Any]:
                              "size_m": neighbor["size_m"], "up": neighbor["up"], "front": neighbor["front"],
                              "anchor": target},
             })
-    return {"object": {"name": plan["name"], "size_m": plan["size_m"]}, "part": parts[part_id],
+    return {"object": {"name": plan["name"], "size_m": plan["size_m"]},
+            "part": {key: value for key, value in parts[part_id].items() if key != "surface"},
             "instances": own_instances, "interfaces": interfaces}
+
+
+def _geometry_input(plan: dict[str, Any], part_id: str) -> dict[str, Any]:
+    """The local subset a part's own mesh is built from.
+
+    A neighbor's extents or anchor naming shape the pose and the joint roll, not
+    this mesh, so a repair that resizes a neighbor alone must reuse this geometry.
+    """
+    parts = {p["id"]: p for p in plan["parts"]}
+    instance_map = {i["id"]: i["part"] for i in plan["instances"]}
+    contacts = []
+    for joint in plan["joints"]:
+        for side in ("parent", "child"):
+            local = joint[side]
+            if instance_map[local["instance"]] != part_id:
+                continue
+            # Only this side of the joint: the neighbor's anchor names a point on the
+            # neighbor, so it moves poses, not this mesh.
+            contacts.append({"side": side, "instance": local["instance"], "anchor": local["anchor"]})
+    return {
+        "part": {key: value for key, value in parts[part_id].items() if key != "surface"},
+        "instances": [instance for instance, part in instance_map.items() if part == part_id],
+        "contacts": contacts,
+    }
 
 
 async def design_assembly_part(client: LLMClient | None, plan: dict[str, Any], part_id: str) -> dict[str, Any]:
@@ -940,6 +1013,41 @@ async def _generate_features(
     return result
 
 
+class _InstanceUnionError(ValueError):
+    """The graph tries to fuse independent copies with a solid."""
+
+
+def _feature_wiring(proposed: FeaturePlan) -> FeaturePlan:
+    """Resolve named sketches in A2 only. The model still has to draw and validate each one."""
+    declared = {node.id for node in proposed.operations}
+    copies: set[str] = set()
+    sketches: dict[str, Feature] = {}
+    for node in proposed.operations:
+        if node.op == "union" and copies:
+            for ref in node.inputs.values():
+                if ref in copies or (ref == "instances" and ref not in declared):
+                    raise _InstanceUnionError(
+                        f"{node.id}: union requires two bodies, not instances from {', '.join(sorted(copies))}. "
+                        "Finish all booleans before making copies. For separate items the assembly planner "
+                        "must split the design into individual pieces."
+                    )
+        spec = REGISTRY.get(node.op)
+        if spec is None:
+            continue
+        if spec.result == "instances":
+            copies.add(node.id)
+        profile = node.inputs.get("profile")
+        if (profile and spec.optional == "profile" and profile not in declared
+                and profile not in sketches and profile != proposed.part):
+            sketches[profile] = Feature(id=profile, op="profile", inputs={}, result="profile")
+    if sketches:
+        # Keep shared sketches shared and enforce the node budget on the expanded graph.
+        proposed = FeaturePlan(part=proposed.part, method=proposed.method, output=proposed.output,
+                               operations=[*sketches.values(), *proposed.operations])
+    check_graph(proposed.operations, proposed.output)
+    return proposed
+
+
 async def generate_assembly_part(
     client: LLMClient | None, plan: dict[str, Any], part_id: str, trace: dict[str, Any],
     *, prompt: str, review_feedback: str | None = None,
@@ -985,7 +1093,7 @@ async def generate_assembly_part(
             proposed = FeaturePlan.model_validate(payload)
             if proposed.part != part_id:
                 raise ValueError(f"feature plan must target {part_id!r}")
-            check_graph(proposed.operations, proposed.output)
+            proposed = _feature_wiring(proposed)
             if any(node.op not in request["features"] for node in proposed.operations):
                 raise ValueError("feature plan uses unavailable operations")
             feature_plan = proposed
@@ -994,10 +1102,18 @@ async def generate_assembly_part(
             raise ValueError("use method 'features' to plan the links before supplying parameters")
         return _validate_geometry(payload, part)
 
-    result = await _generate_part_artifact(
-        client, f"A2 Geometry {part_id}", _GEOMETRY, request, 65_536, "geometry", trace,
-        validate, schema=geometry_schema(part_id, revolve_axes=revolve_axes),
-    )
+    try:
+        result = await _generate_part_artifact(
+            client, f"A2 Geometry {part_id}", _GEOMETRY, request, 65_536, "geometry", trace,
+            validate, schema=geometry_schema(part_id, revolve_axes=revolve_axes),
+        )
+    except GenerativeError as exc:
+        if isinstance(exc.__cause__, _InstanceUnionError):
+            trace["plan_conflict"] = {
+                "source": "geometry", "instances": part_input["instances"],
+                "diagnostic": f"Split {part_id} ({part['purpose']}). {exc.__cause__}",
+            }
+        raise
     if feature_plan is not None:
         result = await _generate_features(client, feature_plan, request, part, trace)
     trace["method"] = result["method"]
@@ -1167,6 +1283,27 @@ async def generate_assembly_material(
     return result
 
 
+def _roll_choices(
+    plan: AssemblyPlan, frames: dict[str, dict[str, Any]], constraints: list[_AxisIntent],
+) -> dict[str, tuple[int, int]]:
+    """Two transverse axes can only satisfy the requested angle at two distinct rolls."""
+    choices: dict[str, tuple[int, int]] = {}
+    if not constraints:
+        return choices
+    axes = _long_axes(plan)
+    for pair in constraints:
+        joint = _joint_axes(frames, pair.first, pair.second)
+        if joint is None:
+            continue
+        parent, child, normal, other = joint
+        first, second = axes[parent], axes[child]
+        if first is None or second is None or first == normal or second == other:
+            continue
+        parallel = frames[child]["child_axes_at_zero_roll"][second][1] == first
+        choices[child] = (0, 180) if parallel == (pair.relation == "parallel") else (90, -90)
+    return choices
+
+
 async def compose_assembly(
     client: LLMClient | None,
     plan: dict[str, Any],
@@ -1217,6 +1354,12 @@ async def compose_assembly(
     constraints = [_AxisIntent.model_validate(item) for item in axis_constraints or ()]
     if constraints:
         request["axis_constraints"] = axis_constraints
+    children = [item.id for item in validated.instances if item.id != validated.root]
+    request["child_order"] = children
+    choices = _roll_choices(validated, request["roll_frames"], constraints)
+    suggested = suggest_joint_rolls(validated, choices)
+    if suggested is not None:
+        request["suggested_joints"] = [{"child": child, "roll_deg": suggested.get(child, 0)} for child in children]
     conflict = None
 
     def validate(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1246,7 +1389,7 @@ async def compose_assembly(
     try:
         result = await _generate_part_artifact(
             client, "A4 Composition", _COMPOSITION, request, 8192, "placement", trace, validate,
-            subject=f"composition of {validated.name!r}", schema=_PLACEMENTS_SCHEMA,
+            subject=f"composition of {validated.name!r}", schema=placements_schema(children, choices),
         )
     except GenerativeError:
         if conflict is not None:
@@ -1295,7 +1438,7 @@ async def _generate_part_artifact(
                 correction=correction, image=image, schema=schema,
             )
             return validate(payload)
-        except _AssemblyRefusal:
+        except (_AssemblyRefusal, BudgetExceeded):
             raise
         except (ValueError, GenerativeError) as exc:
             diagnostic = _describe_validation(exc) if isinstance(exc, ValidationError) else str(exc)

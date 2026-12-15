@@ -226,3 +226,69 @@ def test_model_generates_short_checked_fragments_and_only_retries_the_bad_featur
     ]
     assert "top.amount_m" in model.requests[4][-1]["content"]
     assert trace["model_calls"] == 6 and trace["attempts"] == 2
+
+
+def test_undeclared_section_is_drawn_by_the_model_and_survives_offline_rebuild():
+    part = {**PART, "purpose": "asymmetric plate"}
+    plan = {"name": "tray", "size_m": part["size_m"], "parts": [part],
+            "instances": [{"id": "a", "part": "plate"}], "joints": []}
+    header = {"part": "plate", "method": "features", "output": "base", "operations": [
+        {"id": "base", "op": "extrude", "inputs": {"profile": "oval_1m"}, "result": "body"},
+    ]}
+    outline = [[0, 0], [.6, 0], [.6, .25], [.4, .4], [0, .4]]
+    client = Replies(header, {"params": {"outline": outline}}, {"params": {"axis": "z", "depth_m": .05}})
+    trace = {}
+    mesh = asyncio.run(generate_assembly_part(client, plan, "plate", trace, prompt="Asymmetric plate"))
+    assert [.6, .25, .05] in mesh["vertices_m"] and [.6, .4, .05] not in mesh["vertices_m"]
+    assert mesh == build_recipe(mesh["recipe"], part)
+    assert trace["model_calls"] == 3 and trace["attempts"] == 1
+
+
+def test_a_forward_profile_reference_is_not_a_missing_sketch():
+    part = {**PART, "purpose": "plate"}
+    plan = {"name": "tray", "size_m": part["size_m"], "parts": [part],
+            "instances": [{"id": "a", "part": "plate"}], "joints": []}
+    bad = {"part": "plate", "method": "features", "output": "base", "operations": [
+        {"id": "base", "op": "extrude", "inputs": {"profile": "late"}, "result": "body"},
+        {"id": "late", "op": "profile", "inputs": {}, "result": "profile"},
+    ]}
+    client = Replies(bad, {"part": "plate", "method": "procedural",
+                           "base": {"op": "extrude", "axis": "z", "outline": OUTLINE}})
+    trace = {}
+    mesh = asyncio.run(generate_assembly_part(client, plan, "plate", trace, prompt="Plate"))
+    assert "forward" in trace["validation_errors"][0]
+    assert mesh["method"] == "procedural"
+
+
+def test_unknown_input_names_the_legal_ids_and_the_profile_shortcut() -> None:
+    """A bare 'unknown reference' made the model repeat the same class of link.
+
+    The live run sent ``extrude.inputs.profile = "oval_1m"`` and
+    ``array.inputs.surface = "bedding_set"``: a profile name and a part ID, neither
+    a node of the graph. Each attempt failed the same way because the message named
+    only the rejected string. The diagnostic must list the legal IDs and say that a
+    section can be passed as parameters instead of a linked node.
+    """
+    from shapeforge.geometry_recipe import check_graph
+
+    profile = [Feature.model_validate(
+        {"id": "base", "op": "extrude", "inputs": {"profile": "oval_1m"}, "result": "body"},
+    )]
+    with pytest.raises(ValueError) as excinfo:
+        check_graph(profile, "base")
+    message = str(excinfo.value)
+    assert "oval_1m" in message
+    assert "IDs defined before this node: none yet" in message
+    assert "give the section as extrude parameters" in message
+
+    surface = [Feature.model_validate(op) for op in (
+        {"id": "pillow_base", "op": "extrude", "inputs": {}, "result": "body"},
+        {"id": "pillow_pair", "op": "array",
+         "inputs": {"body": "pillow_base", "surface": "bedding_set"}, "result": "instances"},
+    )]
+    with pytest.raises(ValueError) as excinfo:
+        check_graph(surface, "pillow_pair")
+    message = str(excinfo.value)
+    assert "IDs defined before this node: pillow_base" in message
+    assert "surface must name an earlier node that produces body" in message
+    assert "parameters" not in message.split("surface must")[1], "a body slot is never a parameter"

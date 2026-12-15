@@ -12,6 +12,7 @@ from shapeforge.llm_clients import LLMClient
 from shapeforge.orchestrator import Orchestrator
 from shapeforge.part_operations import build_part_operations
 from shapeforge.types import ExecutionContext, PipelineBranch
+from tests.planning_replies import planning_reply
 
 
 def _part(part_id: str, dimensions: list[float]) -> dict[str, Any]:
@@ -52,12 +53,12 @@ class GeometryModel(LLMClient):
         function_call: str | dict[str, Any] | None = "auto",
     ) -> dict[str, Any]:
         request = json.loads(messages[1]["content"])
-        part_id = request["part"]["id"] if "part" in request else "planner"
+        if messages[0]["content"].startswith("A1 "):
+            return {"choices": [{"message": {"content": json.dumps(planning_reply(_PLAN, messages))}}]}
+        part_id = request["part"]["id"]
         self.calls.append((part_id, messages))
         payload: dict[str, Any]
-        if part_id == "planner":
-            payload = _PLAN
-        elif part_id == "base":
+        if part_id == "base":
             if self.off_frame:
                 payload = {**_BOX, "vertices": [
                     [x * 1.4 + 0.1, y * 0.6 + 0.2, z * 0.1 + 0.05] for x, y, z in _BOX["vertices"]
@@ -104,8 +105,8 @@ def test_repairs_only_the_bad_part_and_keeps_model_selected_geometry(monkeypatch
     orch = Orchestrator(llm_client=model)
     execution = asyncio.run(orch.run("Bench", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "geometry"}))
     assert "error" not in execution.metadata
-    assert [part for part, _ in model.calls] == ["planner", "base", "base", "upright"]
-    assert "not closed" in model.calls[2][1][-1]["content"]
+    assert [part for part, _ in model.calls] == ["base", "base", "upright"]
+    assert "not closed" in model.calls[1][1][-1]["content"]
     result = {x["part_id"]: x["geometry"] for x in execution.artifacts.values() if "geometry" in x}
     assert result["base"]["method"] == "mesh"
     assert [max(axis) for axis in zip(*result["base"]["vertices_m"])] == [1.4, 0.6, 0.1]
@@ -123,7 +124,7 @@ def test_part_geometry_in_a_local_frame_is_fitted_to_the_declared_box(monkeypatc
         "Bench", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "geometry"},
     ))
     assert "error" not in execution.metadata
-    assert [part for part, _ in model.calls] == ["planner", "base", "upright"]
+    assert [part for part, _ in model.calls] == ["base", "upright"]
     result = {x["part_id"]: x["geometry"] for x in execution.artifacts.values() if "geometry" in x}
     assert [max(axis) for axis in zip(*result["base"]["vertices_m"])] == [1.4, 0.6, 0.1]
     assert [min(axis) for axis in zip(*result["base"]["vertices_m"])] == [0.0, 0.0, 0.0]
@@ -168,7 +169,7 @@ def test_exhausted_geometry_does_not_replace_part_or_cancel_independent_sibling(
     # Identical rejected replies stop early instead of burning a third call.
     assert "repeated the same rejected geometry without changing its structure" in execution.metadata["error"]
     assert {x["part_id"] for x in execution.artifacts.values() if "geometry" in x} == {"upright"}
-    assert [part for part, _ in model.calls] == ["planner", "base", "base", "upright"]
+    assert [part for part, _ in model.calls] == ["base", "base", "upright"]
 
 
 _MATERIAL_PROMPT = "Bench with a red top and upright made of oiled oak, grain running vertically"
@@ -189,6 +190,12 @@ class SurfaceModel(GeometryModel):
         self, messages: list[dict[str, Any]], functions: list[dict[str, Any]],
         function_call: str | dict[str, Any] | None = "auto",
     ) -> dict[str, Any]:
+        if messages[0]["content"].startswith("A1 intent:"):
+            intent = {"object": _PLAN["name"], "requirements": [
+                {"id": "r1", "target": "base", "color": "red"},
+                {"id": "r2", "target": "upright", "material": "oiled oak", "pattern": "vertical grain"},
+            ]}
+            return {"choices": [{"message": {"content": json.dumps(intent)}}]}
         if not messages[0]["content"].startswith("Design the surface"):
             return await super().chat_with_functions(messages, functions, function_call)
         request = json.loads(messages[1]["content"])
@@ -215,7 +222,7 @@ def test_surfaces_use_original_color_and_only_retry_the_failed_material(monkeypa
     assert result.metadata["materials"]["base"]["attempts"] == 2
     assert "base_color" in model.materials[1][1][-1]["content"]
     requests = [request for request, _ in model.materials]
-    assert all(request["prompt"] == _MATERIAL_PROMPT for request in requests)
+    assert [request["prompt"] for request in requests] == ["red", "red", "oiled oak, vertical grain"]
     assert requests[0]["geometry"] == {"method": "mesh", "operations": []}
     assert requests[-1]["geometry"] == {
         "method": "procedural", "operations": [{"op": "extrude", "axis": "z"}, {"op": "bevel", "amount": 0.02}],
@@ -245,15 +252,15 @@ def test_failed_surface_is_not_replaced_and_does_not_cancel_its_sibling(monkeypa
     assert {a["part_id"] for a in result.artifacts.values() if "geometry" in a} == {"base", "upright"}
 
 
-def test_pattern_warning_is_scoped_and_geometry_receives_original_prompt(monkeypatch, tmp_path) -> None:
+def test_pattern_warning_is_scoped_and_geometry_receives_only_local_purpose(monkeypatch, tmp_path) -> None:
     class ScopedSurfaces(SurfaceModel):
         async def chat_with_functions(self, messages, functions, function_call="auto"):
             system = messages[0]["content"]
-            if system.startswith("Decompose the requested physical object"):
+            if system.startswith("A1 intent:"):
                 draft = deepcopy(_PLAN)
                 draft["parts"][0]["surface"] = {"description": "red coating", "visible_pattern": False}
                 draft["parts"][1]["surface"] = {"description": "visible vertical wood grain", "visible_pattern": True}
-                return {"choices": [{"message": {"content": json.dumps(draft)}}]}
+                return {"choices": [{"message": {"content": json.dumps(planning_reply(draft, messages))}}]}
             request = json.loads(messages[1]["content"])
             if system.startswith("Design the surface") and request["part"]["id"] == "upright":
                 self.materials.append((request, messages))
@@ -273,7 +280,8 @@ def test_pattern_warning_is_scoped_and_geometry_receives_original_prompt(monkeyp
     assert scopes["upright"]["description"] == "visible vertical wood grain"
     assert all("red" not in request["prompt"] for request, _ in model.materials if request["part"]["id"] == "upright")
     geometry = next(messages for part, messages in model.calls if part == "upright")
-    assert json.loads(geometry[1]["content"])["prompt"] == _MATERIAL_PROMPT
+    assert json.loads(geometry[1]["content"])["prompt"] == "Build upright"
+    assert _MATERIAL_PROMPT not in geometry[1]["content"]
 
 
 def test_reuse_rejects_moving_an_anchor_into_a_mesh_notch() -> None:

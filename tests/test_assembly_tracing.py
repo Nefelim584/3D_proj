@@ -18,6 +18,7 @@ import shapeforge.tracing as tracing
 from shapeforge.llm_clients import LLMClient
 from shapeforge.orchestrator import Orchestrator
 from shapeforge.types import PipelineBranch
+from tests.planning_replies import planning_reply
 
 
 class FakeSpan:
@@ -98,9 +99,9 @@ class PipelineModel(LLMClient):
     ) -> dict[str, Any]:
         system = messages[0]["content"]
         request = json.loads(messages[1]["content"])
-        if system.startswith("Decompose the requested physical object"):
-            self.calls.append("planner")
-            payload: dict[str, Any] = _PLAN
+        if system.startswith("A1 "):
+            self.calls.append(system.split(":")[0])
+            payload = planning_reply(_PLAN, messages)
         elif system.startswith("Generate geometry"):
             part_id = request["part"]["id"]
             self.calls.append(f"geometry:{part_id}")
@@ -152,7 +153,8 @@ def test_planner_span_contains_result_and_attempt_evidence(fake_tracing: FakeCli
     ))
 
     planner = next(span for span in fake_tracing.spans if span.name == "Assembly Planning")
-    assert planner.output == {"trace": {"attempts": 1, "validation_errors_count": 0}}
+    assert planner.output == {"trace": {"attempts": 8, "validation_errors_count": 0}}
+    assert all("input" not in span.inputs for span in fake_tracing.spans if span.name.startswith("A1 "))
 
 
 def test_failed_step_span_is_marked_as_an_error(fake_tracing: FakeClient) -> None:
@@ -212,12 +214,12 @@ def test_visual_review_traces_preview_and_bounded_return_to_planner(
                     "instances": ["pad"] if too_tall else [],
                     "diagnostic": "Reduce the pad height" if too_tall else None,
                 }
-            elif system.startswith("Decompose the requested physical object"):
-                if repair := json.loads(user).get("repair"):
-                    self.draft = deepcopy(repair["previous_plan"])
+            elif system.startswith("A1 "):
+                if system.startswith("A1 dimensions:") and (repair := json.loads(user).get("repair")):
+                    assert "previous_plan" not in repair
                     height = self.draft["parts"][1]["size_m"]
                     height[2] = .02 if converges else height[2] - .01
-                payload = self.draft
+                payload = planning_reply(self.draft, messages)
             else:
                 return await super().chat_with_functions(messages, functions, function_call)
             return {"choices": [{"message": {"content": json.dumps(payload)}}]}
@@ -239,7 +241,7 @@ def test_visual_review_traces_preview_and_bounded_return_to_planner(
     first_review = fake_tracing.spans.index(reviews[0])
     assert sum(span.name == "Part Material" for span in fake_tracing.spans[:first_review]) == 2
     assert "repair" not in planners[1].inputs
-    assert all(span.inputs["target"] == "Assembly Planning" for span in returned)
+    assert all(span.inputs["target"] == "dimensions/contact" for span in returned)
     assert [span.output["remaining"] for span in returned] == ([4] if converges else [4, 3, 2, 1, 0])
     assert [span.inputs["replan_budget"]["used"] for span in rounds] == ([0, 1] if converges else list(range(6)))
     if converges:

@@ -79,8 +79,9 @@ _ENUMS = {
     "conformance": {"ok", "failed", "skipped", "unverified"},
     "method": {"mesh", "procedural", "recipe"}, "pattern": {"uniform", "noise", "bands", "weave"},
     "verdict": {"revise", "approve"}, "visual_verdict": {"revise", "approve"},
-    "action": {"complete", "failed", "replan", "budget_exhausted"},
-    "target": {"Assembly Planning"}, "source": {"visual_review", "composition"},
+    "action": {"complete", "failed", "replan", "budget_exhausted", "no_progress"},
+    "target": {"children", "connections", "dimensions/contact", "geometry"},
+    "source": {"visual_review", "composition", "geometry", "axes"},
     "confinement": {"macos-sandbox-exec", "bwrap", "unshare-net", "unconfined", "unavailable"},
 }
 _ARTIFACTS = {
@@ -92,7 +93,9 @@ _ARTIFACTS = {
 _FIXED_LABELS = frozenset({
     "Text → 3D", "Assembly Planning", "Assembly Round", "Assembly Return to Planner", "Assembly Composition",
     "Assembly Visual Layout Review", "Assembly composition export", "Assembly geometry export",
-    "Assembly materials export", "Geometry Detail", "A1 Planner", "A4 Layout Intent",
+    "Assembly materials export", "Geometry Detail", "A4 Layout Intent",
+    "A1 intent", "A1 construction", "A1 children", "A1 envelope", "A1 dimensions", "A1 connections",
+    "A1 contact", "A1 binding", "A1 details", "A1 soft", "A1 inventory",
     "A4 Visual Layout Review", "A4 Composition",
 })
 _DYNAMIC_PREFIXES = (
@@ -124,8 +127,9 @@ def _metadata(value: Any) -> dict[str, Any]:
 
 
 def _label(name: str) -> str:
-    if name in _FIXED_LABELS:
-        return name
+    label = name.split(":", 1)[0] if name.startswith("A1 ") else name
+    if label in _FIXED_LABELS:
+        return label
     for prefix in _DYNAMIC_PREFIXES:
         if name.startswith(prefix):
             return prefix.rstrip(": ")

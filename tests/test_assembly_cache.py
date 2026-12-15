@@ -277,8 +277,8 @@ def test_a_second_run_skips_the_model_calls_whose_results_were_validated(tmp_pat
 
     assert "geometry:base" in first and "geometry:base" not in second
     assert "material:base" in first and "material:base" not in second
-    # The planner and composition always run: they publish state and consume the layout.
-    assert second == ["planner", "composition"]
+    # Compilation still publishes the plan from the cached local decisions.
+    assert second == ["composition"]
 
 
 def test_a_different_seed_does_not_reuse_generated_geometry(tmp_path: Path) -> None:
@@ -375,17 +375,17 @@ def test_interrupt_then_resume_matches_an_uninterrupted_run(tmp_path: Path, monk
     continuous_calls, continuous = run(uninterrupted_root)
 
     resumed_root = tmp_path / "resumed"
-    interrupted_calls, _ = run(resumed_root, crash_after=3)
+    interrupted_calls, _ = run(resumed_root, crash_after=continuous_calls.index("material:base"))
     assert len(interrupted_calls) <= len(continuous_calls)
-    # Two nodes committed their manifests before the crash.
+    # Planning decisions and two geometry nodes committed their manifests before the crash.
     index = json.loads((resumed_root / "index.json").read_text())
     committed = [r for r in index["records"].values() if r["state"] == "complete"]
-    assert len(committed) == 2
+    assert len(committed) == len(interrupted_calls)
 
     resume_calls, resumed = run(resumed_root)
 
     # The resume does only the unfinished work, then reaches the same result.
-    assert resume_calls == ["planner", "material:base", "material:panel", "composition"]
+    assert resume_calls == ["material:base", "material:panel", "composition"]
     assert resumed is not None and continuous is not None
     assert resumed.metadata["gates"] == continuous.metadata["gates"]
     assert resumed.metadata["steps"][-1]["status"] == "completed"
@@ -444,11 +444,11 @@ def test_a_builder_version_change_regenerates_only_what_it_produced(tmp_path: Pa
         ))
         return model.calls
 
-    assert len(run("builder-A")) == 6
-    assert run("builder-A") == ["planner", "composition"]
+    assert "geometry:base" in run("builder-A")
+    assert run("builder-A") == ["composition"]
     rebuilt = run("builder-B")
     assert "geometry:base" in rebuilt and "material:base" in rebuilt
-    assert "planner" in rebuilt
+    assert "A1 intent" in rebuilt
 
 
 # --------------------------------------------------------------------------- real resume
@@ -481,7 +481,7 @@ def test_resume_loads_the_saved_graph_and_skips_completed_nodes(tmp_path: Path) 
     store = SessionStore(tmp_path / "sessions")
     cache = tmp_path / "cache"
     first_model = ComposeModel()
-    _interrupt_after(first_model, 3)
+    _interrupt_after(first_model, 10)
 
     with pytest.raises(KeyboardInterrupt):
         asyncio.run(Orchestrator(llm_client=first_model, session_store=store).run(
@@ -522,6 +522,45 @@ def test_resume_loads_the_saved_graph_and_skips_completed_nodes(tmp_path: Path) 
     }
     overlapping = committed_parts & redone
     assert not overlapping, f"{overlapping} was rebuilt after resume"
+
+
+@pytest.mark.parametrize(("needle", "call"), [("intent", "A1 intent"), ("geometry", "geometry:base")])
+def test_resume_republishes_an_invalidated_decision_without_duplicating_the_graph(
+    tmp_path: Path, needle: str, call: str,
+) -> None:
+    """A damaged record re-runs its node, re-expands the same ids once, and finishes."""
+    import asyncio
+
+    from shapeforge.orchestrator import Orchestrator
+    from shapeforge.session import SessionStore
+    from shapeforge.types import PipelineBranch
+    from tests.test_assembly_compose import ComposeModel
+
+    store = SessionStore(tmp_path / "sessions")
+    cache = tmp_path / "cache"
+    first = asyncio.run(Orchestrator(llm_client=ComposeModel(), session_store=store).run(
+        "plaque", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "assembly_cache_dir": str(cache), "seed": 1},
+    ))
+    graph = [step["id"] for step in first.metadata["steps"]]
+
+    index = json.loads((cache / "index.json").read_text())
+    key = next(k for k, record in index["records"].items()
+               if needle in record["identity"]["operation"] and record["state"] == "complete")
+    for artifact in (cache / index["records"][key]["path"]).parent.iterdir():
+        artifact.write_bytes(b"corrupt")
+
+    model = ComposeModel()
+    resumed = asyncio.run(Orchestrator(llm_client=model, session_store=store).resume(first.session_id))
+
+    assert "error" not in resumed.metadata, resumed.metadata.get("error")
+    ids = [step["id"] for step in resumed.metadata["steps"]]
+    # The re-expansion reused the recorded nodes instead of appending duplicates.
+    assert ids == graph and len(set(ids)) == len(ids)
+    # The invalidated node ran exactly once, and every node ended completed.
+    assert model.calls.count(call) == 1
+    assert {step["status"] for step in resumed.metadata["steps"]} == {"completed"}
+    assert any("assembly_plan" in artifact for artifact in resumed.artifacts.values())
 
 
 def test_resume_refuses_an_incompatible_code_identity(tmp_path: Path) -> None:

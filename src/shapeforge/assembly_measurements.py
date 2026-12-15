@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ from typing import Any
 
 from .assembly_export import SCENE_SCHEMA_VERSION
 from .llm_clients import LLMClient, LLMError
-from .quality_profile import RunBudget
+from .quality_profile import BudgetExceeded, RunBudget
 from .tracing import redact_content
 from .wire_json import decode_json_object, read_json_object
 
@@ -109,14 +110,29 @@ class MeasuredAssemblyClient(LLMClient):
         self._bytes = 1024  # framing and metadata budget
         self._incomplete = False
         self._steps: list[dict[str, Any]] = []
+        self._current: dict[str, Any] = {}
+        self._retry = False
+        self._reply_bytes = token_reservation
 
     @contextmanager
-    def measure_step(self, stage: str) -> Iterator[dict[str, Any]]:
+    def decision(self, max_bytes: int, *, retry: bool) -> Iterator[None]:
+        """One sequential provider call in the exclusive assembly slot."""
+        self._retry = retry
+        self._reply_bytes = max_bytes
+        try:
+            yield
+        finally:
+            self._retry = False
+            self._reply_bytes = self.token_reservation
+
+    @contextmanager
+    def measure_step(self, stage: str, *, key: str | None = None) -> Iterator[dict[str, Any]]:
         """Attribute sequential A4 calls, including failed attempts and cached steps."""
         started = time.perf_counter()
         calls, reported = self.model_calls, self.token_calls
         sent, received = self.prompt_tokens, self.completion_tokens
-        step: dict[str, Any] = {"stage": stage}
+        step: dict[str, Any] = {"stage": stage, "key": key, "retries": 0}
+        self._current = step
         try:
             yield step
         finally:
@@ -130,6 +146,7 @@ class MeasuredAssemblyClient(LLMClient):
                 rss_high_water_at_end=_peak_rss(),
             )
             self._steps.append(step)
+            self._current = {}
 
     async def chat_with_functions(
         self, messages: list[dict[str, Any]], functions: list[dict[str, Any]],
@@ -138,15 +155,33 @@ class MeasuredAssemblyClient(LLMClient):
         started = time.perf_counter()
         if self.budget is None:
             return await self._call(messages, functions, function_call, response_format, started)
-        # Reserve both slots before the provider is reached; settle real usage afterwards.
-        with self.budget.reserve(model_calls=1, tokens=self.token_reservation) as settlement:
-            settlement["model_calls"] = 1.0
-            reply = await self._call(messages, functions, function_call, response_format, started)
+        budget = self.budget
+        # Use a byte ceiling for short text tasks. Large/vision calls retain the
+        # provider reservation (encoded PNG bytes are not vision token counts).
+        prompt = min(self.token_reservation, len(_encoded(messages)))
+        reserve = min(self.token_reservation, prompt + self._reply_bytes)
+        available = budget.remaining("tokens")
+        with budget.reserve(model_calls=1, tokens=reserve, retries=int(self._retry)) as settlement:
+            timeout = asyncio.timeout(budget.remaining("seconds"))
+            try:
+                async with timeout:
+                    reply = await self._call(messages, functions, function_call, response_format, started)
+            except TimeoutError:
+                if not timeout.expired():
+                    raise
+                raise BudgetExceeded("seconds", budget.elapsed(), 0, budget.caps.seconds,
+                                     ("resume from a checkpoint",)) from None
             usage = reply.get("usage")
-            if isinstance(usage, dict):
-                sent, received = usage.get("prompt_tokens"), usage.get("completion_tokens")
-                if type(sent) is int and type(received) is int and sent >= 0 and received >= 0:
-                    settlement["tokens"] = float(sent + received)
+            sent = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+            received = usage.get("completion_tokens") if isinstance(usage, dict) else None
+            if type(sent) is int and type(received) is int and sent >= 0 and received >= 0:
+                used = sent + received
+            else:
+                used = prompt + len(_encoded(reply))
+            settlement["tokens"] = used
+            budget.check_time()
+            if used > available:
+                raise BudgetExceeded("tokens", used, available, budget.caps.tokens, ("reduce the request size",))
             return reply
 
     async def _call(
@@ -154,14 +189,23 @@ class MeasuredAssemblyClient(LLMClient):
         function_call: str | dict[str, Any] | None, response_format: dict[str, Any] | None, started: float,
     ) -> dict[str, Any]:
         self.model_calls += 1
-        key = request_fingerprint(messages, functions, function_call, response_format) if self.capture else None
+        if self._current and self._retry:
+            self._current["retries"] += 1
+        capture = {}
+        if self.capture:
+            capture = {
+                "request_sha256": request_fingerprint(messages, functions, function_call, response_format),
+                "stage": self._current.get("stage"), "key": self._current.get("key"), "retry": self._retry,
+                "messages": messages, "functions": functions, "function_call": function_call,
+                "response_format": response_format,
+            }
         try:
             reply = await self.client.chat_with_functions(
                 messages, functions, function_call, **({"response_format": response_format} if response_format else {}),
             )
         except LLMError as error:
-            if key is not None:
-                self._record(key, error=str(error))
+            if capture:
+                self._record(**capture, error=str(error))
             raise
         finally:
             self.model_seconds += time.perf_counter() - started
@@ -172,12 +216,12 @@ class MeasuredAssemblyClient(LLMClient):
                 self.token_calls += 1
                 self.prompt_tokens += sent
                 self.completion_tokens += received
-        if key is not None:
-            self._record(key, reply=reply)
+        if capture:
+            self._record(**capture, reply=reply)
         return reply
 
-    def _record(self, key: str, **fields: Any) -> None:
-        entry = {"request_sha256": key, **redact_content(fields, secrets=self.secrets)}
+    def _record(self, **fields: Any) -> None:
+        entry = redact_content(fields, secrets=self.secrets)
         self._bytes += len(_encoded(entry)) + 1
         if self._bytes > MAX_REPLAY_BYTES or len(self._transcript) == _MAX_REPLAY_CALLS:
             self._incomplete = True
@@ -248,14 +292,16 @@ def _code_identity() -> dict[str, Any]:
     return {
         "package_version": package,
         "code_sha256": hashlib.sha256(_encoded(sources)).hexdigest(),
-        "prompt_source_sha256": _file_sha256(_ROOT / "assembly_agent.py"),
+        "prompt_source_sha256": hashlib.sha256(_encoded([
+            _file_sha256(_ROOT / name) for name in ("assembly_agent.py", "assembly_planning.py")
+        ])).hexdigest(),
         "schemas": {
             "scene_version": SCENE_SCHEMA_VERSION, "requirements_version": 1, "replay_version": REPLAY_VERSION,
             "model_schema_sha256": hashlib.sha256(_encoded([
                 _file_sha256(_ROOT / name)
                 for name in ("assembly.py", "assembly_schema.py", "geometry_recipe.py", "profile2d.py",
                              "recipe_types.py", "path3d.py", "section_mesh.py", "deformations.py", "boolean_ops.py",
-                             "part_materials.py", "assembly_agent.py")
+                             "part_materials.py", "assembly_agent.py", "assembly_planning.py")
             ])).hexdigest(),
         },
     }

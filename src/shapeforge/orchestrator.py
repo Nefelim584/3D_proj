@@ -17,20 +17,19 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from shapeforge.assembly import AssemblyPlan
 from shapeforge.assembly_agent import (
+    _geometry_input,
     compose_assembly,
     design_assembly_part,
     generate_assembly_material,
     generate_assembly_part,
     geometry_still_fits,
     material_inputs,
-    plan_assembly,
     review_assembly_layout,
 )
 from shapeforge.assembly_blockout import BlockoutError, build_blockout
@@ -49,6 +48,7 @@ from shapeforge.assembly_passes import (
     instance_placements,
     validate_steps,
 )
+from shapeforge.assembly_planning import compile_plan, decide, decision_input, expand_planning, planning_step
 from shapeforge.assembly_repair import BlockoutLock, edit_pose, violations_from_blockout
 from shapeforge.assets import AssetDatabase, default_asset_database
 from shapeforge.blender.client import BlenderDaemonClient
@@ -65,7 +65,14 @@ from shapeforge.generative import (
 from shapeforge.kitbash import AssetRetriever, KitbashError, SceneComposer, SceneValidator
 from shapeforge.llm_clients import LLMClient, LLMError
 from shapeforge.primary_acceptance import accept_composition, briefs_from_plan
-from shapeforge.quality_profile import ProfileError, resolve_profile, use_profile
+from shapeforge.quality_profile import (
+    BudgetExceeded,
+    ProfileError,
+    RunBudget,
+    active_profile,
+    resolve_profile,
+    use_profile,
+)
 from shapeforge.session import SessionStore
 from shapeforge.tool_validation import ToolValidationError, validate_arguments
 from shapeforge.tracing import observation
@@ -406,6 +413,7 @@ class GenerativeAgent(ToolAgent):
         self.layout = SceneLayout()
         self.renderer = GenerativeRenderer(daemon_client)
         self.register_function("planner_plan", self._planner_plan)
+        self.register_function("assembly_decision", self._assembly_decision)
         self.register_function("assembly_plan", self._assembly_plan)
         self.register_function("assembly_visual_review", self._assembly_visual_review)
         self.register_function("assembly_part_design", self._assembly_part_design)
@@ -437,18 +445,11 @@ class GenerativeAgent(ToolAgent):
             "environment": plan.environment,
         }
 
+    async def _assembly_decision(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+        return await decide(context.variables["_assembly_client"], params, context)
+
     async def _assembly_plan(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
-        prompt = context.user_prompt.strip()
-        if not prompt:
-            raise GenerativeError("prompt is required")
-        trace: dict[str, Any] = {}
-        context.metadata["assembly_planning"] = trace
-        try:
-            plan = await plan_assembly(self.llm_client, prompt, trace, repair=params.get("repair"))
-        except (GenerativeError, LLMError) as exc:
-            trace["error"] = str(exc)
-            raise
-        return {"assembly_plan": plan}
+        return compile_plan(context)
 
     async def _assembly_visual_review(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         planner = context.get_artifact(params["planner"])
@@ -458,7 +459,8 @@ class GenerativeAgent(ToolAgent):
             trace["layout_intent"] = intent
         try:
             result = await review_assembly_layout(
-                self.llm_client, context.user_prompt, planner["assembly_plan"], _assembly_geometries(context), trace,
+                context.variables["_assembly_client"], context.user_prompt, planner["assembly_plan"],
+                _assembly_geometries(context), trace,
             )
             if result["verdict"] == "revise":
                 trace["plan_conflict"] = {
@@ -480,7 +482,7 @@ class GenerativeAgent(ToolAgent):
     async def _assembly_part_design(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         planner = context.get_artifact(params["planner"])
         part_id = params["part"]
-        brief = await design_assembly_part(self.llm_client, planner["assembly_plan"], part_id)
+        brief = await design_assembly_part(context.variables["_assembly_client"], planner["assembly_plan"], part_id)
         return {"part_id": part_id, "brief": brief}
 
     async def _assembly_part_geometry(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
@@ -493,12 +495,14 @@ class GenerativeAgent(ToolAgent):
         feedback = cache["geometry_feedback"].get(part_id) if cache else None
         if feedback is None and cache is not None and (previous := cache["geometry"].get(part_id)) is not None:
             part = next(p for p in plan["parts"] if p["id"] == part_id)
+            # A rejection names this design's mesh, so feedback always rebuilds it.
             if geometry_still_fits(part, cache["parts"][part_id], previous["geometry"]):
                 _record_assembly_reuse(trace, cache, "geometry", part_id)
                 return previous
         try:
             mesh = await generate_assembly_part(
-                self.llm_client, plan, part_id, trace, prompt=context.user_prompt, review_feedback=feedback,
+                context.variables["_assembly_client"], plan, part_id, trace,
+                prompt=next(p["purpose"] for p in plan["parts"] if p["id"] == part_id), review_feedback=feedback,
             )
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
@@ -523,7 +527,7 @@ class GenerativeAgent(ToolAgent):
                 return previous
         try:
             material = await generate_assembly_material(
-                self.llm_client, context.user_prompt, plan, part_id, part["geometry"], trace,
+                context.variables["_assembly_client"], plan["name"], plan, part_id, part["geometry"], trace,
             )
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
@@ -610,7 +614,7 @@ class GenerativeAgent(ToolAgent):
         trace: dict[str, Any] = {}
         context.metadata.setdefault("details", {})[part_id] = trace
         return await refine_assembly_part(
-            self.llm_client, plan, part_id, _assembly_geometries(context), primary, trace,
+            context.variables["_assembly_client"], plan, part_id, _assembly_geometries(context), primary, trace,
         )
 
     async def _assembly_part_soft(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
@@ -723,7 +727,8 @@ class GenerativeAgent(ToolAgent):
         context.metadata["composition"] = trace
         try:
             result = await compose_assembly(
-                self.llm_client, planner["assembly_plan"], geometries, trace, prompt=context.user_prompt,
+                context.variables.get("_assembly_client", self.llm_client), planner["assembly_plan"], geometries, trace,
+                prompt=planner["assembly_plan"]["name"],
                 axis_constraints=context.metadata.get("visual_review", {}).get("axis_constraints")
                 or context.metadata["assembly_planning"].get("axis_constraints"),
             )
@@ -1057,7 +1062,8 @@ def _assembly_round(context: ExecutionContext, round_number: int, plan: dict[str
     return {
         "round": round_number,
         "model_calls": sum(trace.get("model_calls", trace.get("attempts", 0)) for trace in traces),
-        "retries_within_round": sum(max(0, trace.get("attempts", 0) - 1) for trace in traces),
+        "retries_within_round": sum(trace.get("retries", max(0, trace.get("attempts", 0) - 1)) for trace in traces),
+        "nodes": metadata.get("nodes", []),
         "planning": planning, "composition": composition, **parts,
         **({"details": details} if details else {}),
         **({"visual_review": visual_review} if visual_review is not None else {}),
@@ -1103,18 +1109,8 @@ def _invalidate_subtree(plan: ExecutionPlan, step_id: str) -> None:
             step.outcome = None
 
 
-_STEP_ID = re.compile(r"^[0-9a-zA-Z]{8}_[a-z_]+$")
-
-
-def _looks_like_step_id(value: str) -> bool:
-    """Whether a string is a session-scoped step reference rather than data."""
-    return bool(_STEP_ID.match(value))
-
-
-#: Only nodes that are a pure function of their inputs are cached. The planner
-#: and the blockout also publish metadata that later steps read, so restoring
-#: their result alone would leave that state missing; they always run.
-_CACHEABLE_FUNCTIONS = frozenset({"assembly_part_geometry", "assembly_part_material"})
+#: Only pure decisions can be restored. Compilation and checks republish their gates on every run.
+_CACHEABLE_FUNCTIONS = frozenset({"assembly_decision", "assembly_part_geometry", "assembly_part_material"})
 _CACHE_SCHEMA = 1
 
 
@@ -1145,6 +1141,8 @@ def _cache_payload(cache: AssemblyCache, record: Record) -> dict[str, Any]:
 
 def _assembly_trace_for(context: ExecutionContext, step: PipelineStep) -> dict[str, Any] | None:
     """The per-node trace the agent functions already write into metadata."""
+    if step.function == "assembly_decision":
+        return context.metadata.get("decision_traces", {}).get(step.id)
     part_id = step.params.get("part") or step.params.get("instance")
     if not isinstance(part_id, str):
         return None
@@ -1182,7 +1180,9 @@ def _assembly_cache(
 ) -> dict[str, Any]:
     affected = set(conflict["instances"]) if conflict.get("geometry_only") else set()
     return {
-        "round": round_number,
+        "round": round_number, "plan": plan, "conflict": conflict,
+        "decisions": {key: previous.artifacts[key] for key in previous.metadata.get("decision_traces", {})
+                      if key in previous.artifacts},
         "parts": {part["id"]: part for part in plan["parts"]},
         "geometry": {a["part_id"]: a for a in previous.artifacts.values()
                      if "geometry" in a and "instance" not in a and "ledger" not in a},
@@ -1208,7 +1208,8 @@ def _halt_reached(step: PipelineStep, context: ExecutionContext) -> bool:
     # Run controls arrive in ``variables`` from the CLI context; metadata holds
     # what the run itself recorded.
     target = (context.variables or {}).get("stop_after") or (context.metadata or {}).get("stop_after")
-    return bool(target) and step.pass_name == target and step.status == StepStatus.COMPLETED
+    return (bool(target) and step.pass_name == target and step.status == StepStatus.COMPLETED
+            and step.function != "assembly_decision")
 
 
 def _step_evidence(
@@ -1220,6 +1221,8 @@ def _step_evidence(
     key = None
     if step.function == "assembly_plan":
         section = "assembly_planning"
+    elif step.function == "assembly_decision":
+        section, key = "decision_traces", step.id
     elif step.function == "assembly_visual_review":
         section = "visual_review"
     elif step.function == "assembly_part_geometry":
@@ -1377,15 +1380,7 @@ class Orchestrator:
         elif branch == PipelineBranch.GENERATIVE:
             plan.steps = self._plan_generative(prompt, session_id, context)
         elif branch == PipelineBranch.ASSEMBLY:
-            plan.steps = [PipelineStep(
-                id=f"{session_id}_planner",
-                name="Assembly Planning",
-                agent="generative",
-                function="assembly_plan",
-                pass_name=Pass.PLAN.value,
-                key=str(StepKey(Pass.PLAN, "assembly", "decompose")),
-                executor=Executor.LLM.value,
-            )]
+            plan.steps = [planning_step(session_id)]
         elif branch == PipelineBranch.KITBASH:
             plan.steps = self._plan_kitbash(prompt, session_id, context)
         elif branch in (PipelineBranch.SDF, PipelineBranch.GEOMETRY_NODES, PipelineBranch.CODE_SANDBOX):
@@ -1714,16 +1709,16 @@ class Orchestrator:
 
     async def execute_plan(self, plan: ExecutionPlan) -> ExecutionContext:
         """Execute an execution plan."""
-        compose_stage = plan.branch == PipelineBranch.ASSEMBLY and plan.metadata.get("assembly_stage") == "compose"
-        if not compose_stage:
+        if plan.branch != PipelineBranch.ASSEMBLY:
             context = self._execution_context(plan)
             await self._execute_steps(plan, context)
             return self._finish_plan(plan, context)
 
         rounds = []
-        # Each repair starts with just the planner; the final DAG contains only the latest round's steps.
-        planner = plan.steps[0]
         context = self._execution_context(plan)
+        client = self._assembly_client()
+        seen_conflicts: set[str] = set()
+        accepted: tuple[ExecutionContext, dict[str, Any]] | None = None
         for round_number in range(1, _MAX_ASSEMBLY_REPLANS + 2):
             budget = {
                 "used": round_number - 1,
@@ -1731,24 +1726,41 @@ class Orchestrator:
                 "limit": _MAX_ASSEMBLY_REPLANS,
             }
             with observation("Assembly Round", {"round": round_number, "replan_budget": budget}) as span:
+                context.variables["_assembly_client"] = client
+                before = client.model_calls
                 await self._execute_steps(plan, context)
-                previous = context.artifacts.get(planner.id, {}).get("assembly_plan")
+                previous = context.artifacts.get(f"{plan.session_id}_planner", {}).get("assembly_plan")
                 current = _assembly_round(context, round_number, previous)
+                current["model_calls"] = client.model_calls - before
                 review = context.metadata.get("visual_review", {})
                 conflict = review.get("plan_conflict")
                 source = "visual_review"
                 if conflict is None:
                     conflict = context.metadata.get("composition", {}).get("plan_conflict")
                     source = "composition"
+                if conflict is None:
+                    for part_trace in current["geometry"].values():
+                        if conflict := part_trace.get("plan_conflict"):
+                            source = "geometry"
+                            break
+                if failure := context.variables.pop("_axis_failure", None):
+                    previous, conflict = failure
+                    source = conflict["source"]
                 route: dict[str, Any]
                 if previous is not None and conflict is not None:
+                    stamp = digest_inputs([source, conflict["instances"], conflict["diagnostic"], previous])
                     route = {"source": source, "instances": conflict["instances"], "reason": conflict["diagnostic"]}
                     if conflict.get("geometry_only"):
                         route["geometry_only"] = True
-                    if budget["remaining"]:
-                        route.update(action="replan", target=planner.name, next_round=round_number + 1)
+                    if stamp in seen_conflicts:
+                        route["action"] = "no_progress"
+                    elif budget["remaining"]:
+                        target = ("geometry" if conflict.get("geometry_only") else "children" if source == "geometry"
+                                  else "connections" if source == "axes" else "dimensions/contact")
+                        route.update(action="replan", target=target, next_round=round_number + 1)
                     else:
                         route["action"] = "budget_exhausted"
+                    seen_conflicts.add(stamp)
                 elif error := context.metadata.get("error"):
                     route = {"action": "failed", "source": context.metadata.get("failed_step"), "reason": error}
                 else:
@@ -1768,12 +1780,14 @@ class Orchestrator:
                             handoff.update(output={"remaining": budget["remaining"] - 1})
             if route["action"] != "replan":
                 break
-            repaired = replace(
-                planner, params={**planner.params, "repair": {"plan": previous, "conflict": conflict}},
-                status=StepStatus.PENDING, result=None, error=None, started_at=None, completed_at=None,
-            )
-            plan.steps[:] = [repaired]
-            cache = _assembly_cache(context, previous, round_number, conflict)
+            plan.steps[:] = [planning_step(plan.session_id)]
+            # A round that failed while planning has no produced artifacts; keep the
+            # last round that actually built geometry as the reuse base, or every
+            # unaffected part would be regenerated after one rejected attempt.
+            if any("geometry" in value for value in context.artifacts.values()):
+                accepted = (context, previous)
+            source_context, source_plan = accepted if accepted is not None else (context, previous)
+            cache = _assembly_cache(source_context, source_plan, round_number, conflict)
             context = self._execution_context(plan)
             context.variables["_assembly_cache"] = cache
             if intent := review.get("layout_intent"):
@@ -1788,6 +1802,16 @@ class Orchestrator:
             "rounds": rounds,
         }
         return self._finish_plan(plan, context)
+
+    def _assembly_client(self) -> MeasuredAssemblyClient:
+        if isinstance(self.llm_client, MeasuredAssemblyClient):
+            client = self.llm_client
+            if client.budget is None:
+                client.budget = RunBudget(active_profile().budget)
+            return client
+        if self.llm_client is None:
+            raise GenerativeError("assembly requires an LLM provider")
+        return MeasuredAssemblyClient(self.llm_client, budget=RunBudget(active_profile().budget))
 
     @staticmethod
     def _execution_context(plan: ExecutionPlan) -> ExecutionContext:
@@ -1808,6 +1832,21 @@ class Orchestrator:
         settled = len(completed)
         assembly_stage = context.variables.get("assembly_stage") if plan.branch == PipelineBranch.ASSEMBLY else None
         assembly_geometry = assembly_stage in ("geometry", "materials", "compose")
+        if plan.branch == PipelineBranch.ASSEMBLY:
+            # A graph of pure local steps needs no provider; only nodes that ask the
+            # model create the metered client.
+            if "_assembly_client" not in context.variables and any(
+                step.executor == Executor.LLM.value for step in plan.steps
+            ):
+                context.variables["_assembly_client"] = self._assembly_client()
+            context.metadata.setdefault("assembly_planning", {
+                "attempts": 0, "retries": 0, "validation_errors": [],
+                "limits": {"depth": active_profile().planning_depth, "nodes": active_profile().planning_nodes},
+            })
+            context.metadata.setdefault("decision_traces", {})
+            context.metadata.setdefault("revisions", {}).update({
+                s.id: digest_inputs(s.result) for s in plan.steps if s.id in completed
+            })
 
         while settled < len(plan.steps):
             ready_steps = plan.get_ready_steps(completed)
@@ -1829,19 +1868,41 @@ class Orchestrator:
             # second-pass node is scheduled, so geometry is built from edited poses.
             self._apply_pose_edit(context)
             for step in ready_steps:
-                if assembly_geometry and isinstance(self.llm_client, MeasuredAssemblyClient):
-                    with self.llm_client.measure_step(step.function) as sample:
+                sample: dict[str, Any] = {}
+                client = context.variables.get("_assembly_client")
+                if plan.branch == PipelineBranch.ASSEMBLY and client is not None:
+                    with client.measure_step(step.function, key=step.key) as sample:
                         await self._execute_step(step, context)
                         trace = _step_evidence(step, step.params, context, step.result, include_content=False)
                         detail = trace.get("trace", {})
-                        sample.update(name=step.name, status=step.status.value, reused="reused_from_round" in detail,
-                                      retries=max(0, detail.get("attempts", 0) - 1))
+                        if "reused_from_round" in detail:
+                            step.outcome = Outcome.CACHED.value
                         if errors := detail.get("validation_errors"):
                             sample["first_error"] = errors[0]
                 else:
                     await self._execute_step(step, context)
+                sample.update(name=step.name, status=step.status.value,
+                              reused=step.outcome == Outcome.CACHED.value)
                 settled += 1
-                self._record_node(plan, step, context)
+                if plan.branch == PipelineBranch.ASSEMBLY and step.status == StepStatus.COMPLETED:
+                    context.set_artifact(step.id, step.result)
+                    try:
+                        if step.function == "assembly_decision":
+                            expand_planning(plan, step, context)
+                        elif step.function == "assembly_plan":
+                            self._add_assembly_steps(
+                                plan, step, assembly_geometry,
+                                assembly_stage in ("materials", "compose"), assembly_stage == "compose",
+                            )
+                            validate_steps(plan.steps)
+                    except (GenerativeError, ValueError) as exc:
+                        step.status, step.error = StepStatus.FAILED, str(exc)
+                        context.artifacts.pop(step.id)
+                        context.step_results.pop(step.id)
+                        step.result = None
+                        context.metadata["unfinished"] = str(exc)
+                        sample["status"] = step.status.value
+                self._record_node(plan, step, context, sample)
                 if plan.branch == PipelineBranch.ASSEMBLY and assembly_stage:
                     # Persist a resumable position after every settled node, so a
                     # crash loses at most the node in flight.
@@ -1863,7 +1924,8 @@ class Orchestrator:
                     return
                 if step.status == StepStatus.COMPLETED:
                     completed.add(step.id)
-                    context.set_artifact(step.id, step.result)
+                    if plan.branch != PipelineBranch.ASSEMBLY:
+                        context.set_artifact(step.id, step.result)
                     if isinstance(step.result, dict) and (step.result.get("reused_from_round")
                                                           or (step.result.get("reused") is True)):
                         step.outcome = Outcome.CACHED.value
@@ -1879,22 +1941,15 @@ class Orchestrator:
                         gates = dict(context.metadata.get("gates") or {})
                         gates["layout"] = "ok" if not (step.result or {}).get("validation_errors") else "rejected"
                         context.metadata["gates"] = gates
-                    if plan.branch == PipelineBranch.ASSEMBLY and step.function == "assembly_plan":
-                        self._add_assembly_steps(
-                            plan, step, assembly_geometry,
-                            assembly_stage in ("materials", "compose"), assembly_stage == "compose",
-                        )
-                        # The graph just grew; enforce uniqueness, dependencies,
-                        # cycles, forward-only edges and the expansion ceiling now,
-                        # before any new node can run.
-                        validate_steps(plan.steps)
                 elif step.outcome == Outcome.BLOCKED.value and step.function == "assembly_part_detail":
                     context.metadata.setdefault("failed_step", step.name)
                     context.metadata.setdefault("error", step.error)
                 elif step.status == StepStatus.FAILED:
                     context.metadata.setdefault("failed_step", step.name)
                     context.metadata.setdefault("error", step.error)
-                    if assembly_geometry and step.function in ("assembly_part_geometry", "assembly_part_material"):
+                    if "budget_exceeded" in context.metadata or "unfinished " in (step.error or ""):
+                        context.metadata.setdefault("unfinished", step.key)
+                    elif assembly_geometry and step.function in ("assembly_part_geometry", "assembly_part_material"):
                         continue
                     for pending in plan.steps:
                         if pending.status == StepStatus.PENDING:
@@ -1911,8 +1966,27 @@ class Orchestrator:
         root = context.variables.get("assembly_cache_dir")
         if not root or step.key is None or step.function not in _CACHEABLE_FUNCTIONS:
             return None, None
-        if step.function == "assembly_part_material" and "ledger" in context.get_artifact(step.params["geometry"]):
-            return None, None
+        if step.function == "assembly_decision":
+            trace = _assembly_trace_for(context, step)
+            if trace is None or context.variables.get("_assembly_cache"):
+                return None, None
+            fingerprint = trace["input_digest"]
+        else:
+            plan = context.get_artifact(step.params["planner"])["assembly_plan"]
+            if step.function == "assembly_part_material":
+                artifact = context.get_artifact(step.params["geometry"])
+                if "ledger" in artifact:
+                    return None, None
+                part = next(p for p in plan["parts"] if p["id"] == artifact["part_id"])
+                fingerprint = digest_inputs([plan["name"], material_inputs(part, artifact["geometry"])])
+            else:
+                part_id = step.params["part"]
+                feedback = context.variables.get("_assembly_cache", {}).get("geometry_feedback", {}).get(part_id)
+                if feedback:
+                    return None, None
+                # Own design and own contacts only: a neighbor repaired alone must
+                # not invalidate this mesh; dependent poses are recomputed apart.
+                fingerprint = digest_inputs(_geometry_input(plan, part_id))
         cache = AssemblyCache(root)
         profile = (context.variables.get("quality_profile") or "preview")
         try:
@@ -1920,17 +1994,9 @@ class Orchestrator:
                 operation=step.key, operation_version=1,
                 schema_version=_CACHE_SCHEMA, profile=str(profile),
                 seed=int(context.variables.get("seed") or 0),
-                # Session-scoped identifiers (``s1_planner``) change every run and
-                # describe *where* an input lives, not *what* it is; hashing them
-                # would make every key a guaranteed miss. Values are hashed.
-                input_digest=digest_inputs({
-                    name: value for name, value in step.params.items()
-                    if isinstance(value, (int, float, bool))
-                    or (isinstance(value, str) and not _looks_like_step_id(value))
-                }),
-                dependencies=tuple(
-                    sorted(_dependency_keys(context, step.depends_on))
-                ),
+                input_digest=fingerprint,
+                dependencies=tuple(sorted(_dependency_keys(context, step.depends_on)))
+                if step.function == "assembly_part_material" else (),
                 executor=step.executor or "",
                 # The executor version is the content hash of the code that
                 # produces the artifact, so a code change invalidates results
@@ -1942,7 +2008,9 @@ class Orchestrator:
         return cache, identity
 
     @staticmethod
-    def _record_node(plan: ExecutionPlan, step: PipelineStep, context: ExecutionContext) -> None:
+    def _record_node(
+        plan: ExecutionPlan, step: PipelineStep, context: ExecutionContext, sample: dict[str, Any],
+    ) -> None:
         """Append one NodeRecord: inputs, timing, cost, retry reason, checks, artifacts."""
         if plan.branch != PipelineBranch.ASSEMBLY or step.key is None:
             return
@@ -1970,22 +2038,35 @@ class Orchestrator:
                 checks.setdefault("last_error", str(errors[-1])[:300])
         record = NodeRecord(
             key=step.key, name=step.name, pass_name=step.pass_name or "",
-            executor=step.executor or "", scope=step.params.get("part") or step.params.get("instance") or "",
+            executor=step.executor or "", scope=step.params.get("scope_id") or step.params.get("part")
+            or step.params.get("instance") or "root",
             status=step.status.value,
             order=len(context.metadata.get("nodes") or []),
             started_s=duration and (step.started_at.timestamp() if step.started_at else None),
             duration_s=duration,
-            # Hash only the declarative inputs: no prompt text, mesh or key material.
-            input_digest=digest_inputs({
-                key: value for key, value in step.params.items()
-                if isinstance(value, (str, int, float, bool))
-            }),
-            cost={},
+            input_digest=(trace or {}).get("input_digest"),
+            cost={k: sample[k] for k in ("model_calls", "prompt_tokens", "completion_tokens")
+                  if sample.get(k) is not None},
             retry_reason=(str(trace["validation_errors"][-1])[:200]
                           if isinstance(trace, dict) and trace.get("validation_errors") else None),
             artifacts=artifacts, checks=checks, outcome=step.outcome, error=step.error,
         )
-        context.metadata.setdefault("nodes", []).append(record.to_dict())
+        revisions = context.metadata["revisions"]
+        parents = {key: revisions[key] for key in step.depends_on}
+        calls, retries = sample.get("model_calls", 0), sample.get("retries", 0)
+        cached = step.outcome == Outcome.CACHED.value
+        check = step.executor == Executor.VISION or step.function in ("assembly_blockout", "assembly_placement_check",
+                                                                    "assembly_plan")
+        entry = record.to_dict()
+        entry.update(node=step.params.get("node", step.function), scope_id=record.scope, input_revisions=parents,
+                     input_digest=record.input_digest or digest_inputs([step.key, list(parents.values())]),
+                     decisions=0 if check else calls - retries, retries=retries,
+                     checks_run=max(1, calls - retries) if check else 0, cached=cached)
+        if cached:
+            entry["cache_source"] = (trace or {}).get("reused_from_round", "disk")
+        if step.status == StepStatus.COMPLETED:
+            entry["revision"] = revisions[step.id] = digest_inputs(step.result)
+        context.metadata.setdefault("nodes", []).append(entry)
 
     @staticmethod
     def _add_assembly_steps(
@@ -2005,10 +2086,25 @@ class Orchestrator:
         geometry_steps: list[str] = []
         material_steps: list[str] = []
 
+        def declare(step: PipelineStep) -> None:
+            """Append a node, or reuse the recorded one with the same deterministic id.
+
+            A resumed planner re-runs, and the whole pass graph is already in the
+            plan; appending it twice would duplicate every key. A node that failed
+            or was skipped is retried, since its parent was just republished.
+            """
+            existing = next((item for item in plan.steps if item.id == step.id), None)
+            if existing is None:
+                plan.steps.append(step)
+            elif existing.status in (StepStatus.FAILED, StepStatus.SKIPPED):
+                existing.status, existing.result = StepStatus.PENDING, None
+                existing.error, existing.outcome = None, None
+                existing.started_at = existing.completed_at = None
+
         # Declarations follow pass order: blockout, geometry, placements, detail, surface.
         # A blockout fixes proportions cheaply; detail refines only after its gates.
         blockout_id = f"{plan.session_id}_blockout"
-        plan.steps.append(PipelineStep(
+        declare(PipelineStep(
             id=blockout_id,
             name="Assembly Blockout",
             agent="generative",
@@ -2025,7 +2121,7 @@ class Orchestrator:
             # blockout's proportions and precedes any detail refinement.
             key = StepKey(Pass.BUILD_PRIMARY, part_id, "geometry" if geometry else "design")
             mesh_step_id = f"{plan.session_id}_part_{part_id}"
-            plan.steps.append(PipelineStep(
+            declare(PipelineStep(
                 id=mesh_step_id,
                 name=f"Part {'Geometry' if geometry else 'Design'}: {part_id}",
                 agent="generative",
@@ -2048,7 +2144,7 @@ class Orchestrator:
             source = f"{plan.session_id}_part_{design}"
             key = StepKey(Pass.BUILD_PRIMARY, instance_id, "placement", f"reuse:{design}")
             placement_id = f"{plan.session_id}_placement_{instance_id}"
-            plan.steps.append(PipelineStep(
+            declare(PipelineStep(
                 id=placement_id,
                 name=f"Placement Check: {instance_id}",
                 agent="generative",
@@ -2067,7 +2163,7 @@ class Orchestrator:
         if detail_parts:
             primary_id = f"{plan.session_id}_primary"
             extra["primary"] = primary_id
-            plan.steps.append(PipelineStep(
+            declare(PipelineStep(
                 id=primary_id, name="Primary Acceptance", agent="generative", function="assembly_primary",
                 params={"planner": planner.id}, depends_on=placement_steps, pass_name=Pass.BUILD_PRIMARY.value,
                 key=str(StepKey(Pass.BUILD_PRIMARY, "assembly", "accept")), executor=Executor.LLM.value,
@@ -2078,7 +2174,7 @@ class Orchestrator:
                 part_id = part["id"]
                 index = designs.index(part_id)
                 detail_id = f"{plan.session_id}_detail_{part_id}"
-                plan.steps.append(PipelineStep(
+                declare(PipelineStep(
                     id=detail_id, name=f"Detail Refinement: {part_id}", agent="generative",
                     function="assembly_part_detail",
                     params={"planner": planner.id, "part": part_id, **extra},
@@ -2093,7 +2189,7 @@ class Orchestrator:
             if "primary" not in extra:
                 primary_id = f"{plan.session_id}_primary"
                 extra["primary"] = primary_id
-                plan.steps.append(PipelineStep(
+                declare(PipelineStep(
                     id=primary_id, name="Primary Acceptance", agent="generative", function="assembly_primary",
                     params={"planner": planner.id}, depends_on=placement_steps,
                     pass_name=Pass.BUILD_PRIMARY.value,
@@ -2104,7 +2200,7 @@ class Orchestrator:
                 part_id = part["id"]
                 index = designs.index(part_id)
                 soft_id = f"{plan.session_id}_soft_{part_id}"
-                plan.steps.append(PipelineStep(
+                declare(PipelineStep(
                     id=soft_id, name=f"Soft Simulation: {part_id}", agent="generative",
                     function="assembly_part_soft",
                     params={"planner": planner.id, "part": part_id, "geometry": geometry_steps[index],
@@ -2120,7 +2216,7 @@ class Orchestrator:
             for part_id, mesh_step_id in zip(designs, geometry_steps, strict=True):
                 material_step_id = f"{plan.session_id}_material_{part_id}"
                 material_steps.append(material_step_id)
-                plan.steps.append(PipelineStep(
+                declare(PipelineStep(
                     id=material_step_id,
                     name=f"Part Material: {part_id}",
                     agent="generative",
@@ -2136,7 +2232,7 @@ class Orchestrator:
             dependencies = material_steps + placement_steps
             if plan.metadata.get("visual_review"):
                 review_id = f"{plan.session_id}_layout_review"
-                plan.steps.append(PipelineStep(
+                declare(PipelineStep(
                     id=review_id,
                     name="Assembly Visual Layout Review",
                     agent="generative",
@@ -2148,7 +2244,7 @@ class Orchestrator:
                     executor=Executor.VISION.value,
                 ))
                 dependencies = [review_id]
-            plan.steps.append(PipelineStep(
+            declare(PipelineStep(
                 id=f"{plan.session_id}_compose",
                 name="Assembly Composition",
                 agent="generative",
@@ -2162,6 +2258,7 @@ class Orchestrator:
 
     def _finish_plan(self, plan: ExecutionPlan, context: ExecutionContext) -> ExecutionContext:
         if plan.branch == PipelineBranch.ASSEMBLY:
+            context.variables.pop("_assembly_client", None)
             context.metadata["steps"] = [
                 {
                     "id": step.id, "name": step.name, "depends_on": step.depends_on,
@@ -2201,23 +2298,21 @@ class Orchestrator:
             step.error = f"Agent not found: {step.agent}"
             return
 
-        cache, identity = self._cache_identity(step, context)
-        if cache is not None and identity is not None:
-            hit = cache.lookup(identity)
-            if hit is not None:
+        try:
+            resolved_params = self._resolve_params(step.params, context)
+            if step.function == "assembly_decision" and step.executor == Executor.LLM.value:
+                request = decision_input(step.params, context)
+                resolved_params["input"] = request
+                context.metadata["decision_traces"][step.id] = {
+                    "attempts": 0, "validation_errors": [], "input_digest": digest_inputs(request),
+                }
+            cache, identity = self._cache_identity(step, context)
+            if cache is not None and identity is not None and (hit := cache.lookup(identity)) is not None:
                 step.result = _cache_payload(cache, hit)
-                # A hit must publish its key too, or every dependent node would
-                # see a missing dependency and miss in turn.
                 context.metadata.setdefault("cache_keys", {})[step.id] = identity.key
                 step.status = StepStatus.COMPLETED
                 step.outcome = Outcome.CACHED.value
-                step.completed_at = datetime.now()
-                logger.info("Step %s restored from cache", step.name)
                 return
-
-        try:
-            # Resolve parameter references from context
-            resolved_params = self._resolve_params(step.params, context)
             with observation(step.name, resolved_params) as span:
                 try:
                     step.result = await agent.execute(step.function, resolved_params, context)
@@ -2237,7 +2332,10 @@ class Orchestrator:
                     })
                     context.metadata.setdefault("cache_keys", {})[step.id] = identity.key
         except Exception as e:
-            if step.agent == "generative" and isinstance(e, (GenerativeError, LLMError)):
+            if isinstance(e, BudgetExceeded):
+                context.metadata["budget_exceeded"] = e.detail()
+                step.outcome = Outcome.BLOCKED.value
+            elif step.agent == "generative" and isinstance(e, (GenerativeError, LLMError)):
                 logger.info("Step %s refused: %s", step.name, e)
                 # A model refusal is a verdict, not a crash: keep it distinct.
                 step.outcome = Outcome.REFUSED.value

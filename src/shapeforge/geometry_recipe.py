@@ -1142,7 +1142,28 @@ def check_graph(operations: list[Feature] | list[Operation], output: str,
         ports = {}
         for slot, ref in node.inputs.items():
             if ref not in kinds:
-                raise ValueError(f"{node.id}.inputs.{slot}: unknown, forward or cyclic reference {ref!r}")
+                # Name the identifiers that are legal here. The bare "unknown
+                # reference" left the model guessing, so it retried the same class
+                # of link three times: a profile name for an extrude, a part ID for
+                # an array surface. Both are not nodes of this graph.
+                legal = ", ".join(sorted(kinds)) or "none yet"
+                hint = ""
+                spec_hint = REGISTRY.get(node.op)
+                if spec_hint is not None and slot in spec_hint.inputs:
+                    kind_hint = spec_hint.inputs[slot]
+                    if kind_hint == "profile":
+                        # A profile is often supplied as parameters instead of a
+                        # linked node, which is the mistake that costs attempts.
+                        hint = (
+                            f" {slot} must name an earlier node that produces a profile; "
+                            f"give the section as {node.op} parameters when it is not a node."
+                        )
+                    else:
+                        hint = f" {slot} must name an earlier node that produces {kind_hint}."
+                raise ValueError(
+                    f"{node.id}.inputs.{slot}: unknown, forward or cyclic reference {ref!r}. "
+                    f"IDs defined before this node: {legal}.{hint}"
+                )
             uses[ref] += 1
             if uses[ref] > MAX_FANOUT:
                 raise ValueError(f"{node.id}.inputs.{slot}: fan-out exceeds {MAX_FANOUT} for {ref}")

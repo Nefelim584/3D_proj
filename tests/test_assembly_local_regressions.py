@@ -7,12 +7,13 @@ from pathlib import Path
 import pytest
 
 from shapeforge.assembly import AssemblyDraft, AssemblyPlan
-from shapeforge.assembly_agent import generate_assembly_part, plan_assembly
+from shapeforge.assembly_agent import generate_assembly_part
 from shapeforge.assembly_export import build_scene_document, parse_scene_document
 from shapeforge.assembly_inputs import read_requirements
 from shapeforge.assembly_quality import evaluate_requirements
 from shapeforge.composition import compose
 from shapeforge.llm_clients import LLMClient
+from tests.planning_replies import planning_reply, run_planning
 
 
 class Replies(LLMClient):
@@ -86,6 +87,44 @@ def test_correct_section_does_not_remap_wrong_design_id():
     assert "'handle' has no placed instances" in failures[0]["detail"]
 
 
+class PlanningReplies(LLMClient):
+    def __init__(self, draft, corrected=None):
+        self.draft = draft
+        self.corrected = corrected
+
+    async def chat_with_functions(self, messages, functions, function_call="auto"):
+        if "repair" in json.loads(messages[1]["content"]):
+            self.draft = self.corrected
+        return {"choices": [{"message": {"content": json.dumps(planning_reply(self.draft, messages))}}]}
+
+
+def test_planner_recognizes_both_vertical_leg_ends_without_turning_the_legs_sideways():
+    draft = {
+        "name": "frame", "size_m": [1.56, .05, .49], "root": "frame_top_bar",
+        "parts": [_part("top_bar", [1.56, .04, .04]), _part("leg", [.05, .05, .45])],
+        "instances": [{"id": "frame_top_bar", "part": "top_bar"},
+                      {"id": "frame_left_leg", "part": "leg"}, {"id": "frame_right_leg", "part": "leg"}],
+        "joints": [
+            {"a": {"instance": "frame_top_bar", "normal": "-z", "uv": [x, .5]},
+             "b": {"instance": leg, "normal": "+z", "uv": [.5, .5]}}
+            for leg, x in (("frame_left_leg", .1), ("frame_right_leg", .9))
+        ],
+        "axis_relations": [
+            {"first": first, "second": second, "relation": "perpendicular",
+             "first_contact": "side", "second_contact": "side"}
+            for first, second in (("frame_top_bar", "frame_left_leg"), ("frame_right_leg", "frame_top_bar"))
+        ],
+    }
+    result = run_planning(PlanningReplies(draft), "Две вертикальные ножки под перекладиной")
+    trace = result.metadata["assembly_planning"]
+    plan = result.get_artifact(f"{result.session_id}_planner")["assembly_plan"]
+    assert plan["parts"][1]["size_m"] == [.05, .05, .45]
+    assert trace["axis_constraints"] == [
+        {**draft["axis_relations"][0], "second_contact": "end"},
+        {**draft["axis_relations"][1], "first_contact": "end"},
+    ]
+
+
 def test_contradictory_contact_intent_can_be_corrected_without_locking_wrong_axis():
     pair = {"first": "stem", "second": "bar", "relation": "parallel", "first_contact": "end", "second_contact": "side"}
     draft = {
@@ -97,9 +136,9 @@ def test_contradictory_contact_intent_can_be_corrected_without_locking_wrong_axi
     }
     fixed = {**draft, "axis_relations": [{**pair, "relation": "perpendicular"}],
              "parts": [_part("bar", [.15, .08, .12]), draft["parts"][1]]}
-    client = Replies(draft, fixed)
-    trace = {}
-    plan = AssemblyPlan.model_validate(asyncio.run(plan_assembly(client, "A T-shaped joint", trace)))
+    result = run_planning(PlanningReplies(draft, fixed), "A T-shaped joint")
+    trace = result.metadata["assembly_planning"]
+    plan = AssemblyPlan.model_validate(result.get_artifact(f"{result.session_id}_planner")["assembly_plan"])
     assert "requires relation=perpendicular" in trace["validation_errors"][0]
     assert trace["axis_constraints"] == fixed["axis_relations"]
     assert plan.parts[0].size_m[0] > plan.parts[0].size_m[2]
