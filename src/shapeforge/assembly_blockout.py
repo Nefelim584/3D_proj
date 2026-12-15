@@ -28,6 +28,10 @@ from .assembly import AssemblyPlan, Identifier, Size3
 from .assembly_design import DesignPlan
 from .composition import draft_poses
 
+#: Cosine margin for "the same line" (dot ±1) and "a right angle" (dot 0). A
+#: degree of slack keeps real solver arithmetic from failing an exact claim.
+ACOS_TOLERANCE = 0.02
+
 __all__ = [
     "Blockout",
     "relation_checks",
@@ -597,8 +601,13 @@ def relation_checks(
             ))
             continue
         if kind in ("parallel", "perpendicular", "aligned_with", "mirrored_about"):
-            # Axis relations are already proved against every admissible roll by
-            # the axis solver; here only the claim's identity is checked.
+            # A claim about axes is checked on the full posed vectors: parallel is
+            # collinear, perpendicular is a right angle, aligned also needs one
+            # common line, and a mirror needs the plane it reflects across.
+            failed = _axis_relation(kind, a, b, proxies[a], poses[a], proxies[b], poses[b],
+                                    relation.get("plane"))
+            if failed:
+                found.append(_relation_failure(kind, a, b, failed, movable=swing))
             continue
         if kind == "inside":
             # ``inside(a, b)`` is "a lies inside b": the second argument is the host.
@@ -656,6 +665,135 @@ def relation_checks(
                 movable=swing,
             ))
     return found
+
+
+def _axis_vector(pose: Pose, spec: ProxySpec) -> tuple[float, float, float]:
+    """The design's own ``axis`` rotated into world space, as a unit vector.
+
+    A full vector, not its dominant component: a piece posed at 45 degrees must
+    keep that angle, or two diagonals would read as "different axes" and pass
+    ``perpendicular``, and an anti-parallel pair would fail ``parallel``.
+    """
+    local = "xyz".index(spec.axis[1])
+    sign = 1.0 if spec.axis[0] == "+" else -1.0
+    vector = tuple(pose.matrix[row][local] * sign for row in range(3))
+    length = math.sqrt(sum(component * component for component in vector)) or 1.0
+    return vector[0] / length, vector[1] / length, vector[2] / length
+
+
+def _dot(left: tuple[float, float, float], right: tuple[float, float, float]) -> float:
+    return sum(a * b for a, b in zip(left, right))
+
+
+def _format_axis(vector: tuple[float, float, float]) -> str:
+    return "(" + ", ".join(f"{component:+.3f}" for component in vector) + ")"
+
+
+def _aligned_centres(subject: Pose, reference: Pose, axis: tuple[float, float, float]) -> bool:
+    """Whether the centres lie on one line along ``axis``.
+
+    ``aligned_with`` is a statement about a shared line, not only shared
+    direction: two upright posts side by side share a direction but are not
+    aligned with each other.
+    """
+    offset = (subject.center[0] - reference.center[0],
+              subject.center[1] - reference.center[1],
+              subject.center[2] - reference.center[2])
+    distance = math.sqrt(sum(component * component for component in offset))
+    if distance < 1e-6:
+        return True
+    # The part of the offset across the axis is what breaks alignment.
+    length = _dot(offset, axis)
+    across = tuple(offset[index] - length * axis[index] for index in range(3))
+    return math.sqrt(sum(component * component for component in across)) <= 1e-4 * max(1.0, distance)
+
+
+def _axis_relation(
+    kind: str, a: str, b: str,
+    subject: ProxySpec, subject_pose: Pose, reference: ProxySpec, reference_pose: Pose,
+    plane: str | None = None,
+) -> str | None:
+    """Check a claimed axis relation on the full direction vector.
+
+    ``parallel`` and ``mirrored_about`` accept an anti-parallel pair (a mirror
+    reflects the axis), ``aligned_with`` additionally needs one common line, and
+    ``perpendicular`` needs a right angle, not merely two different letters.
+    """
+    left = _axis_vector(subject_pose, subject)
+    right = _axis_vector(reference_pose, reference)
+    dot = _dot(left, right)
+    angle = math.degrees(math.acos(max(-1.0, min(1.0, abs(dot)))))
+    if kind == "perpendicular":
+        if abs(dot) > ACOS_TOLERANCE:
+            return (f"{a} {_format_axis(left)} and {b} {_format_axis(right)} meet at "
+                    f"{angle:.1f}°, not 90°")
+        return None
+    if abs(abs(dot) - 1.0) > ACOS_TOLERANCE:
+        return (f"{a} {_format_axis(left)} and {b} {_format_axis(right)} diverge by "
+                f"{angle:.1f}°, so neither parallels the other")
+    if kind == "parallel":
+        return None
+    if kind == "aligned_with":
+        if not _aligned_centres(subject_pose, reference_pose, left):
+            return f"{a} parallels {b} but its centre is off the common line"
+        return None
+    # ``mirrored_about``: b must be the reflection of a across the midplane whose
+    # normal is the stated axis. Reflecting across a plane parallel to a piece's
+    # own axis leaves that axis unchanged, so requiring an opposite direction here
+    # would reject the commonest symmetric pair.
+    if plane is None:
+        return "mirrored_about needs the mirror plane to be checked"
+    return _mirror_failure(a, b, subject_pose, reference_pose, left, right, plane,
+                           subject.size_m, reference.size_m)
+
+
+
+
+def _mirror_failure(
+    a: str, b: str, subject: Pose, reference: Pose,
+    subject_axis: tuple[float, float, float], reference_axis: tuple[float, float, float], plane: str,
+    subject_size: tuple[float, float, float], reference_size: tuple[float, float, float],
+) -> str | None:
+    """Check that ``b`` is ``a`` reflected across a plane normal to ``plane``.
+
+    A reflection keeps the two pieces equidistant from one midplane, so their
+    centres must agree on every axis parallel to that plane and their extents must
+    match. Only the mirrored axis flips, which is why the direction test alone —
+    which cannot see a leg standing under its seat — is not enough.
+    """
+    index = "xyz".index(plane[1])
+
+    def close(left: tuple[float, float, float], right: tuple[float, float, float]) -> bool:
+        return all(abs(x - y) <= 1e-4 for x, y in zip(left, right))
+
+    reflected_axis = _reflect_vector(subject_axis, index)
+    if not close(reflected_axis, reference_axis):
+        return (f"reflecting {a} across {plane} gives {_format_axis(reflected_axis)}, "
+                f"but {b} points {_format_axis(reference_axis)}")
+    # A mirror image is congruent: the same extents, reflected.
+    if not all(abs(left - right) <= 1e-4 for left, right in zip(subject_size, reference_size)):
+        return (f"{a} measures {_format_axis(subject_size)} and {b} {_format_axis(reference_size)}; "
+                f"a reflection is congruent to its original")
+    # Across the plane the offset is exactly reversed, so the mirrored coordinate
+    # of one centre must land on the other's. Along the plane both must match,
+    # which is what rules out a leg standing under a seat as a "mirror pair".
+    for axis in range(3):
+        if axis == index:
+            continue
+        if abs(subject.center[axis] - reference.center[axis]) > 1e-4:
+            return (f"{a} and {b} differ by {abs(subject.center[axis] - reference.center[axis]):.4f} m "
+                    f"along {'xyz'[axis]}, which a mirror parallel to {plane} would preserve")
+    # The mirrored axis is where the two are expected to differ; equal centres
+    # mean one piece, not a reflected pair.
+    if abs(subject.center[index] - reference.center[index]) <= 1e-4:
+        return f"{a} and {b} share a centre, so neither is a reflection of the other"
+    return None
+
+
+def _reflect_vector(vector: tuple[float, float, float], index: int) -> tuple[float, float, float]:
+    values = list(vector)
+    values[index] = -values[index]
+    return values[0], values[1], values[2]
 
 
 def _relation_failure(

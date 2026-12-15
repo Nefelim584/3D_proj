@@ -377,10 +377,11 @@ def test_interrupt_then_resume_matches_an_uninterrupted_run(tmp_path: Path, monk
     resumed_root = tmp_path / "resumed"
     interrupted_calls, _ = run(resumed_root, crash_after=continuous_calls.index("material:base"))
     assert len(interrupted_calls) <= len(continuous_calls)
-    # Planning decisions and two geometry nodes committed their manifests before the crash.
+    # Every finished node has its manifest, including decisions the engine derived
+    # without asking a model (a group whose leaves are already sized).
     index = json.loads((resumed_root / "index.json").read_text())
     committed = [r for r in index["records"].values() if r["state"] == "complete"]
-    assert len(committed) == len(interrupted_calls)
+    assert len(committed) >= len(interrupted_calls)
 
     resume_calls, resumed = run(resumed_root)
 

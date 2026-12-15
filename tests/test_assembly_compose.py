@@ -384,6 +384,29 @@ def test_replan_retains_brief_without_receiving_the_private_grading_rules(tmp_pa
     assert report["verdicts"]["visual"] == "unverified"
 
 
+def test_a_plan_outside_its_own_envelope_stops_before_any_material(tmp_path: Path, monkeypatch) -> None:
+    """P0 acceptance: a metre-class overflow is caught before finish work."""
+    monkeypatch.chdir(tmp_path)
+    # The stand declares 0.15 m but its post reaches 0.9 m: the poses cannot fit.
+    draft = {
+        "name": "stand", "size_m": [0.3, 0.3, 0.15], "root": "deck",
+        "parts": [
+            {"id": "deck", "purpose": "flat deck", "size_m": [0.3, 0.3, 0.05], "up": "+z", "front": "-y"},
+            {"id": "post", "purpose": "support post", "size_m": [0.05, 0.05, 0.9], "up": "+z", "front": "-y"},
+        ],
+        "instances": [{"id": "deck", "part": "deck"}, {"id": "post", "part": "post"}],
+        "joints": [{"a": {"instance": "deck", "uv": [0.5, 0.5], "normal": "+z"},
+                    "b": {"instance": "post", "uv": [0.5, 0.5], "normal": "-z"}}],
+    }
+    model = ComposeModel(draft=draft)
+    result = _run(model)
+    assert result.metadata["failed_step"] == "Assembly Blockout"
+    assert "beyond the planned" in result.metadata["error"]
+    # No finish or composition work was ever requested: the refusal came first.
+    assert not [call for call in model.calls if call.startswith(("material:", "composition"))]
+    assert not [key for key in result.artifacts if "material" in key or "geometry" in key]
+
+
 def test_persistent_collisions_stop_when_local_decisions_do_not_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -420,9 +443,11 @@ def test_visual_review_and_composition_share_the_five_replan_budget(tmp_path, mo
     model = MixedModel("mixed")
     result = asyncio.run(Orchestrator(llm_client=model).run(
         "Low plaque", branch=PipelineBranch.ASSEMBLY,
-        context={"assembly_stage": "compose", "visual_review": True, "quality_profile": "standard"},
+        context={"assembly_stage": "compose", "visual_review": True, "quality_profile": "high"},
     ))
     repair = result.metadata["assembly_repair"]
+    # The replan budget, not the model-call ceiling, must exhaust here: each round
+    # re-asks only what changed, and the high profile leaves headroom for six.
     assert repair["replans"] == repair["max_replans"] == 5
     assert [(item["route"]["source"], item["route"]["action"]) for item in repair["rounds"]] == [
         ("visual_review", "replan"),

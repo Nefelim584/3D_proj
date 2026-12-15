@@ -7,12 +7,17 @@ import pytest
 from shapeforge.assembly import AssemblyPlan
 from shapeforge.assembly_blockout import (
     BlockoutConflict,
+    Pose,
     ProxySpec,
+    _axis_relation,
+    _proxy_for,
     build_blockout,
     diagnostic_svg,
     footprint_fit,
     orientation_chain,
+    relation_checks,
 )
+from shapeforge.composition import draft_poses
 
 
 def plan(payload: dict) -> AssemblyPlan:
@@ -36,6 +41,122 @@ def stool(**overrides: object) -> AssemblyPlan:
     }
     payload.update(overrides)
     return plan(payload)
+
+
+def test_parallel_perpendicular_and_mirrored_are_proved_on_the_poses() -> None:
+    """FIX-07: an axis claim is checked, not skipped because the solver ran."""
+    scene = stool()
+    # Seat and leg both stand upright and the leg rises along the seat's centre, so
+    # their directions are collinear and their centres share a line.
+    assert relation_checks(scene, [{"kind": "aligned_with", "a": "leg_1", "b": "seat"}]) == []
+    assert relation_checks(scene, [{"kind": "parallel", "a": "leg_1", "b": "seat"}]) == []
+    assert relation_checks(scene, [{"kind": "perpendicular", "a": "leg_1", "b": "seat"}]), (
+        "two upright pieces are not perpendicular"
+    )
+    # A leg standing under a seat is stacked, not reflected: the centres differ along
+    # Z, which a mirror parallel to X would preserve. This must not pass.
+    assert relation_checks(scene, [{"kind": "mirrored_about", "a": "leg_1", "b": "seat", "plane": "+x"}])
+    # A mirror without a plane cannot be checked, so it is refused, not assumed.
+    assert relation_checks(scene, [{"kind": "mirrored_about", "a": "leg_1", "b": "seat"}])
+    # Meeting a base on its side turns the arm onto the X axis, so the claim it is
+    # perpendicular to the upright base holds and the claim it is parallel is false.
+    arm = plan({
+        "name": "bar", "size_m": [0.4, 0.4, 0.4], "root": "base",
+        "parts": [
+            {"id": "base", "purpose": "base", "size_m": [0.3, 0.3, 0.06], "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [1.0, 0.5, 0.5], "normal": "+x"}]},
+            {"id": "arm", "purpose": "arm", "size_m": [0.06, 0.06, 0.3], "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+        ],
+        "instances": [{"id": "base", "part": "base"}, {"id": "arm", "part": "arm"}],
+        "joints": [{"parent": {"instance": "base", "anchor": "a"},
+                    "child": {"instance": "arm", "anchor": "a"}}],
+    })
+    assert relation_checks(arm, [{"kind": "perpendicular", "a": "arm", "b": "base"}]) == []
+    # aligned_with accepts either direction on the same axis, so the X arm and the
+    # Z base are not aligned; parallel is false for the same reason.
+    assert relation_checks(arm, [{"kind": "aligned_with", "a": "arm", "b": "base"}])
+    failure = relation_checks(arm, [{"kind": "parallel", "a": "arm", "b": "base"}])[0]
+    # The reported failure names both directions, so a repair has a local fact.
+    assert "diverge by" in failure.detail
+
+
+def test_a_real_mirror_pair_is_two_congruent_copies_across_one_plane() -> None:
+    """FIX-07: mirrored_about means a reflection, checked on position and size."""
+    pair = plan({
+        "name": "pair", "size_m": [0.4, 0.2, 0.3], "root": "base",
+        "parts": [
+            {"id": "base", "purpose": "base", "size_m": [0.4, 0.2, 0.04], "up": "+z", "front": "+y",
+             "anchors": [{"id": "l", "position": [0.1, 0.5, 1.0], "normal": "+z"},
+                         {"id": "r", "position": [0.9, 0.5, 1.0], "normal": "+z"}]},
+            {"id": "post", "purpose": "post", "size_m": [0.04, 0.04, 0.2], "up": "+z", "front": "+y",
+             "anchors": [{"id": "b", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+        ],
+        "instances": [{"id": "base", "part": "base"},
+                      {"id": "left", "part": "post"}, {"id": "right", "part": "post"}],
+        "joints": [{"parent": {"instance": "base", "anchor": "l"}, "child": {"instance": "left", "anchor": "b"}},
+                   {"parent": {"instance": "base", "anchor": "r"}, "child": {"instance": "right", "anchor": "b"}}],
+    })
+    # Two equal copies either side of the X midplane are a mirror pair.
+    assert relation_checks(pair, [{"kind": "mirrored_about", "a": "right", "b": "left", "plane": "+x"}]) == []
+    # Mirroring about Z would need them stacked in Z, which they are not.
+    found = relation_checks(pair, [{"kind": "mirrored_about", "a": "right", "b": "left", "plane": "+z"}])
+    assert found and "reflecting" in found[0].detail
+    # Two copies of different designs are not a reflection: the sizes differ, and a
+    # mirror image is congruent to its original.
+    payload = pair.model_dump(mode="json")
+    payload["parts"].append({"id": "wide", "purpose": "wide post", "size_m": [0.12, 0.04, 0.2],
+                             "up": "+z", "front": "+y",
+                             "anchors": [{"id": "b", "position": [0.5, 0.5, 0.0], "normal": "-z"}]})
+    payload["instances"][2]["part"] = "wide"
+    unequal = plan(payload)
+    found = relation_checks(unequal, [{"kind": "mirrored_about", "a": "right", "b": "left", "plane": "+x"}])
+    assert found and "congruent" in found[0].detail
+
+
+def test_an_alignment_needs_one_common_line_and_a_real_right_angle() -> None:
+    """FIX-07 negatives: shared direction is not alignment, two letters are not 90°."""
+    # A second upright stands beside the first: same direction, different line.
+    payload = stool().model_dump(mode="json")
+    payload["parts"].append({"id": "leg2", "purpose": "second leg", "size_m": [0.04, 0.04, 0.4],
+                             "up": "+z", "front": "+y",
+                             "anchors": [{"id": "a", "position": [0.5, 0.5, 1.0], "normal": "+z"}]})
+    payload["instances"].append({"id": "leg_2", "part": "leg2"})
+    # The seat's anchor sits at x=0.5, so this leg is a quarter width away.
+    payload["joints"].append({"parent": {"instance": "seat", "anchor": "a"},
+                              "child": {"instance": "leg_2", "anchor": "a"}})
+    payload["parts"][0]["anchors"].append({"id": "b", "position": [0.15, 0.5, 1.0], "normal": "+z"})
+    payload["joints"][-1]["parent"]["anchor"] = "b"
+    aside = plan(payload)
+    found = relation_checks(aside, [{"kind": "aligned_with", "a": "leg_2", "b": "leg_1"}])
+    assert found, "parallel uprights beside each other are not aligned with one another"
+    assert "common line" in found[0].detail
+    # Parallel is still true for them: alignment is the stricter claim.
+    assert relation_checks(aside, [{"kind": "parallel", "a": "leg_2", "b": "leg_1"}]) == []
+    # Two pieces at 45 degrees to the axes are neither parallel nor perpendicular.
+    diagonal = plan({
+        "name": "brace", "size_m": [0.4, 0.4, 0.4], "root": "post",
+        "parts": [
+            {"id": "post", "purpose": "post", "size_m": [0.05, 0.05, 0.3], "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+            {"id": "brace", "purpose": "diagonal brace", "size_m": [0.05, 0.05, 0.3], "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+        ],
+        "instances": [{"id": "post", "part": "post"}, {"id": "brace", "part": "brace"}],
+        "joints": [{"parent": {"instance": "post", "anchor": "a"},
+                    "child": {"instance": "brace", "anchor": "a"}}],
+    })
+    tilted = {key: Pose(key, pose.center, (
+        (pose.matrix[0][0], pose.matrix[0][1], pose.matrix[0][2]),
+        (0.7071068, 0.0, -0.7071068),
+        (0.7071068, 0.0, 0.7071068),
+    )) for key, pose in draft_poses(diagonal).items()}
+    # A 45° direction is not "another axis": it must fail perpendicular too.
+    proxies = {instance.id: _proxy_for(diagonal, None, instance.part, instance.part)
+               for instance in diagonal.instances}
+    failure = _axis_relation("perpendicular", "brace", "post", proxies["brace"], tilted["brace"],
+                             proxies["post"], tilted["post"])
+    assert failure and "not 90" in failure
 
 
 def test_two_copies_in_one_place_are_proven_not_possible() -> None:
@@ -279,8 +400,9 @@ def test_containment_is_measured_on_posed_volumes() -> None:
                           guest, Pose("bead", (0.0, 0.0, 0.11), diagonal))
     from shapeforge.assembly_planning import _Relation
 
-    with pytest.raises(Exception, match="needs the minimum supported overlap"):
-        _Relation(kind="inside", a="bead", b="tube")
+    # Containment needs no witness share: it is measured on the volumes, and
+    # demanding an overlap here would refuse a truthful inside(a, b) answer.
+    assert _Relation(kind="inside", a="bead", b="tube").kind == "inside"
 
 
 def test_a_part_inside_a_declared_opening_is_not_a_proven_collision() -> None:

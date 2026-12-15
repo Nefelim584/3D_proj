@@ -55,12 +55,41 @@ class Decisions(LLMClient):
             return {"choices": [{"message": {"content": json.dumps({"relations": [
                 {"kind": "aligned_with", "a": first["instance"], "b": second["instance"]},
             ]})}}]}
+        if messages[0]["content"].startswith("A1 interface:"):
+            # A free touch on the face that looks toward the other piece, sized to
+            # fit that face of this design.
+            request = json.loads(messages[1]["content"])
+            # The root plate meets the uprights from below; every other design sits
+            # on top, so its lower face is the one that touches.
+            normal = "-z" if request["design"]["id"] == "plate" else "+z"
+            size = request["design"]["size_m"]
+            face = [size[index] for index in range(3) if "xyz"[index] != normal[1]]
+            return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                {"node": other["id"], "kind": "free_contact", "normal": normal,
+                 "area_m2": min(0.01, round(face[0] * face[1], 6))}
+                for other in request["neighbours"]
+            ]})}}]}
+        if messages[0]["content"].startswith("A1 proportions:"):
+            # A group's extent is divided among its direct children; a root leaf that
+            # is not the whole object gets a share of the envelope.
+            request = json.loads(messages[1]["content"])
+            # One child fills the parent; several children divide each parent axis
+            # evenly. The test then checks derived metres, not scripted numbers.
+            names = [child["name"] for child in request["children"] if child["name"] not in request["fixed"]]
+            share = [1 / len(request["children"])] * 3 if len(request["children"]) > 1 else [1.0] * 3
+            return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                {"name": name, "share": share} for name in names
+            ]})}}]}
         if messages[0]["content"].startswith("A1 contact:"):
             # The two pieces meet on the plane between them, each facing the other.
             return {"choices": [{"message": {"content": json.dumps({
                 "a": {"normal": "-z", "uv": [.5, .5]}, "b": {"normal": "+z", "uv": [.5, .5]},
             })}}]}
         return {"choices": [{"message": {"content": json.dumps(next(self.answers))}}]}
+
+
+def _plan(result):
+    return result.get_artifact(f"{result.session_id}_planner")["assembly_plan"]
 
 
 def _run(tmp_path, model):
@@ -88,9 +117,29 @@ def test_scoped_children_replay_and_repeated_design(tmp_path):
               if messages[0]["content"].startswith(("A1 dimensions", "A1 contact", "A1 details", "A1 soft"))]
     assert scoped and all(_SENTINEL not in text for text in scoped)
     assert all([m["role"] for m in messages] == ["system", "user"] for messages, _ in provider.calls)
-    assert [r["design"]["id"] for r in requests if "design" in r] == ["frame_post", "plate"]
+    # A leaf sized by its group's shares is not asked at all: its size comes from
+    # the parent's extent, so no sizing question carries the envelope for it. Every
+    # design here is derived, which is the point of FIX-05.
+    sized = [r["design"]["id"] for r in requests if "envelope_m" in r]
+    assert sized == [], f"an independently sized leaf would be {sized}"
+    sizes = {part["id"]: part["size_m"] for part in _plan(result)["parts"]}
+    # Metres, not shares: every leaf has a size, and no share exceeds its parent.
+    assert set(sizes) == {"frame_post", "plate"}
+    assert all(all(0 < value <= limit + 1e-9 for value, limit in zip(size, _SIZE["size_m"]))
+               for size in sizes.values())
+    # Parent before its leaves: the root is divided first, then the nested group,
+    # and a leaf is only asked once its group's extent exists.
+    assert [request["group"]["id"] for request in requests if "group" in request] == ["root", "frame"]
     plan = result.get_artifact(f"{result.session_id}_planner")["assembly_plan"]
     assert [item["part"] for item in plan["instances"]] == ["frame_post", "frame_post", "plate"]
+    # The post is the frame's only child, so it takes the group's whole extent, and
+    # the plate takes its own share of the envelope. Both are derived, not asked.
+    assert {part["id"]: part["size_m"] for part in plan["parts"]} == {
+        "frame_post": [.5, .1, .5], "plate": [.5, .1, .5],
+    }
+    assert "frame_post" not in {
+        part["id"] for part in plan["parts"] if part["id"] in result.metadata["decision_traces"]
+    }
     assert "surface" not in plan["parts"][0] and plan["parts"][1]["surface"]["description"] == _SENTINEL
     report = _build_assembly_report("stand", result, tmp_path, stage="compose")
     assert _SENTINEL not in json.dumps(report["nodes"])
@@ -148,6 +197,186 @@ def test_a_persistent_refusal_fails_without_a_third_request(tmp_path):
     assert sum("A1 construction" in messages[0]["content"] for messages, _ in provider.calls) == 2
     # The first refusal never reaches a third request or another node.
     assert sum("A1 check_construction" in messages[0]["content"] for messages, _ in provider.calls) == 0
+
+
+@pytest.mark.parametrize("width", [.2, .4])
+def test_the_parent_extent_scales_a_shared_child(tmp_path, width):
+    """FIX-05: a child's share of its parent is restated in metres by the engine."""
+    provider = Decisions(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, {"size_m": [width, .2, .9]}, _LINKS,
+                         {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9))
+    result = _run(tmp_path, provider)
+    sizes = {part["id"]: part["size_m"] for part in _plan(result)["parts"]}
+    # The plate is half the parent's width on the root share, and its depth is its own.
+    assert sizes["plate"][0] == round(width * .5, 6)
+    assert sizes["plate"][1] == .1
+
+
+def test_the_relation_prompt_uses_the_direction_the_engine_checks():
+    """The model's contract is the engine's contract: a subject-first relation.
+
+    The prompt once called ``a`` the carrier while ``relation_checks`` read it as
+    the subject, so a correct answer would have been rejected. Pin the wording.
+    """
+    from shapeforge.assembly_planning import _DECISIONS
+
+    question = _DECISIONS["relations"].question
+    assert "a is the subject" in question
+    assert "supported_by(a, b) means a rests on b" in question
+    assert "inside(a, b) means a lies inside b" in question
+    assert "carrier instance" not in question
+
+
+def test_a_stated_thickness_survives_a_wider_parent_while_a_share_follows(tmp_path):
+    """FIX-05: an explicit size is fixed; only the axes with no stated value follow."""
+    from shapeforge.assembly_planning import _derived, _id
+    from shapeforge.types import ExecutionContext, PipelineBranch
+
+    context = ExecutionContext(session_id="stated", user_prompt="slab", branch=PipelineBranch.ASSEMBLY)
+    context.artifacts[_id("stated", "intent")] = {
+        "object": "slab",
+        "requirements": [{"id": "r1", "target": "slab", "dimensions": [0.6, 0.4, 0.05]}],
+    }
+    context.artifacts[_id("stated", "inventory")] = {
+        "designs": [{"id": "slab", "role": "slab", "count": 1, "group": ""}],
+        "instances": [{"id": "slab", "part": "slab"}],
+        "groups": [{"id": "", "parent": "", "role": ""}],
+    }
+    context.artifacts[_id("stated", "children", "root")] = {
+        "children": [{"name": "slab", "role": "slab", "kind": "part", "count": 1}]
+    }
+    context.artifacts[_id("stated", "envelope")] = {"size_m": [0.6, 0.4, 0.2]}
+    # The model may answer a share, but a stated size is not its to choose.
+    context.artifacts[_id("stated", "proportions", "root")] = {
+        "proportions": [{"name": "slab", "share": [0.5, 0.5, 0.5]}]
+    }
+    assert _derived(context)["slab"] == [0.6, 0.4, 0.05]
+    # Widening the object must not rescale the stated slab.
+    context.artifacts[_id("stated", "envelope")] = {"size_m": [1.2, 0.8, 0.4]}
+    assert _derived(context)["slab"] == [0.6, 0.4, 0.05]
+    # With no stated size the share governs, so the same widening does move it.
+    context.artifacts[_id("stated", "intent")] = {"object": "slab", "requirements": [{"id": "r1", "target": "slab"}]}
+    assert _derived(context)["slab"] == [0.6, 0.4, 0.2]
+
+
+def test_a_nested_group_re_derives_from_artifacts_alone(tmp_path):
+    """FIX-05: resume/replan derives metres from accepted artifacts, not live state.
+
+    A repaired round starts from a context whose only content is accepted results,
+    so the derivation must be a function of those artifacts: the envelope, each
+    group's shares and the component tree. Nothing here is a fresh second run.
+    """
+    from shapeforge.assembly_planning import _derived, _id
+    from shapeforge.types import ExecutionContext, PipelineBranch
+
+    context = ExecutionContext(session_id="resume", user_prompt="stand", branch=PipelineBranch.ASSEMBLY)
+    context.artifacts[_id("resume", "inventory")] = {
+        "designs": [{"id": "frame_post", "role": "post", "count": 2, "group": "frame"}],
+        "instances": [{"id": "frame_post", "part": "frame_post"}],
+        "groups": [{"id": "", "parent": "", "role": ""}, {"id": "frame", "parent": "", "role": "frame"}],
+    }
+    context.artifacts[_id("resume", "envelope")] = {"size_m": [2.0, .2, 2.0]}
+    context.artifacts[_id("resume", "children", "root")] = {
+        "children": [{"name": "frame", "role": "frame", "kind": "group", "count": 1}]
+    }
+    context.artifacts[_id("resume", "children", "frame")] = {
+        "children": [{"name": "post", "role": "post", "kind": "part", "count": 2}]
+    }
+    context.artifacts[_id("resume", "proportions", "root")] = {
+        "proportions": [{"name": "frame", "share": [.5, .5, .5]}]
+    }
+    context.artifacts[_id("resume", "proportions", "frame")] = {
+        "proportions": [{"name": "post", "share": [1.0, .5, 1.0]}]
+    }
+    derived = _derived(context)
+    # The group takes half the envelope; its post takes the whole of the group, and
+    # half of its depth. A doubled envelope moves the leaf only through this chain.
+    assert derived["frame"] == [1.0, .1, 1.0]
+    assert derived["frame_post"] == [1.0, .05, 1.0]
+    # Widening the accepted envelope re-derives both levels with no live state.
+    context.artifacts[_id("resume", "envelope")] = {"size_m": [4.0, .2, 4.0]}
+    widened = _derived(context)
+    assert widened["frame"] == [2.0, .1, 2.0]
+    assert widened["frame_post"] == [2.0, .05, 2.0]
+    # A group with no accepted shares contributes nothing rather than guessing.
+    context.artifacts.pop(_id("resume", "proportions", "frame"))
+    partial = _derived(context)
+    assert "frame_post" not in partial and partial["frame"] == [2.0, .1, 2.0]
+
+
+def test_a_share_that_cannot_fit_is_rejected_before_any_mesh(tmp_path):
+    """FIX-05: an impossible proportion is a sizing failure, not a broken mesh."""
+    class Greedy(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 proportions:"):
+                request = json.loads(messages[1]["content"])
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": child["name"], "share": [2.0, 2.0, 2.0]} for child in request["children"]
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format)
+
+    result = _run(tmp_path, Greedy(dict(_REPLY_INTENT, conflicts=[]), _DESCRIPTION, _ROOT, _GROUP,
+                                   _SIZE, _LINKS))
+    assert result.metadata["failed_step"].startswith("A1 proportions:")
+    assert not any("geometry" in key for key in result.artifacts)
+
+
+def test_an_interface_keeps_the_design_size_and_its_kind(tmp_path):
+    """FIX-06: a face is chosen locally, and bearing is not a fastening."""
+    provider = Decisions(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+                         {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9))
+    result = _run(tmp_path, provider)
+    # The accepted faces live in the run record, so a resume rebuilds them.
+    interfaces = result.metadata["interfaces"]
+    # A design's interfaces are a list: one neighbour may be met on more than one face.
+    plate = {item["node"]: item["normal"] for item in interfaces["plate"]}
+    post = {item["node"]: item["normal"] for item in interfaces["frame_post"]}
+    assert plate["frame_post"] == "-z" and post["plate"] == "+z"
+    sizes = {part["id"]: part["size_m"] for part in _plan(result)["parts"]}
+    assert sizes["plate"] == [.5, .1, .5]
+    # The face choice never touches a dimension.
+    assert all(item["kind"] == "free_contact" for faces in interfaces.values() for item in faces)
+
+
+def test_a_face_is_allowed_only_for_the_neighbour_it_was_decided_with(tmp_path):
+    """FIX-06: the union of a design's faces is not its permission set."""
+    class OneSided(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 interface:"):
+                request = json.loads(messages[1]["content"])
+                # Only the first neighbour gets a face: the second joint then has
+                # nothing lawful, and borrowing the first face must not pass.
+                size = request["design"]["size_m"]
+                first = request["neighbours"][0]["id"]
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": first, "kind": "free_contact", "normal": "+z",
+                     "area_m2": round(size[0] * size[1], 6)}
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format)
+
+    result = _run(tmp_path, OneSided(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+                                     {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]},
+                                     _contact(.1), _contact(.9)))
+    # Either the second neighbour has no decided face, or the face offered for it is
+    # not the one its own interface names: both are refusals, not a silent pass.
+    assert "no interface with" in result.metadata["error"] or "interface with" in result.metadata["error"]
+    assert not any("assembly_plan" in value for value in result.artifacts.values())
+
+
+def test_a_contact_outside_the_allowed_face_is_refused(tmp_path):
+    """FIX-06: the exact point comes after the face, so an off-face contact is refused."""
+    class OffFace(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 contact:"):
+                return {"choices": [{"message": {"content": json.dumps(
+                    {"a": {"normal": "+y", "uv": [.5, .5]}, "b": {"normal": "+y", "uv": [.5, .5]}})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format)
+
+    result = _run(tmp_path, OffFace(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+                                    {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}))
+    assert "is not one of the faces its interface with frame_post allows" in result.metadata["error"]
 
 
 @pytest.mark.parametrize(("caps", "resource", "calls"), [

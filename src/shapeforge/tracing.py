@@ -96,6 +96,7 @@ _FIXED_LABELS = frozenset({
     "Assembly materials export", "Geometry Detail", "A4 Layout Intent",
     "A1 intent", "A1 construction", "A1 children", "A1 envelope", "A1 dimensions", "A1 connections",
     "A1 contact", "A1 binding", "A1 details", "A1 soft", "A1 inventory",
+    "A1 proportions", "A1 interface", "A1 relations",
     "A1 check_intent", "A1 check_construction", "A1 check_children",
     "A4 Visual Layout Review", "A4 Composition",
 })

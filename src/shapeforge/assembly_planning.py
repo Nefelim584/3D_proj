@@ -128,6 +128,29 @@ class _Size(_Reply):
     size_m: Size3
 
 
+class _Proportion(_Reply):
+    """One direct child's share of its parent's extent — a fraction, never metres."""
+
+    name: Identifier
+    share: tuple[float, float, float]
+
+    @model_validator(mode="after")
+    def _fractions(self) -> _Proportion:
+        if not all(0.0 < value <= 1.0 for value in self.share):
+            raise ValueError("a share is a fraction of the parent's extent, above 0 and at most 1")
+        return self
+
+
+class _Proportions(_Reply):
+    proportions: list[_Proportion] = Field(min_length=1, max_length=MAX_INSTANCES)
+
+    @model_validator(mode="after")
+    def _once(self) -> _Proportions:
+        if len({item.name for item in self.proportions}) != len(self.proportions):
+            raise ValueError("give one share per child")
+        return self
+
+
 class _Link(_Reply):
     a: Identifier
     b: Identifier
@@ -147,9 +170,11 @@ class _Face(_Reply):
 class _Relation(_Reply):
     """One directed relation between two instances of a joint.
 
-    ``a`` is the carrier: it supports, contains or aligns ``b``. The direction
-    is part of the answer, so ``supported_by`` cannot be satisfied by its
-    inverse, and a roll that agrees on axes while putting ``b`` overhead fails.
+    ``a`` is the subject and ``b`` the reference: ``supported_by(pillow, mattress)``
+    means the pillow rests on the mattress, ``inside(a, b)`` means ``a`` lies
+    inside ``b``, and ``above(a, b)`` means ``a`` is over ``b``. The direction is
+    part of the answer, so ``supported_by`` cannot be satisfied by its inverse,
+    and a roll that agrees on axes while putting ``a`` underneath ``b`` fails.
     """
 
     kind: Literal["supported_by", "inside", "above", "behind", "aligned_with", "parallel",
@@ -159,12 +184,18 @@ class _Relation(_Reply):
     required: bool = True
     gap_m: float | None = Field(default=None, ge=0.0, le=10.0)
     overlap: float | None = Field(default=None, gt=0.0, le=1.0)
+    #: The plane a ``mirrored_about`` claim reflects across; a mirror without a
+    #: stated plane cannot be checked, so it is refused rather than assumed.
+    plane: SignedAxis | None = None
 
     @model_validator(mode="after")
     def _witnessed(self) -> _Relation:
         if self.a == self.b:
             raise ValueError("a relation needs two different instances")
-        if self.required and self.kind in ("supported_by", "inside", "above") and self.overlap is None:
+        if self.required and self.kind == "supported_by" and self.overlap is None:
+            # Only bearing needs a witness share. ``above`` is an order along Z and
+            # ``inside`` is containment: demanding an overlap for them would reject
+            # a truthful answer the engine can check without one.
             raise ValueError(f"{self.kind} needs the minimum supported overlap fraction")
         return self
 
@@ -176,6 +207,45 @@ class _Relations(_Reply):
 class _Contact(_Reply):
     a: _Face
     b: _Face
+
+
+class _Interface(_Reply):
+    """Where one design may meet a neighbour, in its own axes.
+
+    The face is chosen here, before the world pose exists, so a decision cannot
+    pick a neighbour's position. ``kind`` keeps fastening, bearing, a free touch
+    and no contact apart: a pillow resting on a mattress is not pinned to it.
+    """
+
+    node: Identifier
+    kind: Literal["fastening", "bearing", "free_contact", "no_contact"]
+    normal: SignedAxis
+    freedom: list[Literal["+x", "-x", "+y", "-y", "+z", "-z"]] = Field(default_factory=list, max_length=6)
+    area_m2: float = Field(gt=0, le=100.0)
+    gap_m: float = Field(default=0.0, ge=0.0, le=0.5)
+
+    @model_validator(mode="after")
+    def _distinct(self) -> _Interface:
+        if self.kind == "no_contact" and self.freedom:
+            raise ValueError("no_contact cannot also declare a freedom of movement")
+        if len(set(self.freedom)) != len(self.freedom):
+            raise ValueError("freedom lists each axis at most once")
+        return self
+
+
+class _Interfaces(_Reply):
+    # A design with no neighbour has no interface: an empty list is the truthful
+    # answer, not a refusal to choose a face.
+    interfaces: list[_Interface] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="after")
+    def _unique(self) -> _Interfaces:
+        # One design's copies may meet the same neighbour on opposite faces, so the
+        # key is the (neighbour, face) pair, not the neighbour alone.
+        keys = [(item.node, item.normal) for item in self.interfaces]
+        if len(set(keys)) != len(keys):
+            raise ValueError("one interface per neighbour and face")
+        return self
 
 
 class _Binding(_Reply):
@@ -230,6 +300,19 @@ _DECISIONS = {
     "dimensions": _Decision(
         'What are the dimensions of ONE copy of this design in its assembled orientation? '
         'Return {"size_m":[width,depth,height]} in metres, X width, Y depth, +Z up.', _Size, 256),
+    "interface": _Decision(
+        'Where may this design meet the pieces connected to it, in its own local axes? Return {"interfaces":['
+        '{"node":"design id","kind":"bearing","normal":"+z","freedom":["+x","-x"],"area_m2":0.05}]}. '
+        'The normal is an outward face of the design in local XYZ, +Z up. kind is fastening (held), '
+        'bearing (one rests on the other), free_contact (touch without load) or no_contact. freedom names '
+        'the directions the piece may slide or lift in; a soft piece bearing on another gets none. '
+        'Do not choose a neighbour position or change the design size.', _Interfaces, 4096),
+    "proportions": _Decision(
+        'How do these direct children divide their parent\'s extents? Return {"proportions":[{"name":"child",'
+        '"share":[1.0,0.5,0.25]}]}. Each share is the child\'s size as a fraction of the parent\'s width, '
+        'depth and height, at most 1: pieces that sit side by side along an axis split it, nested pieces '
+        'use their own fraction. Children whose size is already fixed are given and need no share. '
+        'Do not give metres, poses or new parts.', _Proportions, 8192),
     "connections": _Decision(
         'What is the physical connectivity graph? Return {"root":"instance","links":[{"a":"instance",'
         '"b":"instance"}],"axis_relations":[]}. Connect all instances to one root. Label long-axis links '
@@ -238,11 +321,12 @@ _DECISIONS = {
         'No sizes or anchor coordinates.', _Connections, 12288),
     "relations": _Decision(
         'Which directed spatial relation holds between these two joined pieces? Return {"relations":['
-        '{"kind":"supported_by","a":"carrier instance","b":"carried instance","overlap":0.9}]}. '
-        'a is the carrier: it supports, contains or aligns b. Use supported_by for weight transfer, '
-        'inside for containment, above/behind for order along an axis, aligned_with/parallel/'
-        'perpendicular for axes, mirrored_about for a symmetric pair. Include gap_m only when the '
-        'distance matters. Return only relations the construction states, not decoration.', _Relations, 2048),
+        '{"kind":"supported_by","a":"pillow","b":"mattress","overlap":0.9}]}. '
+        'a is the subject, b the reference: supported_by(a, b) means a rests on b, inside(a, b) means a '
+        'lies inside b, above(a, b) means a is over b, behind(a, b) means a is behind b. aligned_with '
+        'means one shared line, parallel collinear directions, perpendicular a right angle. mirrored_about '
+        'needs a reflection plane as "plane":"+x". Include gap_m only when the distance matters. Return '
+        'only relations the construction states, not decoration.', _Relations, 2048),
     "contact": _Decision(
         'Where do these two pieces meet? Return {"a":{"normal":"+z","uv":[0.5,0.5]},'
         '"b":{"normal":"-z","uv":[0.5,0.5]}}. Local outward faces in assembled XYZ, +Z up. '
@@ -295,12 +379,138 @@ def _scoped(parent: str, name: str) -> str:
     return value if len(value) <= 40 else f"{value[:27]}_{digest_inputs(value)[:12]}"
 
 
+def _stated_size(context: ExecutionContext, design: str) -> list[float] | None:
+    """The size the user or an accepted decision fixed for this design, if any."""
+    if accepted := context.artifacts.get(_id(context.session_id, "dimensions", design)):
+        if accepted.get("size_m"):
+            return list(accepted["size_m"])
+    if not context.artifacts.get(_id(context.session_id, "intent")):
+        return None
+    for fact in _facts(context, design):
+        if dimensions := fact.get("dimensions"):
+            # A stated size is metres or a simple relation; the engine, not a share,
+            # decides what it means. Only a fully metric triple can be fixed here.
+            if isinstance(dimensions, (list, tuple)) and len(dimensions) == 3 and all(
+                isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 10
+                for value in dimensions
+            ):
+                width, depth, height = (float(value) for value in dimensions)
+                return [width, depth, height]
+    return None
+
+
+def _fixed_size(context: ExecutionContext, design: str) -> list[float] | None:
+    """A size the shares may not overwrite: stated by the user or already accepted."""
+    if accepted := context.artifacts.get(_id(context.session_id, "dimensions", design)):
+        if accepted.get("size_m"):
+            return list(accepted["size_m"])
+    return _stated_size(context, design)
+
+
+def _derived(context: ExecutionContext) -> dict[str, list[float]]:
+    """Every size the engine derived from a group's shares.
+
+    A pure function of what is already decided: the accepted proportion answers,
+    the sizes they imply, and the envelope. Recomputing it from the artifacts means
+    a cache hit, a resumed round or a replan re-derives the same metres rather than
+    depending on mutable state that a fresh context would not carry.
+    """
+    session = context.session_id
+    inventory = context.artifacts.get(_id(session, "inventory"))
+    if not inventory:
+        return dict(context.variables.get("_derived_sizes") or {})
+    # Walk parents before their leaves, so a nested group's extent is already in
+    # metres when its own children are derived. This is the same order the graph
+    # uses, and it keeps the function free of recursion into itself.
+    order = {item["id"]: index for index, item in enumerate(inventory["groups"])}
+    sizes: dict[str, list[float]] = {}
+    for group in sorted(inventory["groups"], key=lambda item: (item["id"].count("_"), order[item["id"]])):
+        key = group["id"]
+        decided = context.artifacts.get(_id(session, "proportions", key or "root"))
+        if not decided:
+            continue
+        if key:
+            extent = sizes.get(key)
+            if extent is None:
+                continue
+        else:
+            envelope = context.artifacts.get(_id(session, "envelope"))
+            if not envelope:
+                continue
+            extent = list(envelope["size_m"])
+        children = context.artifacts.get(_id(session, "children", key or "root"), {}).get("children", ())
+        shares = {item["name"]: item["share"] for item in decided.get("proportions", ())}
+        for index, child in enumerate(children):
+            name = _local(child, index)
+            design = _scoped(key, name)
+            # An explicit size wins over a share, so a stated thickness survives a
+            # change to its parent's extent.
+            if stated := _stated_size(context, design):
+                sizes[design] = stated
+                continue
+            if name in shares:
+                # A share of the parent's extent is the size, in metres, at once.
+                # Registering it here also gives a nested group the extent its own
+                # children divide, so one walk derives the whole hierarchy.
+                sizes[design] = [
+                    round(float(limit) * float(share), 6) for limit, share in zip(extent, shares[name])
+                ]
+    sizes.update(context.variables.get("_derived_sizes") or {})
+    sizes.update(context.metadata.get("derived_sizes") or {})
+    return sizes
+
+
+def _group_extent(context: ExecutionContext, group: str) -> tuple[float, float, float]:
+    """The parent's extent: its own size, or the envelope at the root."""
+    if not group:
+        return tuple(context.get_artifact(_id(context.session_id, "envelope"))["size_m"])
+    derived = _derived(context).get(group)
+    if derived is None:
+        raise GenerativeError(f"unfinished proportions:{group}: the parent's extent is not decided")
+    width, depth, height = derived
+    return width, depth, height
+
+
+def _derived_sizes(
+    context: ExecutionContext, group: str, shares: dict[str, tuple[float, float, float]],
+) -> dict[str, tuple[float, float, float]]:
+    """Metres per design, derived from the parent's extent and the child's share.
+
+    The engine, not the model, turns fractions into sizes. An explicit user value
+    always wins, so a repair that widens the parent rescales the children that
+    depend on it and leaves a stated thickness alone.
+    """
+    session = context.session_id
+    children = context.get_artifact(_id(session, "children", group or "root"))["children"]
+    extent = _group_extent(context, group)
+    sizes: dict[str, tuple[float, float, float]] = {}
+    missing: list[str] = []
+    for index, child in enumerate(children):
+        name = _local(child, index)
+        design = _scoped(group, name)
+        # A group is sized by its share too: its own children divide that extent.
+        explicit = context.artifacts.get(_id(session, "dimensions", design))
+        if explicit and "size_m" in explicit:
+            width, depth, height = explicit["size_m"]
+            sizes[design] = (width, depth, height)
+        elif name in shares:
+            width, depth, height = (round(float(limit) * float(share), 6)
+                                    for limit, share in zip(extent, shares[name]))
+            sizes[design] = (width, depth, height)
+        else:
+            missing.append(name)
+    if missing:
+        raise GenerativeError(f"unfinished proportions:{group or 'root'}: no share for {', '.join(missing)}")
+    return sizes
+
+
 def _inventory(context: ExecutionContext) -> dict[str, Any]:
     designs: list[dict[str, Any]] = []
     instances: list[dict[str, str]] = []
+    groups: list[dict[str, str]] = [{"id": "", "parent": "", "role": ""}]
     caps = active_profile().assembly
 
-    def visit(group: str, prefixes: list[str]) -> None:
+    def visit(group: str, group_parent: str, prefixes: list[str]) -> None:
         children = context.get_artifact(_id(context.session_id, "children", group or "root"))["children"]
         for index, child in enumerate(children):
             name = _local(child, index)
@@ -311,18 +521,32 @@ def _inventory(context: ExecutionContext) -> dict[str, Any]:
             copies = child.get("copies") or ([name] if count == 1 else [f"{name}_{i + 1}" for i in range(count)])
             names = [_scoped(prefix, copy) for prefix in prefixes for copy in copies]
             if child["kind"] == "group":
-                visit(design, names)
+                # A group is a design with its own extent: record its place before
+                # descending, so a share of it can be derived from its own parent.
+                groups.append({"id": design, "parent": group, "role": child["role"]})
+                visit(design, group, names)
             else:
                 if len(designs) >= caps.designs:
                     raise GenerativeError(f"unfinished children:{design}: design limit {caps.designs}")
-                designs.append({"id": design, "role": child["role"], "count": len(names)})
+                designs.append({"id": design, "role": child["role"], "count": len(names), "group": group})
                 instances.extend({"id": copy, "part": design} for copy in names)
 
-    visit("", [""])
-    for items in (designs, instances):
+    visit("", "", [""])
+    for items in (designs, instances, groups):
         if len({item["id"] for item in items}) != len(items):
             raise GenerativeError("ambiguous expanded identifiers; give distinct local names")
-    return {"designs": designs, "instances": instances}
+    return {"designs": designs, "instances": instances, "groups": groups}
+
+
+def _groups(context: ExecutionContext) -> list[str]:
+    """Every group with children to size, ordered parents before their leaves."""
+    inventory = context.get_artifact(_id(context.session_id, "inventory"))
+    return [group["id"] for group in inventory["groups"]]
+
+
+def _group_parent(context: ExecutionContext, group: str) -> str:
+    inventory = context.get_artifact(_id(context.session_id, "inventory"))
+    return next(item["parent"] for item in inventory["groups"] if item["id"] == group)
 
 
 def _targets(fact: dict[str, Any], inventory: dict[str, Any], context: ExecutionContext) -> list[str]:
@@ -419,6 +643,32 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
                            **get("dimensions", part)})
         return {"construction": get("construction")["construction"], "joint": pieces}
     facts = _facts(context, scope)
+    if node == "interface":
+        # A design's own axes and purpose only: no neighbour pose, no world frame,
+        # so the chosen face cannot depend on where anything else will stand. A
+        # neighbour is another design, not the instance that happens to touch it.
+        neighbours = sorted(set(designs) - {scope})
+        return {"design": {**designs[scope], **get("dimensions", scope)},
+                "neighbours": [{"id": part, "role": designs[part]["role"]} for part in neighbours]}
+    if node == "proportions":
+        group = "" if scope == "root" else scope
+        children = get("children", group or "root")["children"]
+        parent_size = _group_extent(context, group)
+        return {
+            "group": {"id": group or "root",
+                      "role": (next(item["role"] for item in inventory["groups"] if item["id"] == group)
+                               if group else get("intent")["object"]),
+                      "size_m": parent_size},
+            "children": [{"name": _local(child, index), "role": child["role"], "kind": child["kind"]}
+                         for index, child in enumerate(children)],
+            # A size the user stated, or an earlier decision already fixed, is not
+            # the model's to choose. The explicit value must be read from the
+            # intent on the first pass too: there is no sizing artifact yet, and a
+            # share would otherwise silently replace a stated thickness.
+            "fixed": {_local(child, index): size
+                      for index, child in enumerate(children)
+                      if (size := _fixed_size(context, _scoped(group, _local(child, index)))) is not None},
+        }
     if node == "dimensions":
         # The envelope is an input to sizing, not a cap on it: a design may be the
         # widest part, and a repair may legitimately grow the object. The blockout
@@ -430,6 +680,25 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
 
 
 def _validate(node: str, value: dict[str, Any], request: dict[str, Any]) -> None:
+    if node == "interface":
+        known = {item["id"] for item in request["neighbours"]}
+        too_large = []
+        for interface in value["interfaces"]:
+            if interface["node"] not in known:
+                raise ValueError(f"interface names {interface['node']!r}, which is not a neighbour of this design")
+            # The face is local to this design; the area must fit on that face, so a
+            # contact region can never need a dimension the design does not have.
+            size = request["design"]["size_m"]
+            index = "xyz".index(interface["normal"][1])
+            face = [size[other] for other in range(3) if other != index]
+            if interface["area_m2"] > face[0] * face[1] + 1e-12:
+                too_large.append(f"{interface['node']} needs {interface['area_m2']} m² on a "
+                                 f"{face[0] * face[1]:.4f} m² face")
+        if too_large:
+            raise ValueError("; ".join(too_large))
+        if len(value["interfaces"]) > len(known):
+            raise ValueError("more interfaces than neighbours")
+        return
     if node == "relations":
         known = {piece["instance"] for piece in request["joint"]}
         for relation in value["relations"]:
@@ -509,7 +778,12 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
     # the per-design extents that made it impossible. Every other node keeps its
     # accepted answer, so the repair stays local to the question that was wrong.
     if source == "envelope":
+        # The shares were chosen against the old extent: a new envelope reopens
+        # every proportion decision whose children live inside it, and the sizes
+        # that were derived from them.
         if node == "envelope":
+            pass
+        elif node == "proportions":
             pass
         elif node == "dimensions" and scope in designs:
             pass
@@ -550,6 +824,31 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
         return _inventory(context)
     if node in ("check_intent", "check_construction", "check_children"):
         return await _critic(client, params, context)
+    if node == "proportions":
+        # Nothing to divide: every child already has a size, so the decision is
+        # resolved by the engine without asking. A question no one can answer is
+        # not a failure.
+        request = params["input"]
+        missing = [child["name"] for child in request["children"] if child["name"] not in request["fixed"]]
+        if not missing:
+            record = context.metadata["decision_traces"][_id(context.session_id, node, scope)]
+            record["derived"] = "all children already sized"
+            return {"proportions": [{"name": name, "share": [1.0, 1.0, 1.0]} for name in request["fixed"]]}
+    if node == "dimensions":
+        # A size the user stated is not the model's to choose and not the shares' to
+        # overwrite. Only a design with no stated size takes its group's share, and
+        # only then is re-asking avoided.
+        stated = _stated_size(context, scope)
+        derived = _derived(context).get(scope)
+        if stated is not None:
+            record = context.metadata["decision_traces"][_id(context.session_id, node, scope)]
+            record["derived"] = "stated_by_user"
+            return {"size_m": list(stated)}
+        if derived is not None and "repair" not in params["input"]:
+            record = context.metadata["decision_traces"][_id(context.session_id, node, scope)]
+            record["derived"] = "proportion_of_parent"
+            context.metadata["assembly_planning"].setdefault("derived", {})[f"{node}:{scope}"] = list(derived)
+            return {"size_m": list(derived)}
     spec = _DECISIONS[node]
     request = params["input"]
     trace = context.metadata["assembly_planning"]
@@ -560,7 +859,10 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
         previous = cache["traces"]["decision_traces"].get(step_id)
         if previous and previous["input_digest"] == record["input_digest"]:
             record["reused_from_round"] = cache["round"]
-            return cache["decisions"][step_id]
+            reused = cache["decisions"][step_id]
+            if node == "interface":
+                context.metadata.setdefault("interfaces", {})[scope] = list(reused["interfaces"])
+            return reused
     schema = with_refusal(spec.reply.model_json_schema())
     question = f"A1 {node}: {spec.question} Return only JSON or {{\"refusal\":\"reason\"}}."
     for attempt in range(2):
@@ -588,6 +890,32 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
         try:
             value = spec.reply.model_validate(payload).model_dump(mode="json", exclude_none=True)
             _validate(node, value, request)
+            if node == "proportions":
+                # Convert to metres here, once: the same shares then drive sizing
+                # and a later parent repair, and no child can drift from its group.
+                shares = {item["name"]: tuple(item["share"]) for item in value["proportions"]}
+                fixed = request["fixed"]
+                unstated = {child["name"] for child in request["children"]} - set(shares) - set(fixed)
+                if unstated:
+                    raise ValueError(f"no share for {', '.join(sorted(unstated))}")
+                extra = set(shares) & set(fixed)
+                if extra:
+                    raise ValueError(f"these children already have a fixed size: {', '.join(sorted(extra))}")
+                group = "" if scope == "root" else scope
+                # A share is bounded by its parent, so the derived size can never be
+                # larger than the volume the object was asked to occupy.
+                extent = _group_extent(context, group)
+                for name, share in shares.items():
+                    size = [round(float(limit) * float(fraction), 6) for limit, fraction in zip(extent, share)]
+                    if any(value > limit + 1e-9 for value, limit in zip(size, extent)):
+                        raise ValueError(f"{name} cannot exceed its parent's extent {extent}")
+                context.metadata.setdefault("derived_sizes", {}).update(
+                    _derived_sizes(context, group, {**fixed, **shares})
+                )
+            if node == "interface":
+                # The accepted faces are republished by the shared path, so a resume
+                # rebuilds them from artifacts instead of a private variable.
+                context.metadata.setdefault("interfaces", {})[scope] = list(value["interfaces"])
             if node == "connections" and cache and cache["conflict"].get("source") == "axes":
                 if not value["axis_relations"] and cache["conflict"]["axis_constraints"]:
                     raise ValueError("cannot erase the axis relations that exposed the conflict")
@@ -701,6 +1029,33 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
                 "diagnostic": proof[1], "axis_constraints": trace["axis_constraints"],
             })
             raise GenerativeError(proof[1])
+    # A contact must land on the face its design's interface allows, so the exact
+    # point is chosen after the relation, not guessed before it.
+    for index, link in enumerate(connections["links"]):
+        faces = context.get_artifact(_id(session, "contact", f"link_{index}"))
+        for end, instance in link.items():
+            other = link["b" if end == "a" else "a"]
+            design = next(item["part"] for item in inventory["instances"] if item["id"] == instance)
+            neighbour = next(item["part"] for item in inventory["instances"] if item["id"] == other)
+            # Read the accepted faces from the run record, so a resumed round sees
+            # exactly what the same round saw; a private variable would not survive.
+            allowed = context.metadata.get("interfaces", {}).get(design, [])
+            if not allowed:
+                continue
+            # The face must be one the interface names FOR THIS NEIGHBOUR: a design
+            # that meets two others on two different faces cannot borrow one for the
+            # other, so the union of all its faces is not the permitted set.
+            faces_for_neighbour = {item["normal"] for item in allowed if item["node"] == neighbour}
+            if not faces_for_neighbour:
+                raise GenerativeError(
+                    f"{instance}: no interface with {neighbour} was decided, so this joint has no allowed face"
+                )
+            if faces[end]["normal"] not in faces_for_neighbour:
+                raise GenerativeError(
+                    f"{instance}: the contact normal {faces[end]['normal']} is not one of the faces its "
+                    f"interface with {neighbour} allows "
+                    f"({', '.join(sorted(faces_for_neighbour))})"
+                )
     relations = [
         item for index in range(len(connections["links"]))
         for item in (context.get_artifact(_id(session, "relations", f"link_{index}")) or {}).get("relations", ())
@@ -789,11 +1144,28 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
         if not added and done("binding"):
             add("envelope", parents=ids("intent"))
             add("connections", parents=ids("inventory") + ids("construction"))
+            # One proportion decision per group, asked before the leaves of that
+            # group are sized: the parent's extent is what makes a share metric.
+            # A nested group's own size is its parent's share, so it is sized by the
+            # same rule rather than by the leaf-sized envelope path.
+            for group in _groups(context):
+                parents = [*ids("inventory"), _id(session, "envelope")]
+                if group:
+                    parents.append(_id(session, "proportions", _group_parent(context, group) or "root"))
+                add("proportions", group or "root", parents)
             for design in inventory["designs"]:
                 key = design["id"]
                 facts = _facts(context, key)
                 parents = ids("inventory") + ids("intent") + ids("binding")
-                add("dimensions", key, [*parents, _id(session, "envelope")])
+                # A size may be derived from the shares of this design's own group,
+                # so the group's proportion decision is a real input, not merely an
+                # earlier node in the queue: a resume must re-derive it too.
+                group = design["group"] if "group" in design else _group_parent(context, key)
+                add("dimensions", key, [*parents, _id(session, "envelope"),
+                                        _id(session, "proportions", group or "root")])
+                # Only a design with a neighbour has a face to choose.
+                if len(inventory["designs"]) > 1:
+                    add("interface", key, [*parents, _id(session, "dimensions", key)])
                 for field, decision in (("feature", "details"), ("fabric", "soft")):
                     if any(field in r for r in facts):
                         add(decision, key, [*parents, _id(session, "dimensions", key)])
@@ -802,9 +1174,17 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
         designs = {i["id"]: i["part"] for i in inventory["instances"]}
         for index, link in enumerate(step.result["links"]):
             sizes = list(dict.fromkeys(_id(session, "dimensions", designs[i]) for i in link.values()))
-            add("contact", f"link_{index}", [step.id, _id(session, "inventory"), *sizes], index=index)
+            # The contact point is chosen after both faces are decided, so the
+            # interface nodes of the two designs are real inputs, not just earlier
+            # entries in the queue.
+            faces = [_id(session, "interface", designs[i]) for i in dict.fromkeys(link.values())
+                     if context.artifacts.get(_id(session, "interface", designs[i]))]
+            add("contact", f"link_{index}", [step.id, _id(session, "inventory"), *sizes, *faces], index=index)
             # One directed-relation decision per joint, checked on the solved poses.
-            add("relations", f"link_{index}", [step.id, _id(session, "inventory"), *sizes],
+            # It also depends on the contact it interprets, so a resume cannot check a
+            # relation against a point that was chosen for a different face.
+            add("relations", f"link_{index}",
+                [step.id, _id(session, "inventory"), *sizes, *faces, _id(session, "contact", f"link_{index}")],
                 index=index, contact=_id(session, "contact", f"link_{index}"))
         # Name every upstream planning node: a resume must never publish a plan whose
         # intent, construction, composition or inventory was invalidated.

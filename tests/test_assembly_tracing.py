@@ -154,9 +154,22 @@ def test_planner_span_contains_result_and_attempt_evidence(fake_tracing: FakeCli
     ))
 
     planner = next(span for span in fake_tracing.spans if span.name == "Assembly Planning")
-    # Decision nodes plus one independent critic each; a relation per joint.
-    assert planner.output == {"trace": {"attempts": 12, "validation_errors_count": 0}}
+    # Decision nodes plus one independent critic each; a relation per joint; one
+    # interface per design and one proportion per group. Every call is counted,
+    # including the interface decision that used to bypass the shared path.
+    assert planner.output == {"trace": {"attempts": 13, "validation_errors_count": 0}}
     assert all("input" not in span.inputs for span in fake_tracing.spans if span.name.startswith("A1 "))
+
+
+def test_every_a1_decision_keeps_its_own_label() -> None:
+    """A new A1 node must not collapse into a generic pipeline label in the report."""
+    for name in ("A1 proportions", "A1 interface", "A1 relations", "A1 dimensions", "A1 contact"):
+        assert tracing._label(name) == name
+        # The scoped form is what the span actually carries: "A1 dimensions: base".
+        assert tracing._label(f"{name}: base") == name
+        assert tracing._label(f"{name}: root") == name
+    # An unknown A1 node still falls back rather than inventing a label.
+    assert tracing._label("A1 unreviewed: root") == "Pipeline step"
 
 
 def test_failed_step_span_is_marked_as_an_error(fake_tracing: FakeClient) -> None:

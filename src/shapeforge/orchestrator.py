@@ -1789,6 +1789,13 @@ class Orchestrator:
                     else:
                         route["action"] = "budget_exhausted"
                     seen_conflicts.add(stamp)
+                elif exhausted := context.metadata.get("budget_exceeded"):
+                    # A spent budget is not a rejected plan: say which resource ran
+                    # out and leave the unfinished node named, rather than blaming a
+                    # check that never ran.
+                    route = {"action": "budget_exhausted", "source": "budget",
+                             "reason": exhausted.get("code", "budget_exceeded"),
+                             "resource": exhausted.get("resource"), "unfinished": context.metadata.get("unfinished")}
                 elif error := context.metadata.get("error"):
                     route = {"action": "failed", "source": context.metadata.get("failed_step"), "reason": error}
                 else:

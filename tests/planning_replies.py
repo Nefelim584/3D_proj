@@ -17,6 +17,14 @@ def run_planning(client: LLMClient, prompt: str) -> ExecutionContext:
         return asyncio.run(orch.run(prompt, branch=PipelineBranch.ASSEMBLY, context={"stop_after": "plan"}))
 
 
+def _share(draft: dict[str, Any], name: str, extent: list[float], total: int) -> list[float]:
+    """The fraction of the parent's extent this scene's part actually occupies."""
+    part = next((p for p in draft["parts"] if p["id"] == name), None)
+    if part is None:
+        return [round(1 / total, 6)] * 3
+    return [round(min(size / limit, 1.0), 6) for size, limit in zip(part["size_m"], extent)]
+
+
 def planning_reply(draft: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
     node = messages[0]["content"].split(":", 1)[0].split()[1]
     request = json.loads(messages[1]["content"])
@@ -49,15 +57,52 @@ def planning_reply(draft: dict[str, Any], messages: list[dict[str, Any]]) -> dic
         ]}
     if node == "envelope":
         return {"size_m": draft["size_m"]}
+    if node == "interface":
+        # The scene already states which face each joint uses: read it back so the
+        # interface and the contact cannot disagree, then check the engine enforces it.
+        mine = request["design"]["id"]
+        # A design's copies may meet the same neighbour on different faces (two pads
+        # on opposite sides of a body), so collect every distinct face.
+        faces: dict[str, set[str]] = {}
+        for joint in draft["joints"]:
+            for end, other in ((joint["a"], joint["b"]), (joint["b"], joint["a"])):
+                part = next((i["part"] for i in draft["instances"] if i["id"] == end["instance"]), None)
+                if part != mine:
+                    continue
+                other_part = next((i["part"] for i in draft["instances"]
+                                   if i["id"] == other["instance"]), None)
+                faces.setdefault(other_part or other["instance"], set()).add(end["normal"])
+        size = request["design"]["size_m"]
+        interfaces = []
+        for other, normals in faces.items():
+            # Mirrored copies of one design meet a neighbour on opposite faces, and
+            # both anchors exist on the same part, so both faces are legal here.
+            for normal in sorted(normals):
+                index = "xyz".index(normal[1])
+                area = [size[other_axis] for other_axis in range(3) if other_axis != index]
+                interfaces.append({"node": other, "kind": "free_contact", "normal": normal,
+                                   "area_m2": min(0.01, round(area[0] * area[1], 6))})
+        return {"interfaces": interfaces}
+    if node == "proportions":
+        # A child fills its parent when it is the only one, and identical copies
+        # split it when several share the group. The engine turns shares into the
+        # metres the scene already states, so the draft's sizes are reproduced.
+        children = [child for child in request["children"] if child["name"] not in request["fixed"]]
+        extent = request["group"]["size_m"]
+        return {"proportions": [
+            {"name": child["name"], "share": _share(draft, child["name"], extent, len(children))}
+            for child in children
+        ]}
     if node == "connections":
         return {"root": draft["root"], "axis_relations": draft.get("axis_relations", []),
                 "links": [{k: endpoint["instance"] for k, endpoint in j.items()} for j in draft["joints"]]}
     if node == "relations":
         # A flat scene says nothing about load transfer, and support is proven on
-        # the solved poses, not asserted by the stand-in. Claim only that the two
-        # pieces stay aligned; the dedicated blockout tests cover real support.
+        # the solved poses, not asserted by the stand-in. Claim only a shared
+        # direction: these scenes stack pieces off one another's centre line (a
+        # panel on a wider plank), so the stricter aligned_with would be false here.
         parent, child = request["joint"]
-        return {"relations": [{"kind": "aligned_with", "a": child["instance"],
+        return {"relations": [{"kind": "parallel", "a": child["instance"],
                                "b": parent["instance"]}]}
     if node == "contact":
         joint = next(j for j in draft["joints"] if all(j[k]["instance"] == request[k]["instance"] for k in j))
