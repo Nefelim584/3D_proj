@@ -1020,10 +1020,14 @@ class _InstanceUnionError(ValueError):
 def _feature_wiring(proposed: FeaturePlan) -> FeaturePlan:
     """Resolve named sketches in A2 only. The model still has to draw and validate each one."""
     declared = {node.id for node in proposed.operations}
-    copies: set[str] = set()
     sketches: dict[str, Feature] = {}
+    # Which nodes produce copies is a property of the graph, not of the order it
+    # was written in: a union that names "instances" is the same mistake whether the
+    # array appears above or below it. Collect first, then judge every union.
+    copies = {node.id for node in proposed.operations
+              if REGISTRY.get(node.op) is not None and REGISTRY[node.op].result == "instances"}
     for node in proposed.operations:
-        if node.op == "union" and copies:
+        if node.op == "union":
             for ref in node.inputs.values():
                 if ref in copies or (ref == "instances" and ref not in declared):
                     raise _InstanceUnionError(
@@ -1034,8 +1038,6 @@ def _feature_wiring(proposed: FeaturePlan) -> FeaturePlan:
         spec = REGISTRY.get(node.op)
         if spec is None:
             continue
-        if spec.result == "instances":
-            copies.add(node.id)
         profile = node.inputs.get("profile")
         if (profile and spec.optional == "profile" and profile not in declared
                 and profile not in sketches and profile != proposed.part):
@@ -1107,12 +1109,16 @@ async def generate_assembly_part(
             client, f"A2 Geometry {part_id}", _GEOMETRY, request, 65_536, "geometry", trace,
             validate, schema=geometry_schema(part_id, revolve_axes=revolve_axes),
         )
-    except GenerativeError as exc:
-        if isinstance(exc.__cause__, _InstanceUnionError):
+    except (GenerativeError, _InstanceUnionError) as exc:
+        if isinstance(exc, _InstanceUnionError) or isinstance(exc.__cause__, _InstanceUnionError):
+            cause = exc if isinstance(exc, _InstanceUnionError) else exc.__cause__
             trace["plan_conflict"] = {
                 "source": "geometry", "instances": part_input["instances"],
-                "diagnostic": f"Split {part_id} ({part['purpose']}). {exc.__cause__}",
+                "diagnostic": f"Split {part_id} ({part['purpose']}). {cause}",
             }
+            # Reraise as the agent error the executor reports, with the conflict as
+            # its cause, so the orchestrator routes it to the planner.
+            raise GenerativeError(f"split {part_id}: {cause}") from cause
         raise
     if feature_plan is not None:
         result = await _generate_features(client, feature_plan, request, part, trace)
@@ -1439,6 +1445,11 @@ async def _generate_part_artifact(
             )
             return validate(payload)
         except (_AssemblyRefusal, BudgetExceeded):
+            raise
+        except _InstanceUnionError:
+            # The graph asks for something the plan cannot express: fusing separate
+            # copies into one solid. Retrying the same kind of graph cannot help, so
+            # this reaches the planner as a plan conflict instead of a retry loop.
             raise
         except (ValueError, GenerativeError) as exc:
             diagnostic = _describe_validation(exc) if isinstance(exc, ValidationError) else str(exc)

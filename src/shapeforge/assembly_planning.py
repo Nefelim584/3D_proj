@@ -36,6 +36,7 @@ from .assembly_passes import MAX_NODES, Executor, Pass, StepKey, digest_inputs, 
 from .assembly_schema import with_refusal
 from .composition import joint_roll_frames
 from .generative import GenerativeError
+from .geometry_recipe import REGISTRY
 from .quality_profile import active_profile
 from .types import ExecutionContext, ExecutionPlan, PipelineStep, StepStatus
 
@@ -233,6 +234,17 @@ class _Interface(_Reply):
         return self
 
 
+class _ShapeClass(_Reply):
+    """Which kind of body this design is, before any operation is chosen.
+
+    The class is a property of the part, not of the number of triangles it needs:
+    a cushion and a slab of the same extents must not share a profile.
+    """
+
+    kind: Literal["rigid", "soft_volume", "flexible_surface", "revolved", "curved", "organic"]
+    reason: str = Field(min_length=1, max_length=400)
+
+
 class _Interfaces(_Reply):
     # A design with no neighbour has no interface: an empty list is the truthful
     # answer, not a refusal to choose a face.
@@ -246,6 +258,13 @@ class _Interfaces(_Reply):
         if len(set(keys)) != len(keys):
             raise ValueError("one interface per neighbour and face")
         return self
+
+
+class _ShapeMethod(_Reply):
+    """Which build approach fits this class, chosen before any parameter."""
+
+    method: Literal["extrude", "revolve", "loft", "sweep", "bend", "sculpt", "mesh"]
+    reason: str = Field(min_length=1, max_length=400)
 
 
 class _Binding(_Reply):
@@ -307,6 +326,16 @@ _DECISIONS = {
         'bearing (one rests on the other), free_contact (touch without load) or no_contact. freedom names '
         'the directions the piece may slide or lift in; a soft piece bearing on another gets none. '
         'Do not choose a neighbour position or change the design size.', _Interfaces, 4096),
+    "shape_class": _Decision(
+        'Which kind of body is this design, given its role, extents, contact areas and shape features? '
+        'Return {"kind":"rigid","reason":"..."}. Use rigid for a flat or machined body, soft_volume for '
+        'upholstery or cloth-filled form, flexible_surface for a drape or sheet, revolved for a turned or '
+        'cylindrical body, curved for a swept or bent solid, organic for a sculpted irregular one. '
+        'The class is about the form, not the triangle count.', _ShapeClass, 1024),
+    "shape_method": _Decision(
+        'Which available build method fits this class of body? Return {"method":"extrude","reason":"..."}. '
+        'Choose from extrude, revolve, loft, sweep, bend, sculpt or mesh. Do not give dimensions or numeric '
+        'operation parameters here; pick only the approach that can produce this form.', _ShapeMethod, 1024),
     "proportions": _Decision(
         'How do these direct children divide their parent\'s extents? Return {"proportions":[{"name":"child",'
         '"share":[1.0,0.5,0.25]}]}. Each share is the child\'s size as a fraction of the parent\'s width, '
@@ -669,6 +698,20 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
                       for index, child in enumerate(children)
                       if (size := _fixed_size(context, _scoped(group, _local(child, index)))) is not None},
         }
+    if node in ("shape_class", "shape_method"):
+        role = {"id": designs[scope]["id"], "role": designs[scope]["role"]}
+        if node == "shape_class":
+            # The class reads the part's role, its real extents, the accepted faces
+            # and the shape facts: the form follows from those, not from the prompt.
+            contacts = (context.artifacts.get(_id(context.session_id, "interface", scope)) or {}).get(
+                "interfaces", [])
+            return {"design": {**role, **get("dimensions", scope)}, "contacts": contacts,
+                    "features": [r[k] for r in _facts(context, scope)
+                                 for k in ("shape", "constraint", "feature") if k in r]}
+        # The method reads only the class and the operations the engine can run. No
+        # extent or other number enters: the approach is not a parameter choice.
+        return {"design": role, "shape_class": get("shape_class", scope),
+                "available": sorted(op for op, spec in REGISTRY.items() if "build_primary" in spec.passes)}
     if node == "dimensions":
         # The envelope is an input to sizing, not a cap on it: a design may be the
         # widest part, and a repair may legitimately grow the object. The blockout
@@ -860,8 +903,6 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
         if previous and previous["input_digest"] == record["input_digest"]:
             record["reused_from_round"] = cache["round"]
             reused = cache["decisions"][step_id]
-            if node == "interface":
-                context.metadata.setdefault("interfaces", {})[scope] = list(reused["interfaces"])
             return reused
     schema = with_refusal(spec.reply.model_json_schema())
     question = f"A1 {node}: {spec.question} Return only JSON or {{\"refusal\":\"reason\"}}."
@@ -912,10 +953,6 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
                 context.metadata.setdefault("derived_sizes", {}).update(
                     _derived_sizes(context, group, {**fixed, **shares})
                 )
-            if node == "interface":
-                # The accepted faces are republished by the shared path, so a resume
-                # rebuilds them from artifacts instead of a private variable.
-                context.metadata.setdefault("interfaces", {})[scope] = list(value["interfaces"])
             if node == "connections" and cache and cache["conflict"].get("source") == "axes":
                 if not value["axis_relations"] and cache["conflict"]["axis_constraints"]:
                     raise ValueError("cannot erase the axis relations that exposed the conflict")
@@ -994,6 +1031,10 @@ def _part(context: ExecutionContext, design: dict[str, Any]) -> dict[str, Any]:
         result.update(detail)
     if soft := context.get_artifact(_id(session, "soft", key)):
         result["soft"] = soft
+    if kind := context.artifacts.get(_id(session, "shape_class", key)):
+        result["shape_kind"] = kind["kind"]
+    if method := context.artifacts.get(_id(session, "shape_method", key)):
+        result["shape_method"] = method["method"]
     return result
 
 
@@ -1037,9 +1078,9 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
             other = link["b" if end == "a" else "a"]
             design = next(item["part"] for item in inventory["instances"] if item["id"] == instance)
             neighbour = next(item["part"] for item in inventory["instances"] if item["id"] == other)
-            # Read the accepted faces from the run record, so a resumed round sees
-            # exactly what the same round saw; a private variable would not survive.
-            allowed = context.metadata.get("interfaces", {}).get(design, [])
+            # Read the accepted faces from the artifact: it is part of the plan's
+            # state, so a resume sees exactly what this round saw.
+            allowed = (context.artifacts.get(_id(session, "interface", design)) or {}).get("interfaces", [])
             if not allowed:
                 continue
             # The face must be one the interface names FOR THIS NEIGHBOUR: a design
@@ -1166,6 +1207,13 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
                 # Only a design with a neighbour has a face to choose.
                 if len(inventory["designs"]) > 1:
                     add("interface", key, [*parents, _id(session, "dimensions", key)])
+                # FIX-09: the body class and the build method are two separate
+                # questions, so the method cannot be picked while sizing is open.
+                class_parents = [*parents, _id(session, "dimensions", key)]
+                if len(inventory["designs"]) > 1:
+                    class_parents.append(_id(session, "interface", key))
+                add("shape_class", key, class_parents)
+                add("shape_method", key, [*class_parents, _id(session, "shape_class", key)])
                 for field, decision in (("feature", "details"), ("fabric", "soft")):
                     if any(field in r for r in facts):
                         add(decision, key, [*parents, _id(session, "dimensions", key)])
@@ -1174,11 +1222,11 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
         designs = {i["id"]: i["part"] for i in inventory["instances"]}
         for index, link in enumerate(step.result["links"]):
             sizes = list(dict.fromkeys(_id(session, "dimensions", designs[i]) for i in link.values()))
-            # The contact point is chosen after both faces are decided, so the
-            # interface nodes of the two designs are real inputs, not just earlier
-            # entries in the queue.
-            faces = [_id(session, "interface", designs[i]) for i in dict.fromkeys(link.values())
-                     if context.artifacts.get(_id(session, "interface", designs[i]))]
+            # The contact point is chosen after both faces are decided. The nodes are
+            # named from the inventory, which already planned them: `connections` runs
+            # before `interface`, so accepted artifacts are not there yet.
+            faces = ([_id(session, "interface", designs[i]) for i in dict.fromkeys(link.values())]
+                     if len(inventory["designs"]) > 1 else [])
             add("contact", f"link_{index}", [step.id, _id(session, "inventory"), *sizes, *faces], index=index)
             # One directed-relation decision per joint, checked on the solved poses.
             # It also depends on the contact it interprets, so a resume cannot check a

@@ -55,6 +55,12 @@ class Decisions(LLMClient):
             return {"choices": [{"message": {"content": json.dumps({"relations": [
                 {"kind": "aligned_with", "a": first["instance"], "b": second["instance"]},
             ]})}}]}
+        if messages[0]["content"].startswith("A1 shape_class:"):
+            return {"choices": [{"message": {"content": json.dumps(
+                {"kind": "rigid", "reason": "a machined solid with flat faces"})}}]}
+        if messages[0]["content"].startswith("A1 shape_method:"):
+            return {"choices": [{"message": {"content": json.dumps(
+                {"method": "extrude", "reason": "a constant cross-section"})}}]}
         if messages[0]["content"].startswith("A1 interface:"):
             # A free touch on the face that looks toward the other piece, sized to
             # fit that face of this design.
@@ -211,6 +217,44 @@ def test_the_parent_extent_scales_a_shared_child(tmp_path, width):
     assert sizes["plate"][1] == .1
 
 
+def test_the_body_class_and_build_method_are_separate_decisions(tmp_path):
+    """FIX-09: class, then method, then parameters — and the class reaches geometry."""
+    provider = Decisions(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+                         {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9))
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+    plan = _plan(result)
+    kinds = {part["id"]: part.get("shape_kind") for part in plan["parts"]}
+    methods = {part["id"]: part.get("shape_method") for part in plan["parts"]}
+    assert kinds == {"frame_post": "rigid", "plate": "rigid"}
+    assert methods == {"frame_post": "extrude", "plate": "extrude"}
+    # Graph contract: a contact follows both faces, and a relation follows the
+    # contact it interprets. Names alone are not enough, so scope the check to the
+    # deterministic node keys the planner derived from the inventory.
+    session = result.session_id
+    steps = {step["id"]: step for step in result.metadata["steps"]}
+    contact = steps[f"{session}_a1_contact_link_0"]
+    relation = steps[f"{session}_a1_relations_link_0"]
+    assert f"{session}_a1_interface_frame_post" in contact["depends_on"]
+    assert f"{session}_a1_interface_plate" in contact["depends_on"]
+    assert contact["id"] in relation["depends_on"]
+    # The method question is asked after the class and receives only the class, so
+    # no numeric parameter can be chosen beside the method.
+    method_calls = [r for r in (json.loads(m[1]["content"]) for m, _ in provider.calls)
+                    if "shape_class" in json.dumps(r)]
+    assert method_calls and all(set(call) == {"design", "shape_class", "available"} for call in method_calls)
+    # The method request carries no extent or other number, only the class, which
+    # is why a share or a thickness cannot influence the chosen approach.
+    assert all("size_m" not in json.dumps(call) and "extent" not in json.dumps(call)
+               for call in method_calls)
+    assert all(call["available"] for call in method_calls)
+    # A class answer cannot carry a size: the schema forbids extra fields.
+    from shapeforge.assembly_planning import _ShapeClass
+
+    with pytest.raises(Exception, match="Extra inputs are not permitted"):
+        _ShapeClass.model_validate({"kind": "rigid", "reason": "x", "size_m": [1, 1, 1]})
+
+
 def test_the_relation_prompt_uses_the_direction_the_engine_checks():
     """The model's contract is the engine's contract: a subject-first relation.
 
@@ -326,8 +370,11 @@ def test_an_interface_keeps_the_design_size_and_its_kind(tmp_path):
     provider = Decisions(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
                          {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9))
     result = _run(tmp_path, provider)
-    # The accepted faces live in the run record, so a resume rebuilds them.
-    interfaces = result.metadata["interfaces"]
+    # The accepted faces are the decision artifact itself, so a resume reads them.
+    interfaces = {key.removeprefix(f"{result.session_id}_a1_interface_"):
+                  value["interfaces"]
+                  for key, value in result.artifacts.items()
+                  if key.startswith(f"{result.session_id}_a1_interface_")}
     # A design's interfaces are a list: one neighbour may be met on more than one face.
     plate = {item["node"]: item["normal"] for item in interfaces["plate"]}
     post = {item["node"]: item["normal"] for item in interfaces["frame_post"]}

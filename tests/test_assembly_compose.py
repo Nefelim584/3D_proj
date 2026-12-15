@@ -140,9 +140,21 @@ class ComposeModel(LLMClient):
                 payload: dict[str, Any] = {"joints": [{"child": "ghost", "roll_deg": 0}]}
             else:
                 payload = {"joints": [{"child": child, "roll_deg": roll} for child, roll in self.rolls.items()]}
+        elif system.startswith("A1 Part "):
+            # A part brief is not a planning decision: the stand-in has no frame for
+            # it, so answer it here with the design's own stated shape.
+            part = request["part"]
+            payload = {"part": part["id"], "construction": part["purpose"],
+                       "features": ["keep the stated extents"],
+                       "anchors": {a["id"]: "expose this seat" for a in part["anchors"]}}
         elif system.startswith("A1 "):
             self.calls.append(system.split(":")[0])
+            # The planning decisions are answered by the shared stand-in; its own
+            # node dispatch covers every node the graph now schedules.
             payload = planning_reply(self.draft, messages)
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+        elif system.startswith("Describe the expected spatial arrangement"):
+            payload = {"expected_layout": "two pieces meeting along their long axes", "axis_relations": []}
         elif system.startswith("Generate geometry"):
             part_id = request["part"]["id"]
             self.calls.append(f"geometry:{part_id}")
@@ -307,7 +319,9 @@ def test_failed_union_of_copies_returns_to_planner_and_builds_separate_items(tmp
     class SetModel(ComposeModel):
         async def chat_with_functions(self, messages, functions, function_call="auto"):
             request = json.loads(messages[1]["content"])
-            if repair := request.get("repair"):
+            # Only the component decision owns this split; the sizing and shape
+            # decisions also receive a repair, and must keep their own frames.
+            if repair := request.get("repair") if messages[0]["content"].startswith("A1 children:") else None:
                 assert repair["conflict"]["instances"] == ["bedding_set"]
                 if "violation" not in repair:
                     # Moving the whole group does not split it.
@@ -323,7 +337,10 @@ def test_failed_union_of_copies_returns_to_planner_and_builds_separate_items(tmp
                             "a": {"instance": "panel", "uv": [x, .5], "normal": "+z"},
                             "b": {"instance": name, "uv": [.5, .5], "normal": "-z"},
                         })
-            if request.get("part", {}).get("id") == "bedding_set":
+            # Only the first geometry request plans the feature graph; the follow-up
+            # per-feature requests carry the same part id and must not be intercepted.
+            if messages[0]["content"].startswith("Generate geometry") and \
+                    request.get("part", {}).get("id") == "bedding_set":
                 self.calls.append("geometry:bedding_set")
                 payload = {"part": "bedding_set", "method": "features", "operations": [
                     {"id": "base", "op": "extrude", "inputs": {"profile": "oval_1m"}, "result": "body"},
@@ -338,6 +355,8 @@ def test_failed_union_of_copies_returns_to_planner_and_builds_separate_items(tmp
     draft = deepcopy(DRAFT)
     draft["parts"][1].update(id="bedding_set", purpose="Красное одеяло и две подушки")
     monkeypatch.setitem(MATERIALS, "pillow", MATERIALS["base"])
+    # The split renames the group into a cover, so its own material is needed too.
+    monkeypatch.setitem(MATERIALS, "bedding_set", MATERIALS["panel"])
     draft["instances"][1] = {"id": "bedding_set", "part": "bedding_set"}
     draft["joints"][0]["b"]["instance"] = "bedding_set"
     model = SetModel(draft=draft, rolls={"panel": 0, "left": 0, "right": 0})
@@ -668,7 +687,10 @@ def test_visual_approval_cannot_override_a_locked_joint_axis(
     monkeypatch.chdir(tmp_path)
     execution = asyncio.run(Orchestrator(llm_client=model).run(
         f"Two pieces with {relation} long axes", branch=PipelineBranch.ASSEMBLY,
-        context={"assembly_stage": "compose", "visual_review": True},
+        # A review, a sizing repair and an envelope repair each re-run the planning
+        # graph, so the preview budget would run out before the third round; this
+        # scenario is about the routing, not the cheapest profile.
+        context={"assembly_stage": "compose", "visual_review": True, "quality_profile": "high"},
     ))
     assert "error" not in execution.metadata
     rounds = execution.metadata["assembly_repair"]["rounds"]

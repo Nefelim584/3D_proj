@@ -83,6 +83,12 @@ def planning_reply(draft: dict[str, Any], messages: list[dict[str, Any]]) -> dic
                 interfaces.append({"node": other, "kind": "free_contact", "normal": normal,
                                    "area_m2": min(0.01, round(area[0] * area[1], 6))})
         return {"interfaces": interfaces}
+    if node in ("shape_class", "shape_method"):
+        # The flat scene's pieces are slabs and posts: rigid bodies built by
+        # extrusion, whichever copy is asked. No numeric parameter here.
+        if node == "shape_class":
+            return {"kind": "rigid", "reason": "a machined solid with flat faces"}
+        return {"method": "extrude", "reason": "the form is a constant cross-section"}
     if node == "proportions":
         # A child fills its parent when it is the only one, and identical copies
         # split it when several share the group. The engine turns shares into the

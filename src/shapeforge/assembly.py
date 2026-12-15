@@ -144,6 +144,11 @@ class _PartLayout(_AssemblyModel):
     #: Only a part that is fabric or upholstery asks for a simulation. A rigid
     #: part leaves this empty and never pays for cloth, colliders or a bake.
     soft: SoftIntent | None = None
+    #: FIX-09: the body class and the build approach, decided before any parameter.
+    #: They let geometry generation pick a fitting method instead of defaulting to a
+    #: box, and they never carry dimensions.
+    shape_kind: Literal["rigid", "soft_volume", "flexible_surface", "revolved", "curved", "organic"] | None = None
+    shape_method: Literal["extrude", "revolve", "loft", "sweep", "bend", "sculpt", "mesh"] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unspecified_surface(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -154,6 +159,10 @@ class _PartLayout(_AssemblyModel):
             data.pop("detail", None)
         if self.soft is None:
             data.pop("soft", None)
+        if self.shape_kind is None:
+            data.pop("shape_kind", None)
+        if self.shape_method is None:
+            data.pop("shape_method", None)
         return data
 
     @model_validator(mode="after")
