@@ -67,7 +67,8 @@ class _Context:
 
 
 _PLAN = {
-    "name": "plaque", "size_m": [0.2, 0.1, 0.05], "root": "base",
+    # The pad stacks on the base, so the assembled envelope is the two thicknesses.
+    "name": "plaque", "size_m": [0.2, 0.1, 0.12], "root": "base",
     "parts": [
         {"id": "base", "purpose": "plank", "size_m": [0.2, 0.1, 0.03], "up": "+z", "front": "-y"},
         {"id": "pad", "purpose": "pad", "size_m": [0.14, 0.06, 0.02], "up": "+z", "front": "-y"},
@@ -153,7 +154,8 @@ def test_planner_span_contains_result_and_attempt_evidence(fake_tracing: FakeCli
     ))
 
     planner = next(span for span in fake_tracing.spans if span.name == "Assembly Planning")
-    assert planner.output == {"trace": {"attempts": 8, "validation_errors_count": 0}}
+    # Decision nodes plus one independent critic each; a relation per joint.
+    assert planner.output == {"trace": {"attempts": 12, "validation_errors_count": 0}}
     assert all("input" not in span.inputs for span in fake_tracing.spans if span.name.startswith("A1 "))
 
 
@@ -226,8 +228,11 @@ def test_visual_review_traces_preview_and_bounded_return_to_planner(
 
     monkeypatch.chdir(tmp_path)
     model = ReviewingModel()
+    # Five rejected rounds do not fit preview's 40-call ledger once each round
+    # re-checks the plan; this scenario measures the review loop, not the budget.
     result = asyncio.run(Orchestrator(llm_client=model).run(
-        "Low plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose", "visual_review": True},
+        "Low plaque", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "visual_review": True, "quality_profile": "standard"},
     ))
     reviews = [span for span in fake_tracing.spans if span.name == "Assembly Visual Layout Review"]
     returned = [span for span in fake_tracing.spans if span.name == "Assembly Return to Planner"]

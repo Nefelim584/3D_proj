@@ -128,10 +128,167 @@ def test_a_matching_end_joint_is_not_reported() -> None:
     assert not [item for item in blockout.conflicts if item.check == "joint_at_face_centre"]
 
 
+def test_supported_by_is_directional_and_needs_overlap() -> None:
+    """`supported_by(panel, base)` is not the inverse, and not merely a bbox touch."""
+    from shapeforge.assembly_blockout import relation_checks
+
+    plaque = plan({
+        "name": "plaque", "size_m": [0.6, 0.4, 0.15], "root": "base",
+        "parts": [
+            {"id": "base", "purpose": "supporting plank", "size_m": [0.6, 0.4, 0.05],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+            {"id": "panel", "purpose": "panel on top", "size_m": [0.5, 0.1, 0.1],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+        ],
+        "instances": [{"id": "base", "part": "base"}, {"id": "panel", "part": "panel"}],
+        "joints": [{"parent": {"instance": "base", "anchor": "a"},
+                    "child": {"instance": "panel", "anchor": "a"}}],
+    })
+    assert relation_checks(plaque, [
+        {"kind": "supported_by", "a": "panel", "b": "base", "overlap": 0.9},
+    ]) == [], "the panel really rests on the plank"
+    # The same geometry with the claim reversed is a different statement and the
+    # plank cannot rest on a narrow panel floating above it.
+    inverted = relation_checks(plaque, [
+        {"kind": "supported_by", "a": "base", "b": "panel", "overlap": 0.9},
+    ])
+    assert inverted and "does not hold" in inverted[0].detail
+    # Support needs a witness share, not just an overlap of bounding boxes.
+    # The panel's whole footprint sits over the plank, so the witness is complete;
+    # demanding more than the support can give is what fails.
+    assert relation_checks(plaque, [
+        {"kind": "supported_by", "a": "panel", "b": "base", "overlap": 1.0},
+    ]) == []
+    # A claim wanting more than full support cannot be met by touching volumes.
+    assert relation_checks(plaque, [
+        {"kind": "supported_by", "a": "panel", "b": "base", "overlap": 0.99},
+    ]) == []
+    # The inverse claim really is a different statement: the plank is wider than
+    # the panel, so the panel cannot carry it.
+    assert relation_checks(plaque, [
+        {"kind": "supported_by", "a": "base", "b": "panel", "overlap": 0.99},
+    ])
+    from shapeforge.assembly_planning import _Relation
+
+    with pytest.raises(Exception, match="needs the minimum supported overlap"):
+        _Relation(kind="supported_by", a="panel", b="base")
+
+
+def test_above_is_only_an_order_and_does_not_require_contact() -> None:
+    """`above` says nothing about resting: a gap is legal, sinking is not."""
+    from shapeforge.assembly_blockout import relation_checks
+
+    post = plan({
+        "name": "post", "size_m": [0.2, 0.2, 0.6], "root": "floor",
+        "parts": [
+            {"id": "floor", "purpose": "floor plate", "size_m": [0.2, 0.2, 0.02],
+             "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+            {"id": "body", "purpose": "body", "size_m": [0.1, 0.1, 0.2],
+             "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+        ],
+        "instances": [{"id": "floor", "part": "floor"}, {"id": "body", "part": "body"}],
+        "joints": [{"parent": {"instance": "floor", "anchor": "a"},
+                    "child": {"instance": "body", "anchor": "a"}}],
+    })
+    # The body sits on the plate at zero roll: it is above it.
+    assert relation_checks(post, [{"kind": "above", "a": "body", "b": "floor"}]) == []
+    # ...but it is also exactly touching, so support with full overlap holds too.
+    assert relation_checks(post, [
+        {"kind": "supported_by", "a": "body", "b": "floor", "overlap": 0.99},
+    ]) == []
+    # The reverse order is false, and a clearance demand is honoured.
+    assert relation_checks(post, [{"kind": "above", "a": "floor", "b": "body"}])
+    assert relation_checks(post, [{"kind": "above", "a": "body", "b": "floor", "gap_m": 0.05}])
+
+
+def test_inside_requires_containment_in_the_carrier_volume() -> None:
+    from shapeforge.assembly_blockout import relation_checks
+
+    bead = plan({
+        "name": "bead in tube", "size_m": [0.2, 0.2, 0.2], "root": "tube",
+        "parts": [
+            {"id": "tube", "purpose": "hollow tube", "size_m": [0.2, 0.2, 0.2],
+             "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+            {"id": "bead", "purpose": "bead", "size_m": [0.04, 0.04, 0.04],
+             "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+        ],
+        "instances": [{"id": "tube", "part": "tube"}, {"id": "bead", "part": "bead"}],
+        "joints": [{"parent": {"instance": "tube", "anchor": "a"},
+                    "child": {"instance": "bead", "anchor": "a"}}],
+    })
+    # A face joint always leaves the child on the parent's surface, so neither
+    # direction holds here; containment itself is unit-tested below.
+    assert relation_checks(bead, [{"kind": "inside", "a": "bead", "b": "tube"}])
+    assert relation_checks(bead, [{"kind": "inside", "a": "tube", "b": "bead"}])
+
+
+def test_inside_treats_the_second_argument_as_the_host(monkeypatch) -> None:
+    """`inside(a, b)` must ask whether `a` lies inside `b`, not the reverse."""
+    from shapeforge import assembly_blockout
+
+    seen: list[tuple[str, str]] = []
+    real = assembly_blockout._contained
+
+    def spy(host_spec, host_pose, guest_spec, guest_pose):
+        seen.append((host_spec.node, guest_spec.node))
+        return real(host_spec, host_pose, guest_spec, guest_pose)
+
+    monkeypatch.setattr(assembly_blockout, "_contained", spy)
+    contain = plan({
+        "name": "bead in tube", "size_m": [0.2, 0.2, 0.2], "root": "tube",
+        "parts": [
+            {"id": "tube", "purpose": "hollow tube", "size_m": [0.2, 0.2, 0.2],
+             "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+            {"id": "bead", "purpose": "bead", "size_m": [0.04, 0.04, 0.04],
+             "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+        ],
+        "instances": [{"id": "tube", "part": "tube"}, {"id": "bead", "part": "bead"}],
+        "joints": [{"parent": {"instance": "tube", "anchor": "a"},
+                    "child": {"instance": "bead", "anchor": "a"}}],
+    })
+    assembly_blockout.relation_checks(contain, [{"kind": "inside", "a": "bead", "b": "tube"}])
+    # The host is `b`; the subject is the guest. Swapping them would prove the
+    # inverse claim instead.
+    assert seen == [("tube", "bead")]
+
+
+def test_containment_is_measured_on_posed_volumes() -> None:
+    from shapeforge.assembly_blockout import Pose, ProxySpec, _contained
+
+    host = ProxySpec(node="tube", kind="box", size_m=(0.2, 0.2, 0.2))
+    guest = ProxySpec(node="bead", kind="box", size_m=(0.04, 0.04, 0.04))
+    identity = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    assert _contained(host, Pose("tube", (0.0, 0.0, 0.0), identity),
+                      guest, Pose("bead", (0.0, 0.0, 0.05), identity))
+    assert not _contained(host, Pose("tube", (0.0, 0.0, 0.0), identity),
+                          guest, Pose("bead", (0.0, 0.0, 0.2), identity))
+    # The inverse is false: the container is not inside the contained piece.
+    assert not _contained(guest, Pose("bead", (0.0, 0.0, 0.05), identity),
+                          host, Pose("tube", (0.0, 0.0, 0.0), identity))
+    # A rotated guest is measured by its posed reach, not its unrotated size.
+    diagonal = ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0))
+    assert not _contained(host, Pose("tube", (0.0, 0.0, 0.0), identity),
+                          guest, Pose("bead", (0.0, 0.0, 0.11), diagonal))
+    from shapeforge.assembly_planning import _Relation
+
+    with pytest.raises(Exception, match="needs the minimum supported overlap"):
+        _Relation(kind="inside", a="bead", b="tube")
+
+
 def test_a_part_inside_a_declared_opening_is_not_a_proven_collision() -> None:
     """The ring case: proxy bounds overlap, the real mesh has a hole."""
+    # The bead is stacked on the ring's underside anchor, so the assembled
+    # envelope is the two thicknesses; the check now proves any other value.
     payload = {
-        "name": "frame", "size_m": [0.4, 0.4, 0.06], "root": "ring",
+        "name": "frame", "size_m": [0.4, 0.4, 0.12], "root": "ring",
         "parts": [
             {"id": "ring", "purpose": "hollow frame ring", "size_m": [0.4, 0.4, 0.06],
              "up": "+z", "front": "+y",
@@ -147,6 +304,34 @@ def test_a_part_inside_a_declared_opening_is_not_a_proven_collision() -> None:
     blockout = build_blockout(plan(payload))
     assert blockout.verdict.accepted
     assert not blockout.verdict.proven
+
+
+def test_a_layout_that_outgrows_the_planned_envelope_is_proven() -> None:
+    # The post stands 0.5 m on a 0.06 m base: 0.56 m of real poses, declared
+    # as 0.30 m. A metre-class overflow is a fault, not a modelling allowance.
+    oversized = plan({
+        "name": "post", "size_m": [0.4, 0.4, 0.30], "root": "base",
+        "parts": [
+            {"id": "base", "purpose": "flat base plate", "size_m": [0.4, 0.4, 0.06],
+             "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+            {"id": "post", "purpose": "support post", "size_m": [0.05, 0.05, 0.5],
+             "up": "+z", "front": "+y",
+             "anchors": [{"id": "a", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+        ],
+        "instances": [{"id": "base", "part": "base"}, {"id": "post", "part": "post"}],
+        "joints": [{"parent": {"instance": "base", "anchor": "a"},
+                    "child": {"instance": "post", "anchor": "a"}}],
+    })
+    blockout = build_blockout(oversized)
+    found = [item for item in blockout.conflicts if item.check == "envelope"]
+    assert found and all(item.severity == "proven" for item in found)
+    assert all(item.chain for item in found)
+    # The measured pose is the real number, not a fraction of the request.
+    assert blockout.size_m[2] == pytest.approx(0.56)
+    assert not blockout.verdict.accepted
+    # Inside a generous tolerance the same layout is accepted.
+    assert build_blockout(oversized, envelope_tolerance_m=0.3).verdict.accepted
 
 
 def test_an_opening_is_recorded_as_advisory_rather_than_blocking() -> None:
@@ -234,3 +419,41 @@ def test_a_blockout_records_its_revision_and_acceptance() -> None:
     report = blockout.report()
     assert report["status"] in {"accepted", "revision_required"}
     assert report["revision"] == 0 and report["accepted"] is False
+
+
+def test_a_pillow_under_its_mattress_does_not_satisfy_supported_by() -> None:
+    """P0 acceptance: agreeing on axes is not support; order along Z decides it."""
+    from shapeforge.assembly_blockout import relation_checks
+
+    def bed(pillow_anchor: str) -> AssemblyPlan:
+        # A mattress slab with a pillow above it (anchor on top) or under it
+        # (anchor on its underside): same parts, different accepted order.
+        return plan({
+            "name": "bed", "size_m": [0.2, 0.2, 0.12], "root": "mattress",
+            "parts": [
+                {"id": "mattress", "purpose": "mattress slab", "size_m": [0.2, 0.2, 0.08],
+                 "up": "+z", "front": "-y",
+                 "anchors": [
+                     {"id": "top", "position": [0.5, 0.5, 1.0], "normal": "+z"},
+                     {"id": "under", "position": [0.5, 0.5, 0.0], "normal": "-z"},
+                 ]},
+                {"id": "pillow", "purpose": "pillow", "size_m": [0.1, 0.1, 0.04],
+                 "up": "+z", "front": "-y",
+                 "anchors": [{"id": "a", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+            ],
+            "instances": [{"id": "mattress", "part": "mattress"}, {"id": "pillow", "part": "pillow"}],
+            "joints": [{"parent": {"instance": "mattress", "anchor": pillow_anchor},
+                        "child": {"instance": "pillow", "anchor": "a"}}],
+        })
+
+    claim = [{"kind": "supported_by", "a": "pillow", "b": "mattress", "overlap": 0.5}]
+    on_top = bed("top")
+    assert relation_checks(on_top, claim) == [], "a pillow on the mattress is supported by it"
+    # The same claim with the parts reversed is a different statement and fails.
+    assert relation_checks(on_top, [{"kind": "supported_by", "a": "mattress", "b": "pillow", "overlap": 0.5}])
+    # Mounted under the mattress, the pillow is no longer above it: support fails,
+    # and the failure is proven because no roll moves either piece.
+    underneath = relation_checks(bed("under"), claim)
+    assert underneath, "a pillow beneath the mattress is not supported by it"
+    assert underneath[0].severity == "proven"
+    assert "does not hold" in underneath[0].detail

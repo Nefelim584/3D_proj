@@ -66,9 +66,23 @@ def test_recorded_model_replies_reach_the_same_checks_without_a_provider(tmp_pat
     recording = Path(before["outputs"]["replay"])
     calls = json.loads(recording.read_text())["calls"]
     assert json.loads(calls[0]["messages"][1]["content"]) == {"prompt": _PROMPT}
-    assert [entry["key"] for entry in calls[:3]] == ["plan/root/intent", "plan/root/construction", "plan/root/children"]
-    assert json.loads(calls[2]["messages"][1]["content"]) == json.loads(
-        calls[1]["reply"]["choices"][0]["message"]["content"]
+    assert [entry["key"] for entry in calls[:6]] == [
+        "plan/root/intent", "plan/root/check_intent", "plan/root/construction",
+        "plan/root/check_construction", "plan/root/children", "plan/root/check_children",
+    ]
+    # Each downstream node reads the previous accepted decision verbatim; a critic
+    # reads the record it checks, so only the chain's data nodes are compared.
+    by_key = {entry["key"]: entry for entry in calls}
+    construction = json.loads(by_key["plan/root/construction"]["messages"][1]["content"])
+    # The reply lacks the schema defaults; the accepted intent carries them.
+    assert construction["object"] == "Plaque"
+    assert construction["requirements"] == json.loads(
+        by_key["plan/root/intent"]["reply"]["choices"][0]["message"]["content"]
+    )["requirements"]
+    assert construction["forbidden"] == [] and construction["conflicts"] == []
+    children = json.loads(by_key["plan/root/children"]["messages"][1]["content"])
+    assert children == json.loads(
+        by_key["plan/root/construction"]["reply"]["choices"][0]["message"]["content"]
     )
     assert all("messages" not in step for step in before["metrics"]["steps"])
     if mode == "unused-reply":

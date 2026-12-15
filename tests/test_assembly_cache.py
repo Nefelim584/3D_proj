@@ -524,9 +524,11 @@ def test_resume_loads_the_saved_graph_and_skips_completed_nodes(tmp_path: Path) 
     assert not overlapping, f"{overlapping} was rebuilt after resume"
 
 
-@pytest.mark.parametrize(("needle", "call"), [("intent", "A1 intent"), ("geometry", "geometry:base")])
+@pytest.mark.parametrize(("operation", "call"), [
+    ("plan/root/intent", "A1 intent"), ("build_primary/base/geometry", "geometry:base"),
+])
 def test_resume_republishes_an_invalidated_decision_without_duplicating_the_graph(
-    tmp_path: Path, needle: str, call: str,
+    tmp_path: Path, operation: str, call: str,
 ) -> None:
     """A damaged record re-runs its node, re-expands the same ids once, and finishes."""
     import asyncio
@@ -546,7 +548,7 @@ def test_resume_republishes_an_invalidated_decision_without_duplicating_the_grap
 
     index = json.loads((cache / "index.json").read_text())
     key = next(k for k, record in index["records"].items()
-               if needle in record["identity"]["operation"] and record["state"] == "complete")
+               if record["identity"]["operation"] == operation and record["state"] == "complete")
     for artifact in (cache / index["records"][key]["path"]).parent.iterdir():
         artifact.write_bytes(b"corrupt")
 

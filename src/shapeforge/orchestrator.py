@@ -32,7 +32,7 @@ from shapeforge.assembly_agent import (
     material_inputs,
     review_assembly_layout,
 )
-from shapeforge.assembly_blockout import BlockoutError, build_blockout
+from shapeforge.assembly_blockout import BlockoutError, build_blockout, envelope_offenders
 from shapeforge.assembly_cache import AssemblyCache, CacheError, Identity, Record
 from shapeforge.assembly_measurements import MeasuredAssemblyClient, code_identity
 from shapeforge.assembly_passes import (
@@ -545,7 +545,12 @@ class GenerativeAgent(ToolAgent):
         planner = context.get_artifact(params["planner"])
         assembly = planner["assembly_plan"]
         try:
-            blockout = build_blockout(AssemblyPlan.model_validate(assembly))
+            # The envelope is a request, not an estimate: only the profile's own
+            # modelling allowance may widen it, never a silent fraction.
+            blockout = build_blockout(
+                AssemblyPlan.model_validate(assembly),
+                envelope_tolerance_m=_envelope_tolerance_m(assembly),
+            )
         except (BlockoutError, ValueError) as exc:
             raise GenerativeError(f"blockout cannot be built: {exc}") from exc
         report = blockout.report()
@@ -593,6 +598,18 @@ class GenerativeAgent(ToolAgent):
         trace["violations"] = [item.model_dump(mode="json") for item in violations]
         context.metadata["blockout"] = trace
         if blockout.verdict.proven:
+            # Hand the rejection to the decision that owns it: an envelope overflow
+            # is a sizing question, so the next round revises dimensions rather
+            # than re-deriving the whole plan from the transcript.
+            offenders = envelope_offenders(
+                AssemblyPlan.model_validate(assembly), _envelope_tolerance_m(assembly),
+            )
+            if offenders:
+                affected = sorted({name for names in offenders.values() for name in names})
+                context.variables["_axis_failure"] = (assembly, {
+                    "source": "envelope", "instances": affected,
+                    "diagnostic": "; ".join(blockout.verdict.proven),
+                })
             raise GenerativeError(
                 "blockout rejected the plan: " + "; ".join(blockout.verdict.proven)
             )
@@ -1173,6 +1190,17 @@ def _assembly_geometries(context: ExecutionContext) -> dict[str, dict[str, Any]]
             meshes[part_id] = geometry
             rank[part_id] = score
     return meshes
+
+
+def _envelope_tolerance_m(assembly: dict[str, Any]) -> float:
+    """How far a solved layout may differ from the planned envelope.
+
+    A metre is the acceptance threshold from P0, so the allowance is a small
+    fraction of the smallest declared extent with a floor; anything larger is
+    a real fault the blockout must prove.
+    """
+    smallest = min(max(float(value), 0.0) for value in assembly.get("size_m", ())) or 0.0
+    return max(0.002, smallest * 0.02)
 
 
 def _assembly_cache(

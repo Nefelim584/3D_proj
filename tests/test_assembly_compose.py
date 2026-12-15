@@ -23,6 +23,7 @@ import shapeforge.cli as cli
 from shapeforge.assembly import AssemblyDraft, AssemblyPlan
 from shapeforge.assembly_acceptance import verify_assembly_acceptance
 from shapeforge.assembly_agent import _validate_geometry, compose_assembly
+from shapeforge.assembly_blockout import posed_size_m
 from shapeforge.assembly_export import (
     AssemblySceneError,
     build_scene_document,
@@ -153,6 +154,17 @@ class ComposeModel(LLMClient):
         return {"choices": [{"message": {"content": json.dumps(payload)}}]}
 
 
+def _sync_envelope(draft: dict[str, Any]) -> None:
+    """Declare the envelope the draft's own parts actually span.
+
+    Because fixtures change part extents to set up a review or a repair, the
+    plan's `size_m` must follow them; otherwise these scenarios would measure the
+    envelope gate instead of what they are about.
+    """
+    plan = AssemblyDraft.model_validate(draft).to_plan()
+    draft["size_m"] = list(posed_size_m(plan))
+
+
 def _run(model: ComposeModel) -> ExecutionContext:
     return asyncio.run(Orchestrator(llm_client=model).run(
         "plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose"},
@@ -164,7 +176,12 @@ def test_pipeline_adds_a_composition_step_after_every_material() -> None:
     execution = _run(model)
 
     assert "error" not in execution.metadata, execution.metadata
-    assert model.calls[:3] == ["A1 intent", "A1 construction", "A1 children"]
+    assert model.calls[:3] == ["A1 intent", "A1 check_intent", "A1 construction"]
+    # Each recorded decision is checked once by an independent critic, in order,
+    # before the sizing work that depends on it starts.
+    assert [call for call in model.calls if call.startswith("A1 check_")] == [
+        "A1 check_intent", "A1 check_construction", "A1 check_children",
+    ]
     assert [call for call in model.calls if not call.startswith("A1 ")] == [
         "geometry:base", "geometry:panel",
         "material:base", "material:panel", "composition",
@@ -276,7 +293,12 @@ def test_persistent_collision_replans_and_only_regenerates_affected_parts(
     assert report["repair"]["replans"] == 1
     assert report["repair"]["model_calls"] == len(model.calls)
     assert len(report["repair"]["rounds"][0]["plan"]["instances"]) == 3
-    assert report["repair"]["retry_calls"] == len(model.calls) - 9 - 5
+    # Retries are the in-round retries plus every call after the first round; the
+    # first round is longer now that each decision is checked by a critic.
+    rounds = report["repair"]["rounds"]
+    assert report["repair"]["retry_calls"] == (
+        len(model.calls) - rounds[0]["model_calls"] + rounds[0]["retries_within_round"]
+    )
     assert verify_assembly_acceptance(report)["status"] == "ok"
 
 
@@ -441,15 +463,23 @@ def test_visual_review_gates_composition_after_preparing_parts(tmp_path, monkeyp
                     assert "previous_plan" not in repair
                     height = self.draft["parts"][1]["size_m"]
                     height[2] = .1 if converges else height[2] - .02
+                    _sync_envelope(self.draft)
             return await super().chat_with_functions(messages, functions, function_call)
 
     draft = deepcopy(DRAFT)
     draft["parts"][1]["size_m"][2] = .22
+    # The taller panel raises the assembled envelope; declare what the poses span
+    # so the blockout measures a consistent plan instead of a stale one.
+    _sync_envelope(draft)
     model = ReviewModel(draft=draft)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "_build_assembly_orchestrator", lambda args: Orchestrator(llm_client=model))
     out = tmp_path / "out"
-    code = cli.main(["assembly-compose", "Low plaque", "-o", str(out), "--no-blender", "--visual-review"])
+    # Five replans of a two-part scene exceed preview's 40-call ledger once each
+    # round re-checks the plan; this scenario is about the review gate, so give
+    # it the standard ledger rather than measuring the budget here.
+    code = cli.main(["assembly-compose", "Low plaque", "-o", str(out), "--no-blender", "--visual-review",
+                     "--quality", "standard"])
     report = _published_report(out, "diagnostics")
     rounds = report["repair"]["rounds"]
     assert rounds[0]["visual_review"]["verdict"] == "revise"
@@ -543,6 +573,7 @@ def test_visual_review_uses_mesh_silhouettes_and_repairs_only_rejected_geometry(
     draft = deepcopy(DRAFT)
     for part in draft["parts"]:
         part["size_m"][:2] = [.5, .5]
+    draft["size_m"] = [.5, .5, .15]
     draft["parts"][1]["purpose"] = "Panel with clipped corners"
     draft["instances"].reverse()  # Depth, not plan order, decides which surface is visible.
     model = SilhouetteModel(draft=draft)
@@ -601,11 +632,13 @@ def test_visual_approval_cannot_override_a_locked_joint_axis(
                 if repair := request.get("repair"):
                     assert "previous_plan" not in repair
                     self.draft["parts"][1]["size_m"] = repaired
+                    _sync_envelope(self.draft)
             return await super().chat_with_functions(messages, functions, function_call)
 
     draft = deepcopy(DRAFT)
     draft["parts"][0]["size_m"] = [.12, .08, .35]
     draft["parts"][1]["size_m"] = initial
+    _sync_envelope(draft)
     model = ApprovingModel(draft=draft)
     monkeypatch.chdir(tmp_path)
     execution = asyncio.run(Orchestrator(llm_client=model).run(
@@ -613,7 +646,12 @@ def test_visual_approval_cannot_override_a_locked_joint_axis(
         context={"assembly_stage": "compose", "visual_review": True},
     ))
     assert "error" not in execution.metadata
-    first, second = execution.metadata["assembly_repair"]["rounds"]
+    rounds = execution.metadata["assembly_repair"]["rounds"]
+    first, accepted = rounds[0], rounds[-1]
+    # A sizing repair can make the accepted plan inconsistent with its own envelope,
+    # so a follow-up round revises the envelope before the layout is accepted again.
+    assert rounds[-1]["route"]["action"] == "complete"
+    assert all(item["route"]["action"] == "replan" for item in rounds[:-1])
     assert first["visual_review"]["model_verdict"] == "approve"
     # The model approved, but the long axes could not reach the requested relation,
     # so geometry overrode it. The exact wording may be a size move or "cannot be X
@@ -625,7 +663,7 @@ def test_visual_approval_cannot_override_a_locked_joint_axis(
     assert first["visual_review"]["model_calls"] == (3 if invalid_relation else 2)
     assert first["retries_within_round"] == int(invalid_relation)
     assert first["composition"] == {}
-    assert second["visual_review"]["verdict"] == "approve"
+    assert accepted["visual_review"]["verdict"] == "approve"
     assert model.calls.count("geometry:panel") == 2
     assert model.calls.count("geometry:base") == 1
     assert model.calls.count("composition") == 1
@@ -658,6 +696,7 @@ def test_repair_cannot_trade_a_required_end_for_a_side_to_obtain_the_right_angle
     draft = deepcopy(DRAFT)
     draft["parts"][0]["size_m"] = [.08, .08, .12]
     draft["parts"][1]["size_m"] = [.04, .04, .23]
+    draft["size_m"] = [.12, .08, .35]
     model = EndJointModel(draft=draft)
     monkeypatch.chdir(tmp_path)
     result = asyncio.run(Orchestrator(llm_client=model).run(
@@ -700,6 +739,7 @@ def test_text_only_plan_repairs_long_axis_before_spending_geometry_calls(monkeyp
     draft = deepcopy(DRAFT)
     draft["parts"][0]["size_m"] = [.08, .08, .12]
     draft["parts"][1]["size_m"] = [.04, .04, .23]
+    draft["size_m"] = [.12, .08, .35]
     model = PlanningModel(draft=draft)
     monkeypatch.chdir(tmp_path)
     result = _run(model)

@@ -22,9 +22,10 @@ def _plan() -> dict[str, Any]:
         }
 
     # Crank and knob stack on the body's top; the two pads sit on its sides,
-    # so no two pieces share a contact point or overlap.
+    # so no two pieces share a contact point or overlap. The declared envelope is
+    # the three stacked thicknesses (0.08 x 3), matching the poses it builds.
     return {
-        "name": "hand coffee grinder", "size_m": [0.3, 0.17, 0.21], "root": "body",
+        "name": "hand coffee grinder", "size_m": [0.3, 0.17, 0.24], "root": "body",
         "parts": [part(p) for p in ("body", "crank", "knob", "pad")],
         "instances": [{"id": x, "part": p} for x, p in (
             ("body", "body"), ("crank", "crank"), ("knob", "knob"), ("left-pad", "pad"), ("right-pad", "pad"),

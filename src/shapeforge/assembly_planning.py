@@ -30,6 +30,7 @@ from .assembly_agent import (
     _locked_axis_conflict,
     _resolve_inferred_contacts,
 )
+from .assembly_blockout import relation_checks
 from .assembly_measurements import MeasuredAssemblyClient
 from .assembly_passes import MAX_NODES, Executor, Pass, StepKey, digest_inputs, validate_steps
 from .assembly_schema import with_refusal
@@ -46,6 +47,9 @@ class _Reply(BaseModel):
 class _Requirement(_Reply):
     id: Identifier
     target: Name
+    #: ``explicit`` is the user's own words; ``inferred`` follows from the role and
+    #: may never override it. The engine never promotes an inference to explicit.
+    source: Literal["explicit", "inferred"] = "explicit"
     count: int | None = Field(default=None, strict=True, gt=0)
     material: Name | None = None
     color: Name | None = None
@@ -63,14 +67,38 @@ class _Requirement(_Reply):
         return self
 
 
+class _Forbidden(_Reply):
+    target: Name
+    excludes: Name
+
+    @model_validator(mode="after")
+    def _distinct(self) -> _Forbidden:
+        if self.target.casefold() == self.excludes.casefold():
+            raise ValueError("a negated feature cannot be the object itself")
+        return self
+
+
+class _Conflict(_Reply):
+    requirement_ids: list[Identifier] = Field(min_length=2, max_length=8)
+    question: str = Field(min_length=1, max_length=400)
+
+
 class _Intent(_Reply):
     object: Name
     requirements: list[_Requirement] = Field(max_length=64)
+    forbidden: list[_Forbidden] = Field(default_factory=list, max_length=32)
+    conflicts: list[_Conflict] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def _unique(self) -> _Intent:
         if len({item.id for item in self.requirements}) != len(self.requirements):
             raise ValueError("requirement ids must be unique")
+        known = {item.id for item in self.requirements}
+        for conflict in self.conflicts:
+            if len(set(conflict.requirement_ids)) != len(conflict.requirement_ids):
+                raise ValueError("a conflict must name two different requirements")
+            if set(conflict.requirement_ids) - known:
+                raise ValueError(f"conflict names unknown requirements {sorted(set(conflict.requirement_ids) - known)}")
         return self
 
 
@@ -116,6 +144,35 @@ class _Face(_Reply):
     uv: tuple[UnitCoordinate, UnitCoordinate]
 
 
+class _Relation(_Reply):
+    """One directed relation between two instances of a joint.
+
+    ``a`` is the carrier: it supports, contains or aligns ``b``. The direction
+    is part of the answer, so ``supported_by`` cannot be satisfied by its
+    inverse, and a roll that agrees on axes while putting ``b`` overhead fails.
+    """
+
+    kind: Literal["supported_by", "inside", "above", "behind", "aligned_with", "parallel",
+                  "perpendicular", "mirrored_about"]
+    a: Identifier
+    b: Identifier
+    required: bool = True
+    gap_m: float | None = Field(default=None, ge=0.0, le=10.0)
+    overlap: float | None = Field(default=None, gt=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _witnessed(self) -> _Relation:
+        if self.a == self.b:
+            raise ValueError("a relation needs two different instances")
+        if self.required and self.kind in ("supported_by", "inside", "above") and self.overlap is None:
+            raise ValueError(f"{self.kind} needs the minimum supported overlap fraction")
+        return self
+
+
+class _Relations(_Reply):
+    relations: list[_Relation] = Field(min_length=1, max_length=8)
+
+
 class _Contact(_Reply):
     a: _Face
     b: _Face
@@ -123,6 +180,18 @@ class _Contact(_Reply):
 
 class _Binding(_Reply):
     designs: list[Identifier] = Field(min_length=1, max_length=MAX_PARTS)
+
+
+class _Verdict(_Reply):
+    passed: bool
+    violated: list[Identifier] = Field(default_factory=list, max_length=16)
+    discrepancy: str | None = Field(default=None, max_length=600)
+
+    @model_validator(mode="after")
+    def _explains_a_failure(self) -> _Verdict:
+        if not self.passed and not (self.discrepancy and self.discrepancy.strip()):
+            raise ValueError("a failed check needs a concrete discrepancy, not a preference")
+        return self
 
 
 class _Details(_Reply):
@@ -139,12 +208,17 @@ class _Decision:
 _DECISIONS = {
     "intent": _Decision(
         'What exactly was requested? Return {"object":"short name","requirements":[{"id":"r1",'
-        '"target":"singular role","count":2}]}. Only explicit facts: count, material, color, pattern, '
-        'shape, dimensions, feature (secondary relief), fabric (drape or cushion), constraint. Keep target '
-        'names in singular English snake_case. Do not design anything.', _Intent, 8192),
+        '"target":"singular role","count":2,"source":"explicit"}],"forbidden":[],"conflicts":[]}. '
+        'Record only facts the text states: count, material, color, pattern, shape, dimensions, feature '
+        '(secondary relief), fabric (drape or cushion), constraint. Mark source "explicit" only when the '
+        'words state it; use "inferred" for what the named object implies. Put a negation in forbidden as '
+        '{"target":"part or whole","excludes":"feature"}. Two explicit facts that cannot both hold go to '
+        'conflicts as {"requirement_ids":["r1","r2"],"question":"what to ask the user"}, never resolved '
+        'by guessing. Keep targets in singular English snake_case. Do not design anything.', _Intent, 12288),
     "construction": _Decision(
         'How does the object work? Return {"construction":"brief functional description"}. Preserve roles, '
-        'counts, exclusions and shape differences, not finishes, dimensions or coordinates.', _Construction, 4096),
+        'counts, forbidden exclusions and shape differences, not finishes, dimensions or coordinates. '
+        'A forbidden feature stays absent: never add it as an optional or assumed element.', _Construction, 4096),
     "children": _Decision(
         'What are the immediate components of this construction? Return {"children":[{"role":"shape and '
         'function","kind":"part","name":"singular_role","count":1}]}. Use kind group only for a separable '
@@ -162,12 +236,32 @@ _DECISIONS = {
         'only where meaningful: {"first":"id","second":"id","relation":"parallel" or "perpendicular",'
         '"first_contact":"end" or "side" or "any","second_contact":"end" or "side" or "any"}. '
         'No sizes or anchor coordinates.', _Connections, 12288),
+    "relations": _Decision(
+        'Which directed spatial relation holds between these two joined pieces? Return {"relations":['
+        '{"kind":"supported_by","a":"carrier instance","b":"carried instance","overlap":0.9}]}. '
+        'a is the carrier: it supports, contains or aligns b. Use supported_by for weight transfer, '
+        'inside for containment, above/behind for order along an axis, aligned_with/parallel/'
+        'perpendicular for axes, mirrored_about for a symmetric pair. Include gap_m only when the '
+        'distance matters. Return only relations the construction states, not decoration.', _Relations, 2048),
     "contact": _Decision(
         'Where do these two pieces meet? Return {"a":{"normal":"+z","uv":[0.5,0.5]},'
         '"b":{"normal":"-z","uv":[0.5,0.5]}}. Local outward faces in assembled XYZ, +Z up. '
         'UV fractions use yz for x, xz for y, xy for z. Space copies by their footprints and index.', _Contact, 512),
     "binding": _Decision('Which designs does this one explicit requirement concern? Return {"designs":["id"]}. '
                          'Do not transfer a finish to unrelated parts.', _Binding, 1024),
+    "check_intent": _Decision(
+        'Compare the request with the recorded intent. Return {"passed":true,"violated":[]} or '
+        '{"passed":false,"violated":["r1"],"discrepancy":"the concrete loss or invention"}. Report only '
+        'requirements the text states that are missing, invented facts, and negations turned into '
+        'mandatory parts. A preference is not a violation.', _Verdict, 4096),
+    "check_construction": _Decision(
+        'Can this construction perform the requested function with these requirements? Return '
+        '{"passed":true,"violated":[]} or {"passed":false,"violated":["r1"],"discrepancy":"why it cannot"}. '
+        'Judge function only; do not design or add requirements.', _Verdict, 4096),
+    "check_children": _Decision(
+        'Does this component tree contain the construction\'s parts and no others? Return {"passed":true,'
+        '"violated":[]} or {"passed":false,"violated":["role"],"discrepancy":"what is missing or invented"}. '
+        'Ignore naming style and decoration.', _Verdict, 4096),
     "details": _Decision('Which secondary relief features are requested on this design? Return detail with id, '
                          'purpose, face, kind, priority and depends_on for each. '
                          'No optional decoration.', _Details, 4096),
@@ -259,8 +353,23 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         if not context.user_prompt.strip():
             raise GenerativeError("prompt is required")
         return {"prompt": context.user_prompt.strip()}
+    if node == "check_intent":
+        return {"prompt": context.user_prompt.strip(), "intent": get("intent")}
+    if node == "check_construction":
+        return {"intent": get("intent"), "construction": get("construction")["construction"]}
+    if node == "check_children":
+        intent = get("intent")
+        return {"construction": get("construction")["construction"],
+                "explicit": [r for r in intent["requirements"] if r.get("source", "explicit") == "explicit"],
+                "children": get("children")["children"]}
     if node == "construction":
-        return get("intent")
+        # A conflict is a question for the user, never something to answer by design.
+        intent = get("intent")
+        if intent.get("conflicts"):
+            raise GenerativeError("unresolved requirement conflict: " + "; ".join(
+                f"{item['question']} ({', '.join(item['requirement_ids'])})" for item in intent["conflicts"]
+            ))
+        return intent
     if node == "children":
         if scope == "root":
             return get("construction")
@@ -268,9 +377,21 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         return {"construction": child["role"]}
     if node == "envelope":
         intent = get("intent")
-        return {"object": intent["object"], "dimensions": [
+        request = {"object": intent["object"], "dimensions": [
             {"target": r["target"], "dimensions": r["dimensions"]} for r in intent["requirements"] if "dimensions" in r
         ]}
+        # When the envelope itself is being revised, the extents already accepted for
+        # each design bound the answer: the object cannot be smaller than its parts.
+        cache = context.variables.get("_assembly_cache")
+        if cache and cache["conflict"].get("source") == "envelope":
+            extents = {
+                design["id"]: get("dimensions", design["id"])["size_m"]
+                for design in get("inventory")["designs"]
+                if context.artifacts.get(_id(context.session_id, "dimensions", design["id"]))
+            }
+            if extents:
+                request["design_extents_m"] = extents
+        return request
     inventory = get("inventory")
     designs = {d["id"]: d for d in inventory["designs"]}
     if node == "binding":
@@ -289,8 +410,19 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
             endpoints[end] = {"instance": instance, "role": designs[part]["role"], "copy": copies.index(instance) + 1,
                               "count": len(copies), **get("dimensions", part)}
         return endpoints
+    if node == "relations":
+        link = get("connections")["links"][params["index"]]
+        pieces = []
+        for index, instance in enumerate(link.values()):
+            part = next(i["part"] for i in inventory["instances"] if i["id"] == instance)
+            pieces.append({"instance": instance, "role": designs[part]["role"], "side": ("parent", "child")[index],
+                           **get("dimensions", part)})
+        return {"construction": get("construction")["construction"], "joint": pieces}
     facts = _facts(context, scope)
     if node == "dimensions":
+        # The envelope is an input to sizing, not a cap on it: a design may be the
+        # widest part, and a repair may legitimately grow the object. The blockout
+        # then proves the posed layout still fits what the plan declares.
         return {"design": designs[scope], "envelope_m": get("envelope")["size_m"],
                 "dimensions": [r["dimensions"] for r in facts if "dimensions" in r]}
     key = "feature" if node == "details" else "fabric"
@@ -298,6 +430,30 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
 
 
 def _validate(node: str, value: dict[str, Any], request: dict[str, Any]) -> None:
+    if node == "relations":
+        known = {piece["instance"] for piece in request["joint"]}
+        for relation in value["relations"]:
+            if {relation["a"], relation["b"]} - known:
+                raise ValueError(f"relation names instances outside this joint: {relation['a']}, {relation['b']}")
+        if len({(r["kind"], r["a"], r["b"]) for r in value["relations"]}) != len(value["relations"]):
+            raise ValueError("relation list repeats the same directed claim")
+        return
+    if node in ("check_intent", "check_construction", "check_children"):
+        known = {item["id"] for item in request.get("intent", {}).get("requirements", [])}
+        if node == "check_children":
+            # A missing piece is named by the requirement it fails to satisfy, and an
+            # invented one by the component name; both are recorded facts, so a critic
+            # cannot add a new mandatory item of its own.
+            known = {child.get("name") or str(index) for index, child in enumerate(request["children"])}
+            known |= {item["id"] for item in request["explicit"]}
+            known |= {item["target"] for item in request["explicit"]}
+        if set(value["violated"]) - known:
+            raise ValueError(f"verdict names unknown ids {sorted(set(value['violated']) - known)}")
+        if not value["passed"] and value["violated"]:
+            return
+        if value["passed"] and value["violated"]:
+            raise ValueError("a passing verdict cannot list violated items")
+        return
     if node == "children":
         names = set()
         for index, child in enumerate(value["children"]):
@@ -349,7 +505,17 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
     affected = set(conflict["instances"])
     designs = {i["part"] for i in cache["plan"]["instances"] if i["id"] in affected}
     source = conflict.get("source", "composition")
-    if source == "geometry":
+    # An envelope overflow is owned by the sizing decisions: the object envelope and
+    # the per-design extents that made it impossible. Every other node keeps its
+    # accepted answer, so the repair stays local to the question that was wrong.
+    if source == "envelope":
+        if node == "envelope":
+            pass
+        elif node == "dimensions" and scope in designs:
+            pass
+        else:
+            return None
+    elif source == "geometry":
         if node != "children" or not any(name.startswith(scope + "_") or scope == "root" for name in designs):
             return None
     elif node == "dimensions":
@@ -382,6 +548,8 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
     node, scope = params["node"], params["scope_id"]
     if node == "inventory":
         return _inventory(context)
+    if node in ("check_intent", "check_construction", "check_children"):
+        return await _critic(client, params, context)
     spec = _DECISIONS[node]
     request = params["input"]
     trace = context.metadata["assembly_planning"]
@@ -443,6 +611,49 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
     raise AssertionError("unreachable")
 
 
+async def _critic(client: MeasuredAssemblyClient, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+    """One independent check of one property, with no author's reasoning.
+
+    A critic can only reject: its violated ids must name a recorded requirement or
+    component, so a preference cannot become a new mandatory fact. A rejection
+    fails the node, and the orchestrator routes it to the decision that owns the
+    property instead of retrying the same critic.
+    """
+    node, scope = params["node"], params["scope_id"]
+    request = params["input"]
+    spec = _DECISIONS[node]
+    step_id = _id(context.session_id, node, scope)
+    record = context.metadata["decision_traces"][step_id]
+    trace = context.metadata["assembly_planning"]
+    cache = context.variables.get("_assembly_cache")
+    if cache is not None:
+        previous = cache["traces"]["decision_traces"].get(step_id)
+        if previous and previous["input_digest"] == record["input_digest"]:
+            # A repair that leaves this property untouched does not need the same
+            # verdict again; re-asking would spend calls without new information.
+            record["reused_from_round"] = cache["round"]
+            reused = cache["decisions"][step_id]
+            trace.setdefault("checks", {})[f"{node}:{scope}"] = reused
+            if not reused["passed"]:
+                raise GenerativeError(f"{node} rejected the plan: {reused['discrepancy']}")
+            return reused
+    schema = with_refusal(spec.reply.model_json_schema())
+    question = f"A1 {node}: {spec.question} Return only JSON or {{\"refusal\":\"reason\"}}."
+    before = client.model_calls
+    try:
+        payload = await _ask(client, f"A1 {node}", question, request, spec.max_bytes, schema=schema)
+    finally:
+        calls = client.model_calls - before
+        record["attempts"] += calls
+        trace["attempts"] += calls
+    value = spec.reply.model_validate(payload).model_dump(mode="json", exclude_none=True)
+    _validate(node, value, request)
+    trace.setdefault("checks", {})[f"{node}:{scope}"] = value
+    if not value["passed"]:
+        raise GenerativeError(f"{node} rejected the plan: {value['discrepancy']}")
+    return value
+
+
 def _part(context: ExecutionContext, design: dict[str, Any]) -> dict[str, Any]:
     session, key = context.session_id, design["id"]
     result = {"id": key, "purpose": design["role"], "up": "+z", "front": "-y",
@@ -490,7 +701,28 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
                 "diagnostic": proof[1], "axis_constraints": trace["axis_constraints"],
             })
             raise GenerativeError(proof[1])
-    if cache and not conflict.get("geometry_only") and conflict.get("source") != "axes":
+    relations = [
+        item for index in range(len(connections["links"]))
+        for item in (context.get_artifact(_id(session, "relations", f"link_{index}")) or {}).get("relations", ())
+    ]
+    if relations:
+        try:
+            failures = relation_checks(candidate, relations)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise GenerativeError(f"a claimed spatial relation cannot be checked: {exc}") from exc
+        if failures:
+            diagnostic = "; ".join(item.detail for item in failures)
+            trace["validation_errors"].append(diagnostic)
+            context.variables["_axis_failure"] = (plan, {
+                "source": "relations", "instances": sorted({str(item.node) for item in failures} |
+                                                           {str(item.other) for item in failures if item.other}),
+                "diagnostic": diagnostic,
+            })
+            raise GenerativeError(diagnostic)
+    if cache and not conflict.get("geometry_only") and conflict.get("source") not in ("axes", "envelope"):
+        # An envelope round may legitimately republish the same plan once the
+        # sizing decisions it depends on have been revised; the progress check
+        # belongs to the geometry sources, where the plan itself must change.
         if _conflict_signature(plan) == _conflict_signature(cache["plan"]):
             raise GenerativeError("the repair left the conflicting geometry unchanged")
         if conflict.get("source") == "geometry":
@@ -527,8 +759,12 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
         return all(s.status == StepStatus.COMPLETED for s in plan.steps if s.params.get("node") == kind)
 
     if node == "intent":
+        add("check_intent")
+    elif node == "check_intent":
         add("construction")
     elif node == "construction":
+        add("check_construction")
+    elif node == "check_construction":
         add("children", depth=0)
     elif node == "children":
         for index, child in enumerate(step.result["children"]):
@@ -539,7 +775,9 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
                     raise GenerativeError(f"unfinished children:{group}: depth limit {active_profile().planning_depth}")
                 add("children", group, parent=scope, index=index, depth=depth)
         if not added and done("children"):
-            add("inventory", parents=ids("children"))
+            add("check_children", parents=ids("children") + ids("construction"))
+    elif node == "check_children":
+        add("inventory", parents=ids("children") + [step.id])
     elif node in ("inventory", "binding"):
         inventory = context.get_artifact(_id(session, "inventory"))
         if node == "inventory":
@@ -565,6 +803,9 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
         for index, link in enumerate(step.result["links"]):
             sizes = list(dict.fromkeys(_id(session, "dimensions", designs[i]) for i in link.values()))
             add("contact", f"link_{index}", [step.id, _id(session, "inventory"), *sizes], index=index)
+            # One directed-relation decision per joint, checked on the solved poses.
+            add("relations", f"link_{index}", [step.id, _id(session, "inventory"), *sizes],
+                index=index, contact=_id(session, "contact", f"link_{index}"))
         # Name every upstream planning node: a resume must never publish a plan whose
         # intent, construction, composition or inventory was invalidated.
         add("plan", parents=[s.id for s in (*plan.steps, *added) if s.params.get("node") not in

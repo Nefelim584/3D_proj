@@ -20,6 +20,9 @@ def run_planning(client: LLMClient, prompt: str) -> ExecutionContext:
 def planning_reply(draft: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
     node = messages[0]["content"].split(":", 1)[0].split()[1]
     request = json.loads(messages[1]["content"])
+    if node.startswith("check_"):
+        # The flat scene below is complete by construction, so its critics pass.
+        return {"passed": True, "violated": []}
     if node == "intent":
         facts = []
         for part in draft["parts"]:
@@ -49,6 +52,13 @@ def planning_reply(draft: dict[str, Any], messages: list[dict[str, Any]]) -> dic
     if node == "connections":
         return {"root": draft["root"], "axis_relations": draft.get("axis_relations", []),
                 "links": [{k: endpoint["instance"] for k, endpoint in j.items()} for j in draft["joints"]]}
+    if node == "relations":
+        # A flat scene says nothing about load transfer, and support is proven on
+        # the solved poses, not asserted by the stand-in. Claim only that the two
+        # pieces stay aligned; the dedicated blockout tests cover real support.
+        parent, child = request["joint"]
+        return {"relations": [{"kind": "aligned_with", "a": child["instance"],
+                               "b": parent["instance"]}]}
     if node == "contact":
         joint = next(j for j in draft["joints"] if all(j[k]["instance"] == request[k]["instance"] for k in j))
         return {k: {"normal": v["normal"], "uv": v["uv"]} for k, v in joint.items()}

@@ -18,6 +18,7 @@ become the artifact a run releases.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Self
 
@@ -29,6 +30,9 @@ from .composition import draft_poses
 
 __all__ = [
     "Blockout",
+    "relation_checks",
+    "envelope_offenders",
+    "posed_size_m",
     "BlockoutConflict",
     "BlockoutError",
     "BlockoutVerdict",
@@ -50,7 +54,7 @@ ProxyKind = Literal["box", "cylinder", "capsule", "sections", "compound"]
 CheckKind = Literal[
     "support_above_seat", "duplicate_place", "joint_at_face_centre",
     "footprint_overhang", "proxy_overlap", "explicit_size", "planner_estimate",
-    "free_volume_occupied",
+    "free_volume_occupied", "envelope", "relation",
 ]
 Severity = Literal["proven", "possible", "advisory"]
 
@@ -202,6 +206,7 @@ def _proxy_for(plan: AssemblyPlan, design: DesignPlan | None, node: str, part_id
 def build_blockout(
     plan: AssemblyPlan, design: DesignPlan | None = None, *,
     explicit_size_m: tuple[float, float, float] | None = None,
+    envelope_tolerance_m: float = 0.0,
 ) -> Blockout:
     """Proxies from the plan, solved with the same chain the precise pass uses."""
     if len(plan.parts) > MAX_PROXIES:
@@ -223,7 +228,8 @@ def build_blockout(
     conflicts.extend(_joint_end_vs_side(plan, design))
     conflicts.extend(_footprint_fit(plan, proxies, poses))
     conflicts.extend(_proxy_overlaps(plan, proxies, poses))
-    conflicts.extend(_size_checks(plan, explicit_size_m))
+    conflicts.extend(_size_checks(plan, explicit_size_m, envelope_tolerance_m))
+    conflicts.extend(_envelope_checks(plan, poses, envelope_tolerance_m))
 
     verdict = _verdict(conflicts)
     bounds = _bounds(plan, poses)
@@ -251,15 +257,14 @@ def _bounds(plan: AssemblyPlan, poses: dict[str, Pose]) -> tuple[float, float, f
         pose = poses.get(instance.id)
         if pose is None:
             continue
-        size = parts[instance.part].size_m
+        # A rotation maps the local half-extents onto the world axes: the reach
+        # along world ``axis`` is half-extent[j] * |matrix[axis][j]| summed over
+        # the local axes. The size itself is a full extent, so it is halved once.
+        half = [max(size / 2, 1e-12) for size in parts[instance.part].size_m]
         for axis in range(3):
-            half = size[axis] / 2
-            if half == 0:
-                half = 1e-12
-            reaches = [half * abs(pose.matrix[axis][column]) for column in range(3)]
-            span = sum(reaches[:3])
-            lows[axis] = min(lows[axis], pose.center[axis] - span / 2)
-            highs[axis] = max(highs[axis], pose.center[axis] + span / 2)
+            span = sum(half[column] * abs(pose.matrix[axis][column]) for column in range(3))
+            lows[axis] = min(lows[axis], pose.center[axis] - span)
+            highs[axis] = max(highs[axis], pose.center[axis] + span)
     return (round(highs[0] - lows[0], 6), round(highs[1] - lows[1], 6),
             round(highs[2] - lows[2], 6))
 
@@ -545,12 +550,15 @@ def _separated(left: Pose, left_spec: ProxySpec, right: Pose, right_spec: ProxyS
 
 def _size_checks(
     plan: AssemblyPlan, explicit: tuple[float, float, float] | None,
+    tolerance_m: float = 0.0,
 ) -> list[BlockoutConflict]:
     if explicit is None:
         return []
     found: list[BlockoutConflict] = []
     for axis, (want, got) in enumerate(zip(explicit, plan.size_m, strict=True)):
-        if abs(want - got) <= max(want * 0.02, 1e-9):
+        # A hard request is the declared number, not a fraction of it; only the
+        # profile's own modelling tolerance may widen it.
+        if abs(want - got) <= max(tolerance_m, 1e-9):
             continue
         found.append(BlockoutConflict(
             check="explicit_size", severity="proven", node=plan.root,
@@ -560,6 +568,211 @@ def _size_checks(
             chain=(f"plan.size_m[{'xyz'[axis]}] = {got:.4f} m", f"requested {want:.4f} m"),
         ))
     return found
+
+
+def relation_checks(
+    plan: AssemblyPlan, relations: Sequence[Mapping[str, Any]],
+) -> list[BlockoutConflict]:
+    """Prove each claimed directed relation on the solved poses.
+
+    The first argument is the subject and the second the reference, so
+    ``supported_by(pillow, mattress)`` means the pillow rests on the mattress and
+    its inverse is a different claim. Each kind has its own test: support needs
+    contact and a footprint share, ``above`` is only an order along Z, and
+    ``inside`` is volumetric containment. Conflating them would reject sound
+    assemblies.
+    """
+    proxies = {instance.id: _proxy_for(plan, None, instance.part, instance.part) for instance in plan.instances}
+    poses = {key: Pose(key, pose.center, pose.matrix) for key, pose in draft_poses(plan).items()}
+    found: list[BlockoutConflict] = []
+    movable = {instance.id: _roll_can_move(plan, instance.id) for instance in plan.instances}
+    for relation in relations:
+        kind = relation["kind"]
+        a, b = relation["a"], relation["b"]
+        swing = movable.get(a, False) or movable.get(b, False)
+        if a not in poses or b not in poses:
+            found.append(BlockoutConflict(
+                check="relation", severity="proven", node=str(a), other=str(b),
+                detail=f"{kind} names an instance outside the plan: {a} or {b}",
+            ))
+            continue
+        if kind in ("parallel", "perpendicular", "aligned_with", "mirrored_about"):
+            # Axis relations are already proved against every admissible roll by
+            # the axis solver; here only the claim's identity is checked.
+            continue
+        if kind == "inside":
+            # ``inside(a, b)`` is "a lies inside b": the second argument is the host.
+            if not _contained(proxies[b], poses[b], proxies[a], poses[a]):
+                found.append(_relation_failure(kind, a, b, f"{a} is not contained in {b}", movable=swing))
+            continue
+        if kind == "above":
+            # Order only: the subject must clear the reference, with an optional gap.
+            gap = float(relation.get("gap_m") or 0.0)
+            subject_low = _low(poses[a], proxies[a], _UP)
+            reference_high = _high(poses[b], proxies[b], _UP)
+            if subject_low < reference_high + gap - 1e-6:
+                found.append(_relation_failure(
+                    kind, a, b,
+                    f"{a} starts at {subject_low:.4f} m, below {b} ending at {reference_high:.4f} m",
+                    movable=swing,
+                ))
+            continue
+        if kind == "behind":
+            # Front is -Y, so behind is +Y: the subject must clear the reference's back.
+            gap = float(relation.get("gap_m") or 0.0)
+            subject_front = _low(poses[a], proxies[a], 1)
+            reference_back = _high(poses[b], proxies[b], 1)
+            if subject_front < reference_back + gap - 1e-6:
+                found.append(_relation_failure(
+                    kind, a, b,
+                    f"{a} starts at y={subject_front:.4f} m, in front of {b} ending at y={reference_back:.4f} m",
+                    movable=swing,
+                ))
+            continue
+        # ``supported_by(a, b)``: b carries a, so they touch and a sits over b.
+        gap = float(relation.get("gap_m") or 0.0)
+        subject_low = _low(poses[a], proxies[a], _UP)
+        carrier_high = _high(poses[b], proxies[b], _UP)
+        if subject_low < carrier_high - gap - 1e-6:
+            found.append(_relation_failure(
+                kind, a, b,
+                f"{a} reaches down to {subject_low:.4f} m while {b} ends at {carrier_high:.4f} m",
+                movable=swing,
+            ))
+            continue
+        if subject_low - carrier_high > gap + 1e-6:
+            found.append(_relation_failure(
+                kind, a, b, f"{a} floats above {b} by more than the allowed gap",
+                movable=swing,
+            ))
+            continue
+        wanted = relation.get("overlap")
+        if wanted is None:
+            continue
+        share = _supported_share(poses[b], proxies[b], poses[a], proxies[a])
+        if share + 1e-9 < float(wanted):
+            found.append(_relation_failure(
+                kind, a, b, f"{a} is supported over {share:.2f} of its footprint, below the required {wanted:.2f}",
+                movable=swing,
+            ))
+    return found
+
+
+def _relation_failure(
+    kind: str, a: str, b: str, detail: str, *, movable: bool,
+) -> BlockoutConflict:
+    """A failed claim on the draft poses is proven only when no roll could move it."""
+    return BlockoutConflict(
+        check="relation", severity="possible" if movable else "proven",
+        node=str(a), other=str(b), detail=f"{kind}({a}, {b}) does not hold: {detail}",
+        task=(f"check {kind}({a}, {b}) on the composed scene after roll" if movable else None),
+    )
+
+
+def _reach(pose: Pose, spec: ProxySpec, axis: int) -> float:
+    """Half-extent of one piece along a world axis, after its rotation."""
+    return sum(spec.size_m[column] / 2 * abs(pose.matrix[axis][column]) for column in range(3))
+
+
+def _low(pose: Pose, spec: ProxySpec, axis: int) -> float:
+    return pose.center[axis] - _reach(pose, spec, axis)
+
+
+def _high(pose: Pose, spec: ProxySpec, axis: int) -> float:
+    return pose.center[axis] + _reach(pose, spec, axis)
+
+
+def _contained(host: ProxySpec, host_pose: Pose, guest: ProxySpec, guest_pose: Pose) -> bool:
+    """Whether the guest's whole volume lies inside the host's, in posed world space."""
+    return all(
+        _low(guest_pose, guest, axis) >= _low(host_pose, host, axis) - 1e-6
+        and _high(guest_pose, guest, axis) <= _high(host_pose, host, axis) + 1e-6
+        for axis in range(3)
+    )
+
+
+def _supported_share(
+    carrier: Pose, carrier_spec: ProxySpec, subject: Pose, subject_spec: ProxySpec,
+) -> float:
+    """Fraction of the subject's footprint that sits over the carrier."""
+    share = 1.0
+    for axis in (0, 1):
+        low = max(_low(subject, subject_spec, axis), _low(carrier, carrier_spec, axis))
+        high = min(_high(subject, subject_spec, axis), _high(carrier, carrier_spec, axis))
+        width = _high(subject, subject_spec, axis) - _low(subject, subject_spec, axis)
+        share *= max(0.0, high - low) / width if width > 0 else 0.0
+    return share
+
+
+def _envelope_checks(
+    plan: AssemblyPlan, poses: dict[str, Pose], tolerance_m: float,
+) -> list[BlockoutConflict]:
+    """The draft poses must not exceed the planned envelope.
+
+    The draft is the zero-roll layout; the placed scene still chooses a roll for
+    every joint. A joint that can swing may bring the layout inside the envelope,
+    so only an immovable overflow is ``proven``. A movable one stays a candidate
+    with the precise task that settles it, exactly as a draft proxy overlap does.
+    """
+    found: list[BlockoutConflict] = []
+    measured = _bounds(plan, poses)
+    fixed = not any(_roll_can_move(plan, instance.id) for instance in plan.instances)
+    for axis in range(3):
+        over = measured[axis] - plan.size_m[axis]
+        if over <= max(tolerance_m, 1e-9):
+            continue
+        found.append(BlockoutConflict(
+            check="envelope", severity="proven" if fixed else "possible",
+            node=plan.root,
+            task=None if fixed else "measure the composed scene against the planned envelope after roll",
+            detail=(
+                f"draft layout on {'xyz'[axis]} spans {measured[axis]:.4f} m, "
+                f"beyond the planned {plan.size_m[axis]:.4f} m by {over:.4f} m"
+                + ("" if fixed else "; rolls may still reduce it")
+            ),
+            chain=(
+                f"plan.size_m[{'xyz'[axis]}] = {plan.size_m[axis]:.4f} m",
+                f"draft bounds on {'xyz'[axis]} = {measured[axis]:.4f} m",
+                f"profile tolerance = {tolerance_m:.4f} m",
+            ),
+        ))
+    return found
+
+
+def envelope_offenders(
+    plan: AssemblyPlan, tolerance_m: float = 0.0,
+) -> dict[str, list[str]]:
+    """Instances whose own extent pushes the draft past the planned envelope.
+
+    The engine needs the owner of an overflow, not only the fact: a design whose
+    own size on an axis is wider than the whole declared envelope is what the
+    dimensions decision must revisit.
+    """
+    poses = {key: Pose(key, pose.center, pose.matrix) for key, pose in draft_poses(plan).items()}
+    measured = _bounds(plan, poses)
+    offenders: dict[str, list[str]] = {}
+    for axis in range(3):
+        over = measured[axis] - plan.size_m[axis]
+        if over <= max(tolerance_m, 1e-9):
+            continue
+        axis_name = "xyz"[axis]
+        named = [
+            instance.id for instance in plan.instances
+            if any(part.id == instance.part and part.size_m[axis] > plan.size_m[axis] + tolerance_m - 1e-9
+                   for part in plan.parts)
+        ]
+        offenders[axis_name] = named or [plan.root]
+    return offenders
+
+
+def posed_size_m(plan: AssemblyPlan) -> tuple[float, float, float]:
+    """The envelope the solved poses actually span, in metres.
+
+    This is the same measurement the blockout compares with ``plan.size_m``, so
+    a caller can declare an envelope that matches the geometry it builds.
+    """
+    poses = {key: Pose(key, pose.center, pose.matrix) for key, pose in draft_poses(plan).items()}
+    return _bounds(plan, poses)
 
 
 def orientation_chain(plan: AssemblyPlan) -> dict[str, tuple[tuple[float, float, float], ...]]:
