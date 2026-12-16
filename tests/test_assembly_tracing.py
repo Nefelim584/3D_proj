@@ -155,15 +155,17 @@ def test_planner_span_contains_result_and_attempt_evidence(fake_tracing: FakeCli
 
     planner = next(span for span in fake_tracing.spans if span.name == "Assembly Planning")
     # Decision nodes plus one independent critic each; a relation per joint; one
-    # interface per design and one proportion per group. Every call is counted,
-    # including the interface decision that used to bypass the shared path.
-    assert planner.output == {"trace": {"attempts": 13, "validation_errors_count": 0}}
+    # interface per design; one proportion per group; and FIX-09's class and method
+    # for each of the two designs. Every call is counted, including the interface
+    # and shape decisions that used to run outside the shared path.
+    assert planner.output == {"trace": {"attempts": 17, "validation_errors_count": 0}}
     assert all("input" not in span.inputs for span in fake_tracing.spans if span.name.startswith("A1 "))
 
 
 def test_every_a1_decision_keeps_its_own_label() -> None:
     """A new A1 node must not collapse into a generic pipeline label in the report."""
-    for name in ("A1 proportions", "A1 interface", "A1 relations", "A1 dimensions", "A1 contact"):
+    for name in ("A1 proportions", "A1 interface", "A1 relations", "A1 dimensions", "A1 contact",
+                 "A1 shape_class", "A1 shape_method"):
         assert tracing._label(name) == name
         # The scoped form is what the span actually carries: "A1 dimensions: base".
         assert tracing._label(f"{name}: base") == name
@@ -218,7 +220,12 @@ def test_visual_review_traces_preview_and_bounded_return_to_planner(
         async def chat_with_functions(self, messages, functions, function_call="auto"):
             system = messages[0]["content"]
             user = messages[1]["content"]
-            if system.startswith("Describe the expected spatial arrangement"):
+            if system.startswith("Describe only what you can see"):
+                payload = {"subject": "a plaque", "components": ["base", "pad"],
+                           "arrangement": "the pad rests on the base"}
+            elif system.startswith("You are given what the image was recognised as"):
+                payload = {"matches": True, "discrepancies": [], "unobservable": []}
+            elif system.startswith("Describe the expected spatial arrangement"):
                 payload = {"expected_layout": "Total height below 0.06m"}
             elif system.startswith("Review a proposed part layout"):
                 too_tall = json.loads(user[0]["text"])["zero_roll_size_m"][2] > .06

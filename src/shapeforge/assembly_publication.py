@@ -118,6 +118,16 @@ def _publication_status(report: dict[str, Any]) -> PublicationStatus:
         return "unverified"
     if conformance != "ok" or report["export"]["status"] != "ok":
         return "unverified"
+    # A technically perfect bundle with a rejected scene is not an accepted result:
+    # the independent verdict is a gate, not a note. An unverified scene is likewise
+    # not accepted, because an unrun check is not evidence of correctness. A run that
+    # never asked for a scene verdict carries no claim to make, so it keeps the
+    # technical outcome.
+    scene = (report.get("scene") or {}).get("status")
+    if scene == "rejected":
+        return "rejected"
+    if scene == "unverified" and (report.get("scene") or {}).get("requested"):
+        return "unverified"
     return "accepted"
 
 
@@ -177,7 +187,9 @@ class AssemblyAttempt:
             "technical": "failed" if status == "failed" else technical,
             "independent": (report["conformance"]["status"]
                             if report["conformance"].get("source") == "file" else "unverified"),
-            "visual": "unverified",
+            # A scene verdict exists only when the two independent passes ran; the
+            # absence of one is "unverified", never a silent approval.
+            "visual": (report.get("scene") or {}).get("status", "unverified"),
         }
         if strict and status != "accepted" and report["status"] == "ok":
             detail = ", ".join(

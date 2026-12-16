@@ -977,6 +977,17 @@ def _build_assembly_report(
     for section in ("nodes", "blockout", "unfinished", "budget_exceeded", "primary_acceptance", "details", "soft"):
         if section in metadata:
             report[section] = metadata[section]
+    # The independent scene verdict, kept apart from the technical ones. A missing
+    # reading is "unverified", so an unrun check never reads as an approval.
+    review = metadata.get("visual_review") or {}
+    report["scene"] = {
+        "status": review.get("scene_status", "unverified"),
+        # Whether this run asked for a scene verdict at all: an unrequested check is
+        # not a failed one, but a requested and unrun check is unverified.
+        "requested": bool(metadata.get("visual_review")),
+        "reading": review.get("reading"),
+        "verdict": review.get("scene_verdict"),
+    }
     if geometry:
         report["geometry"] = metadata.get("geometry", {})
         report["outputs"].update(geometry=None, blend=None)

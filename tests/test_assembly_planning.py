@@ -255,6 +255,114 @@ def test_the_body_class_and_build_method_are_separate_decisions(tmp_path):
         _ShapeClass.model_validate({"kind": "rigid", "reason": "x", "size_m": [1, 1, 1]})
 
 
+def test_a_geometry_that_ignores_the_chosen_method_is_refused():
+    """FIX-09 acceptance: an unavailable approach is a local method task, not a box."""
+    from shapeforge.assembly_agent import _method_mismatch, _validate_geometry
+
+    part = {"id": "post", "anchors": [], "size_m": [0.05, 0.05, 0.3], "shape_method": "revolve"}
+    box = {"part": "post", "method": "procedural",
+           "base": {"op": "extrude", "profile": {"kind": "rect", "width_m": .05, "depth_m": .05}}}
+    # A plain extrude box cannot stand in for a turned body: the check names both
+    # the decided approach and what arrived, so the next answer is a local change.
+    message = _method_mismatch("revolve", box)
+    assert message and "decided as 'revolve'" in message and "'extrude'" in message
+    with pytest.raises(ValueError, match="decided as 'revolve'"):
+        _validate_geometry(box, part, decided_method="revolve")
+    # The same payload is accepted when the design was decided as an extrusion.
+    assert _method_mismatch("extrude", box) is None
+    # A mesh answer is refused for a procedural decision and vice versa.
+    mesh = {"part": "post", "method": "mesh", "vertices": [], "faces": []}
+    assert "needs ['procedural']" in (_method_mismatch("revolve", mesh) or "")
+    assert "needs ['mesh']" in (_method_mismatch("mesh", box) or "")
+    # No decision means no constraint: an older plan without a class still builds.
+    assert _method_mismatch(None, box) is None
+
+
+def test_a_feature_graph_cannot_substitute_for_the_chosen_method():
+    """FIX-09 end to end: the executor path must still honour the decision."""
+    import asyncio
+
+    from shapeforge.assembly_agent import generate_assembly_part
+    from shapeforge.generative import GenerativeError
+
+    plan = {
+        "name": "post", "size_m": [0.05, 0.05, 0.3], "root": "post",
+        "parts": [{"id": "post", "purpose": "turned post", "size_m": [0.05, 0.05, 0.3],
+                   "up": "+z", "front": "-y", "anchors": [],
+                   "shape_kind": "revolved", "shape_method": "revolve"}],
+        "instances": [{"id": "post", "part": "post"}],
+        "joints": [],
+    }
+
+    class FlatGraph(LLMClient):
+        """Answers every geometry question with an extruded box graph."""
+
+        model = "flat-graph"
+        supports_json_schema = True
+
+        def __init__(self):
+            self.prompts: list[str] = []
+
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            self.prompts.append(messages[0]["content"][:60])
+            payload = {"part": "post", "method": "features", "output": "body", "operations": [
+                {"id": "profile", "op": "profile", "inputs": {}, "result": "profile"},
+                {"id": "body", "op": "extrude", "inputs": {"profile": "profile"}, "result": "body"},
+            ]}
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    trace: dict = {}
+    with pytest.raises(GenerativeError) as caught:
+        asyncio.run(generate_assembly_part(FlatGraph(), plan, "post", trace, prompt="a turned post"))
+    # The refusal names the decision and what arrived, so the next answer is a local
+    # change of approach rather than another attempt at the same box.
+    assert "decided as 'revolve'" in str(caught.value)
+    # It was a validation failure, not a silent acceptance: the rejected graph was
+    # recorded so the trace shows exactly what was refused, and no mesh was stored.
+    assert trace.get("validation_errors") and "decided as 'revolve'" in trace["validation_errors"][0]
+    assert trace["rejected_payloads"][0]["method"] == "features"
+    assert "method" not in trace and "vertices_m" not in trace
+
+
+def test_a_box_mesh_cannot_satisfy_an_asymmetric_brief():
+    """FIX-10 end to end: the geometry node refuses the form, not just the helper."""
+    import asyncio
+
+    from shapeforge.assembly_agent import generate_assembly_part
+    from shapeforge.generative import GenerativeError
+
+    plan = {
+        "name": "panel", "size_m": [0.1, 0.1, 0.05], "root": "panel",
+        "parts": [{"id": "panel", "purpose": "irregular carved panel", "size_m": [0.1, 0.1, 0.05],
+                   "up": "+z", "front": "-y", "anchors": [],
+                   "shape_kind": "rigid", "shape_method": "mesh"}],
+        "instances": [{"id": "panel", "part": "panel"}],
+        "joints": [],
+    }
+    # The request format is normalized vertices plus faces; the engine scales them to
+    # the declared extents, so this is a box of the planned size.
+    flat = {"method": "mesh",
+            "vertices": [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+                         [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
+            "faces": [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+                      [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]]}
+
+    class BoxModel(LLMClient):
+        model = "box"
+        supports_json_schema = True
+
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            return {"choices": [{"message": {"content": json.dumps({"part": "panel", **flat})}}]}
+
+    trace: dict = {}
+    with pytest.raises(GenerativeError) as caught:
+        asyncio.run(generate_assembly_part(BoxModel(), plan, "panel", trace, prompt="irregular carved panel"))
+    # The engine, not the model, judged the shape, and the reason names the property.
+    assert "asymmetry failed" in str(caught.value)
+    assert trace["form_failure"]["name"] == "asymmetry"
+    assert any(item["name"] == "asymmetry" and not item["passed"] for item in trace["form"])
+
+
 def test_the_relation_prompt_uses_the_direction_the_engine_checks():
     """The model's contract is the engine's contract: a subject-first relation.
 

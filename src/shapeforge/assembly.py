@@ -97,6 +97,9 @@ class AnchorSpec(_AssemblyModel):
 class SurfaceIntent(_AssemblyModel):
     description: Purpose
     visible_pattern: StrictBool
+    #: FIX-11: the finish still needs an artistic choice beyond what the request
+    #: states, so colour, pattern and coating are decided as separate questions.
+    artistic_choice: StrictBool = False
 
 
 class SoftIntent(_AssemblyModel):

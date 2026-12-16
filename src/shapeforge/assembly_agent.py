@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
 from .assembly import AssemblyPlan
 from .assembly_budget import (
@@ -21,6 +21,7 @@ from .assembly_budget import (
     procedural_limit,
     revolve_profile_limit,
 )
+from .assembly_form import check_primary_form, failing, requires_asymmetry
 from .assembly_limits import check_prompt_budget
 from .assembly_measurements import MeasuredAssemblyClient
 from .assembly_preview import preview_layout
@@ -210,6 +211,34 @@ class _LayoutIntent(BaseModel):
     axis_relations: list[_AxisIntent] = Field(default_factory=list, max_length=12)
 
 
+class _SceneReading(BaseModel):
+    """What the image shows, described without knowing what it was meant to be."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    subject: _Text
+    components: list[_Text] = Field(max_length=32)
+    arrangement: _Text
+
+
+class _SceneVerdict(BaseModel):
+    """The second, independent check: does the reading match the intent?"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    matches: bool = Field(strict=True)
+    discrepancies: list[_Text] = Field(default_factory=list, max_length=12)
+    unobservable: list[_Text] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def _explains(self) -> _SceneVerdict:
+        if not self.matches and not (self.discrepancies or self.unobservable):
+            raise ValueError("a mismatch needs a concrete discrepancy or an unobservable property")
+        if self.matches and (self.discrepancies or self.unobservable):
+            raise ValueError("a matching verdict cannot also report a discrepancy")
+        return self
+
+
 class _LayoutReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -380,6 +409,58 @@ async def review_assembly_layout(
     finally:
         trace["model_calls"] += trace["attempts"]
     trace.update(result)
+    return result
+
+
+_SCENE_READING = """Describe only what you can see in this image. Do not guess what the object was meant
+to be, do not name materials you cannot see, and do not judge quality. Return only
+{"subject":"what the object appears to be","components":["visible parts"],"arrangement":"how they sit"}."""
+
+_SCENE_VERDICT = """You are given what the image was recognised as, and the intent it must satisfy.
+Decide only whether the recognised scene is consistent with the intent. Use the reading as
+the evidence; do not re-inspect the image, do not propose a redesign, and do not assume a
+property the reading does not state. Return only {"matches":true,"discrepancies":[]} or
+{"matches":false,"discrepancies":["concrete difference"],"unobservable":["property the view cannot show"]}.
+A property you cannot observe is reported as unobservable, never as a pass."""
+
+
+async def read_scene(
+    client: LLMClient | None, image: str, trace: dict[str, Any],
+) -> dict[str, Any]:
+    """First independent pass: what is in the picture, with no intent supplied."""
+    payload = await _ask(
+        client, "A4 Scene Reading", _SCENE_READING, {}, 2048, image=image,
+        schema=with_refusal(_SceneReading.model_json_schema()),
+    )
+    try:
+        reading = _SceneReading.model_validate(payload)
+    except ValidationError as exc:
+        raise GenerativeError(f"invalid scene reading: {_describe_validation(exc)}") from exc
+    result = reading.model_dump(mode="json")
+    trace["reading"] = result
+    return result
+
+
+async def verify_scene(
+    client: LLMClient | None, intent: str, reading: dict[str, Any], trace: dict[str, Any],
+) -> dict[str, Any]:
+    """Second independent pass: does the recognised scene match the stated intent?
+
+    The critic sees the reading and the intent, never the generator's own answers or a
+    previous verdict, so agreement cannot be manufactured from the author's reasoning.
+    """
+    payload = await _ask(
+        client, "A4 Scene Verdict", _SCENE_VERDICT,
+        {"intent": intent, "recognised": reading}, 2048,
+        schema=with_refusal(_SceneVerdict.model_json_schema()),
+    )
+    try:
+        verdict = _SceneVerdict.model_validate(payload)
+    except ValidationError as exc:
+        raise GenerativeError(f"invalid scene verdict: {_describe_validation(exc)}") from exc
+    result = verdict.model_dump(mode="json")
+    # Kept apart from the layout verdict this node already records.
+    trace["scene_verdict"] = result
     return result
 
 
@@ -797,9 +878,72 @@ class _ProfileContactError(ValueError):
     """The model needs a new cross-section, not a copy of the rejected samples."""
 
 
-def _validate_geometry(payload: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
+#: The decision names an approach in its own vocabulary; the geometry payload names
+#: the executor that realises it. Only listed pairs are interchangeable.
+_METHOD_EXECUTORS: dict[str, frozenset[str]] = {
+    # An extrusion is a constant cross-section, so a straight mesh realises the same
+    # form; every other approach is a shape a box cannot stand in for.
+    "extrude": frozenset({"procedural", "mesh"}),
+    "revolve": frozenset({"procedural"}),
+    "loft": frozenset({"procedural"}),
+    "sweep": frozenset({"procedural", "features"}),
+    "bend": frozenset({"procedural", "features"}),
+    "sculpt": frozenset({"procedural", "features"}),
+    "mesh": frozenset({"mesh"}),
+}
+
+
+def _method_mismatch(
+    decided: str | None, payload: dict[str, Any], *, plan: FeaturePlan | None = None,
+) -> str | None:
+    """Why this payload does not realise the chosen approach, or ``None``.
+
+    A chosen approach is a requirement, not a hint: a model that answers an
+    ``extrude`` box for a body decided as ``revolve`` has not built the design, and
+    accepting the mesh would silently replace the decided form. A feature graph is
+    checked on its first operation, because that is the operation that creates the
+    body the rest of the graph edits.
+    """
+    if decided is None:
+        return None
+    allowed = _METHOD_EXECUTORS.get(decided)
+    if allowed is None:
+        return None
+    executor = "features" if plan is not None else payload.get("method")
+    if executor == "features":
+        # A feature graph realises whatever its opening operation builds. That
+        # operation must be the decided one (or, for an extrusion, an equivalent
+        # one), otherwise the graph makes a different body under the same name.
+        first = plan.operations[0].op if plan is not None and plan.operations else None
+        equivalent = {"extrude": {"extrude", "revolve"}, "revolve": {"revolve"},
+                      "loft": {"loft"}, "sweep": {"sweep", "bend"}, "bend": {"bend", "sweep"},
+                      "sculpt": {"sculpt", "displace"}, "mesh": {"extrude", "revolve", "loft", "sweep"}}
+        if first not in equivalent.get(decided, {decided}):
+            return (f"the design was decided as {decided!r}, but the feature graph opens with "
+                    f"{first!r}; start from {decided} or change the approach")
+        return None
+    if executor not in allowed:
+        return (f"the design was decided as {decided!r}, which needs {sorted(allowed)}, "
+                f"but the geometry is {executor!r}")
+    if decided in ("revolve", "loft", "sweep", "bend", "sculpt") and executor == "procedural":
+        base = payload.get("base")
+        operation = base.get("op") if isinstance(base, dict) else None
+        if operation != decided:
+            return (f"the design was decided as {decided!r}, but the base operation is {operation!r}; "
+                    f"change the approach or return a {decided} operation")
+    return None
+
+
+def _validate_geometry(
+    payload: dict[str, Any], part: dict[str, Any], *, decided_method: str | None = None,
+) -> dict[str, Any]:
     if payload.get("part") != part["id"]:
         raise ValueError(f"geometry must target part {part['id']!r}")
+    mismatch = _method_mismatch(decided_method, payload)
+    if mismatch is not None:
+        # Raised as a validation error, not a terminal failure: the retry prompt
+        # carries it, so the next answer is a local change of approach.
+        raise ValueError(mismatch)
     method = payload.get("method")
     keys = set(payload)
     if method == "recipe" and keys == {"part", "method", "recipe"}:
@@ -1067,6 +1211,14 @@ async def generate_assembly_part(
     sizes = request["part"]["extent_m"]
     revolve_axes = [axis for axis, u, v in ("xyz", "yzx", "zxy") if abs(sizes[u] - sizes[v]) <= 1e-9]
     request["part"]["revolve_axes"] = revolve_axes
+    if method := part.get("shape_method"):
+        # The decided approach is a requirement: state it and say that a different
+        # one is refused, so the first answer already tries to honour it.
+        request["decided_method"] = method
+        request["method_rule"] = (
+            f"This body was decided as {method!r}. Build it with that approach; a different "
+            "approach is rejected rather than accepted as a substitute."
+        )
     request["features"] = {
         op: {"inputs": spec.inputs, "optional": spec.optional, "result": spec.result}
         for op, spec in REGISTRY.items()
@@ -1095,6 +1247,12 @@ async def generate_assembly_part(
             proposed = FeaturePlan.model_validate(payload)
             if proposed.part != part_id:
                 raise ValueError(f"feature plan must target {part_id!r}")
+            # A feature graph is an executor, not an escape from the decided
+            # approach: the graph itself has to realise the chosen form, so a
+            # decided revolve cannot be satisfied by an array of extruded boxes.
+            mismatch = _method_mismatch(part.get("shape_method"), payload, plan=proposed)
+            if mismatch is not None:
+                raise ValueError(mismatch)
             proposed = _feature_wiring(proposed)
             if any(node.op not in request["features"] for node in proposed.operations):
                 raise ValueError("feature plan uses unavailable operations")
@@ -1102,7 +1260,7 @@ async def generate_assembly_part(
             return payload
         if payload.get("method") == "recipe":
             raise ValueError("use method 'features' to plan the links before supplying parameters")
-        return _validate_geometry(payload, part)
+        return _validate_geometry(payload, part, decided_method=part.get("shape_method"))
 
     try:
         result = await _generate_part_artifact(
@@ -1122,6 +1280,14 @@ async def generate_assembly_part(
         raise
     if feature_plan is not None:
         result = await _generate_features(client, feature_plan, request, part, trace)
+    # FIX-10: the form is checked on the mesh that will be exported, not on the
+    # brief. A box cannot pass as an asymmetric panel however it is described.
+    form = check_primary_form(part, result, brief=part.get("purpose"),
+                              asymmetry_needed=requires_asymmetry(None, part.get("purpose")))
+    trace["form"] = [item.to_dict() for item in form]
+    if failed := failing(form):
+        trace["form_failure"] = failed[0].to_dict()
+        raise GenerativeError(f"{part_id}: {failed[0].name} failed: {failed[0].detail}")
     trace["method"] = result["method"]
     trace["triangles"] = triangle_count(result)
     trace["vertices"] = len(result["vertices_m"]) * (len(result["instances"]) if "instances" in result else 1)
@@ -1224,6 +1390,118 @@ def material_inputs(part: dict[str, Any], geometry: dict[str, Any]) -> dict[str,
     }
 
 
+_SURFACE_COLOR = """Choose only the colour for this one surface. Return {"color":"#rrggbb","reason":"..."}.
+A colour stated in the requirement is given and must be copied exactly; do not reinterpret it
+as a nearby shade. Do not choose roughness, metalness or a texture."""
+_SURFACE_TEXTURE = """Choose only the surface character for this one surface, or none.
+Return {"texture":null} or {"texture":{"pattern":PATTERN,"color":"#rrggbb","roughness":0.5,
+"relief_m":0.0005}} where PATTERN is one of {"op":"noise","scale_m":[x,y,z]},
+{"op":"bands","axis":"x","spacing_m":0.1,"distortion":0.0} or
+{"op":"weave","axis":"z","spacing_m":0.1}. A pattern the request states is given; do not invent
+one. Do not choose the base colour or the coating roughness."""
+_SURFACE_FINISH = """Choose only the coating response for this one surface.
+Return {"roughness":r,"metallic":m} as fractions 0..1. A stated finish such as matte, polished or
+metal is given; do not substitute another. Do not choose colour or pattern."""
+
+
+def _surface_texture(value: Any, base_color: str) -> dict[str, Any]:
+    """Validate a texture answer in the wire form ``parse_part_material`` accepts.
+
+    The decision may leave the tint or roughness implicit; both default to the base
+    surface, so a pattern-only answer is still a complete typed texture rather than
+    an arbitrary dict the material parser would refuse.
+    """
+    if value is None:
+        return {"texture": None}
+    if not isinstance(value, dict):
+        raise ValueError("texture must be an object or null")
+    pattern = value.get("pattern")
+    if not isinstance(pattern, dict):
+        raise ValueError("texture.pattern must be a pattern object such as {'op':'noise','scale_m':[...]}")
+    candidate = {
+        "pattern": pattern,
+        "color": value.get("color", base_color),
+        "roughness": value.get("roughness", 0.5),
+        "relief_m": value.get("relief_m", 0.0),
+    }
+    # Validate through the same typed parser the material uses, so an out-of-range
+    # value fails here instead of inside the assembled material later.
+    parsed = parse_part_material({"base_color": base_color, "roughness": 0.5, "metallic": 0.0,
+                                  "texture": candidate})
+    return {"texture": parsed.to_dict()["texture"]}
+
+
+async def _surface_decision(
+    client: LLMClient | None, name: str, prompt: str, request: dict[str, Any], schema: dict[str, Any],
+    validate: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, Any]:
+    payload = await _ask(client, name, prompt, request, 1024, schema=with_refusal(schema))
+    return validate(payload)
+
+
+async def assign_surface(
+    client: LLMClient | None, part: dict[str, Any], trace: dict[str, Any],
+) -> dict[str, Any]:
+    """Decide one surface's finish as three separate questions.
+
+    Colour, pattern and coating are different artistic choices, so each gets its own
+    call. A value the request already states is passed in as given and copied
+    verbatim; the engine checks ranges and assembles the material.
+    """
+    stated = part.get("surface") or {}
+    description = stated.get("description") or part.get("purpose") or ""
+    base = {"surface": {"id": part["id"], "purpose": part.get("purpose")},
+            "requirement": description}
+
+    colour = await _surface_decision(
+        client, "A3 Surface Colour", _SURFACE_COLOR, base,
+        {"type": "object", "properties": {"color": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+                                          "reason": {"type": "string"}},
+         "required": ["color", "reason"], "additionalProperties": False},
+        lambda value: {"color": str(value["color"]).lower()},
+    )
+    texture = await _surface_decision(
+        client, "A3 Surface Texture", _SURFACE_TEXTURE, {**base, "color": colour["color"]},
+        {"type": "object", "properties": {"texture": {"type": ["object", "null"]}},
+         "required": ["texture"], "additionalProperties": False},
+        lambda value: _surface_texture(value["texture"], colour["color"]),
+    )
+    finish = await _surface_decision(
+        client, "A3 Surface Finish", _SURFACE_FINISH, {**base, "color": colour["color"]},
+        {"type": "object", "properties": {"roughness": {"type": "number", "minimum": 0, "maximum": 1},
+                                          "metallic": {"type": "number", "minimum": 0, "maximum": 1}},
+         "required": ["roughness", "metallic"], "additionalProperties": False},
+        lambda value: {"roughness": float(value["roughness"]), "metallic": float(value["metallic"])},
+    )
+    assembled = {"base_color": colour["color"], "roughness": finish["roughness"],
+                 "metallic": finish["metallic"]}
+    if texture["texture"] is not None:
+        assembled["texture"] = texture["texture"]
+    material = parse_part_material(assembled).to_dict()
+    trace.update({"decisions": {"colour": colour, "texture": texture, "finish": finish},
+                  "material": material})
+    return material
+
+
+def shared_material(part: dict[str, Any], others: list[dict[str, Any]]) -> str | None:
+    """A design whose finish conditions match one already decided, or ``None``.
+
+    Only the finish matters: two pillows in the same red fabric share a material,
+    while a red duvet and a red pillow do not, because their finish conditions
+    differ. Geometry never enters, so a shared material cannot leak a shape.
+    """
+    finish = part.get("surface")
+    if not finish:
+        return None
+    for other in others:
+        if other is part or other.get("surface") != finish:
+            continue
+        if other.get("id") == part.get("id"):
+            continue
+        return str(other["id"])
+    return None
+
+
 def geometry_still_fits(part: dict[str, Any], previous: dict[str, Any], mesh: dict[str, Any]) -> bool:
     """A placement edit can reuse a solid if its own active contacts still fit."""
     if any(part[key] != previous[key] for key in ("purpose", "size_m", "up", "front")):
@@ -1247,8 +1525,15 @@ async def generate_assembly_material(
     trace: dict[str, Any],
 ) -> dict[str, Any]:
     part = next(p for p in plan["parts"] if p["id"] == part_id)
+    finish = part.get("surface") or {}
+    # A finish the request states is transferred verbatim by the single material
+    # call. Only an explicit artistic request -- a surface the plan marks as needing
+    # a choice, with no stated description -- takes the three separate questions, so
+    # an ordinary part keeps its one call.
+    if finish.get("artistic_choice") and not finish.get("description"):
+        return await assign_surface(client, part, trace)
     request = {
-        "prompt": part["surface"]["description"] if part.get("surface") else prompt,
+        "prompt": finish.get("description") or prompt,
         "object": plan["name"],
         **material_inputs(part, geometry),
     }

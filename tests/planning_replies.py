@@ -26,7 +26,14 @@ def _share(draft: dict[str, Any], name: str, extent: list[float], total: int) ->
 
 
 def planning_reply(draft: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
-    node = messages[0]["content"].split(":", 1)[0].split()[1]
+    system = messages[0]["content"]
+    if system.startswith("Describe only what you can see"):
+        # The independent reading: the scene is what the draft describes.
+        return {"subject": draft["name"], "components": [p["purpose"] for p in draft["parts"]],
+                "arrangement": "parts meet along their joints"}
+    if system.startswith("You are given what the image was recognised as"):
+        return {"matches": True, "discrepancies": [], "unobservable": []}
+    node = system.split(":", 1)[0].split()[1]
     request = json.loads(messages[1]["content"])
     if node.startswith("check_"):
         # The flat scene below is complete by construction, so its critics pass.

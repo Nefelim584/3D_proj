@@ -30,7 +30,10 @@ from shapeforge.assembly_agent import (
     generate_assembly_part,
     geometry_still_fits,
     material_inputs,
+    read_scene,
     review_assembly_layout,
+    shared_material,
+    verify_scene,
 )
 from shapeforge.assembly_blockout import BlockoutError, build_blockout, envelope_offenders
 from shapeforge.assembly_cache import AssemblyCache, CacheError, Identity, Record
@@ -474,6 +477,34 @@ class GenerativeAgent(ToolAgent):
                     "axis_constraints": result["axis_constraints"],
                 }
                 raise GenerativeError(f"layout review requires revision: {result['diagnostic']}")
+            # FIX-12: two more independent passes over the same views. The first says
+            # what is in them without being told, the second compares that reading to
+            # the request. Neither sees the generator's own answers.
+            image = trace["preview_png"]
+            reading = await read_scene(context.variables["_assembly_client"], image, trace)
+            verdict = await verify_scene(
+                context.variables["_assembly_client"], context.user_prompt, reading, trace,
+            )
+            # A verdict is only a pass when the scene was recognised and matched; an
+            # unobservable property stays unverified instead of becoming approval.
+            if verdict["unobservable"]:
+                trace["scene_status"] = "unverified"
+            elif verdict["matches"]:
+                trace["scene_status"] = "approved"
+            else:
+                trace["scene_status"] = "rejected"
+                trace["plan_conflict"] = {
+                    "source": "visual_review", "instances": result["instances"],
+                    "diagnostic": "; ".join(verdict["discrepancies"]),
+                    "zero_roll_size_m": trace["zero_roll_size_m"],
+                    "expected_layout": trace["layout_intent"]["expected_layout"],
+                    "observed_layout": reading["arrangement"],
+                    "geometry_only": True,
+                    "axis_constraints": result["axis_constraints"],
+                }
+                raise GenerativeError(
+                    f"scene does not match the intent: {'; '.join(verdict['discrepancies'])}"
+                )
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
             raise
@@ -518,6 +549,17 @@ class GenerativeAgent(ToolAgent):
         if part.get("maps"):
             trace["maps"] = part["maps"]
         plan = planner["assembly_plan"]
+        current = next((p for p in plan["parts"] if p["id"] == part_id), None)
+        # A design whose finish matches one already decided shares that material, so
+        # two pillows of one fabric cost one call and a red duvet never gives its
+        # colour to a neighbour.
+        decided_materials = context.metadata.setdefault("material_assignments", {})
+        if current is not None:
+            source = shared_material(current, list(plan["parts"]))
+            if source is not None and source in decided_materials:
+                trace["shared_with"] = source
+                decided_materials[part_id] = decided_materials[source]
+                return {"part_id": part_id, "material": decided_materials[source]}
         cache = context.variables.get("_assembly_cache")
         if "ledger" not in part and cache is not None and (previous := cache["materials"].get(part_id)) is not None:
             current_part = next(p for p in plan["parts"] if p["id"] == part_id)
@@ -532,6 +574,7 @@ class GenerativeAgent(ToolAgent):
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
             raise
+        decided_materials[part_id] = material
         return {"part_id": part_id, "material": material}
 
     async def _assembly_blockout(self, params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:

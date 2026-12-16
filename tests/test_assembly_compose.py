@@ -132,7 +132,19 @@ class ComposeModel(LLMClient):
         function_call: str | dict[str, Any] | None = "auto",
     ) -> dict[str, Any]:
         system = messages[0]["content"]
-        request = json.loads(messages[1]["content"])
+        user = messages[1]["content"]
+        if system.startswith(("Describe only what you can see", "You are given what the image")):
+            # An image request carries a content list, not a JSON string; these two
+            # independent passes answer from the scene this fixture builds.
+            if system.startswith("Describe only what you can see"):
+                self.calls.append("scene_reading")
+                payload = {"subject": self.draft["name"], "components": [p["purpose"] for p in self.draft["parts"]],
+                           "arrangement": "the parts meet along their joints"}
+            else:
+                self.calls.append("scene_verdict")
+                payload = {"matches": True, "discrepancies": [], "unobservable": []}
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+        request = json.loads(user)
         if system.startswith("Place the already designed parts"):
             self.calls.append("composition")
             self.composition_attempts += 1
@@ -181,6 +193,62 @@ def _run(model: ComposeModel) -> ExecutionContext:
     return asyncio.run(Orchestrator(llm_client=model).run(
         "plaque", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose"},
     ))
+
+
+def test_a_shared_finish_reuses_one_material_and_a_neighbour_keeps_its_own() -> None:
+    """FIX-11: two copies of one finish share a material; a different one does not."""
+    from shapeforge.assembly_agent import shared_material
+
+    red = {"description": "red wool", "visible_pattern": False}
+    pillows = [
+        {"id": "pillow_left", "surface": red},
+        {"id": "pillow_right", "surface": red},
+        {"id": "duvet", "surface": red},
+    ]
+    # Identical finish conditions share the assignment, whichever copy asks.
+    assert shared_material(pillows[0], pillows) == "pillow_right"
+    assert shared_material(pillows[2], pillows) == "pillow_left"
+    # A design without a stated finish never inherits a neighbour's colour.
+    plain = {"id": "frame", "surface": None}
+    assert shared_material(plain, pillows) is None
+    # A different finish is a different material even on the same object.
+    green = {"description": "green linen", "visible_pattern": False}
+    assert shared_material({"id": "cushion", "surface": green}, pillows) is None
+    # A pattern is part of the finish, not decoration of it.
+    patterned = {"description": "red wool", "visible_pattern": True}
+    assert shared_material({"id": "rug", "surface": patterned}, pillows) is None
+
+
+def test_a_shared_finish_costs_one_material_call(tmp_path: Path, monkeypatch) -> None:
+    """FIX-11 end to end: two designs with one finish cost one material call."""
+    monkeypatch.chdir(tmp_path)
+    red = {"description": "red wool", "visible_pattern": False}
+    # The trim is a second design that reuses the panel's material because its
+    # finish conditions are identical. It sits beside the panel, so no overlap.
+    draft = deepcopy(DRAFT)
+    draft["parts"][0]["size_m"] = [0.6, 0.4, 0.05]
+    draft["parts"][1].update(purpose="red panel", size_m=[0.2, 0.1, 0.1], surface=red)
+    draft["parts"].append({"id": "trim", "purpose": "red trim", "size_m": [0.2, 0.1, 0.1],
+                           "up": "+z", "front": "-y", "surface": dict(red)})
+    draft["instances"] = [{"id": "base", "part": "base"},
+                          {"id": "panel", "part": "panel"}, {"id": "trim", "part": "trim"}]
+    draft["joints"] = [
+        {"a": {"instance": "base", "uv": [0.25, 0.5], "normal": "+z"},
+         "b": {"instance": "panel", "uv": [0.5, 0.5], "normal": "-z"}},
+        {"a": {"instance": "base", "uv": [0.75, 0.5], "normal": "+z"},
+         "b": {"instance": "trim", "uv": [0.5, 0.5], "normal": "-z"}},
+    ]
+    _sync_envelope(draft)
+    monkeypatch.setitem(MATERIALS, "trim", MATERIALS["panel"])
+    model = ComposeModel(draft=draft, rolls={"panel": 0.0, "trim": 0.0})
+    result = _run(model)
+    assert "error" not in result.metadata, result.metadata.get("error")
+    # The panel decided the finish once; the trim reused it without a call.
+    assert model.calls.count("material:panel") == 1
+    assert "material:trim" not in model.calls
+    assignments = result.metadata["material_assignments"]
+    assert assignments["trim"] == assignments["panel"]
+    assert result.metadata["materials"]["trim"]["shared_with"] == "panel"
 
 
 def test_pipeline_adds_a_composition_step_after_every_material() -> None:
@@ -361,7 +429,11 @@ def test_failed_union_of_copies_returns_to_planner_and_builds_separate_items(tmp
     draft["joints"][0]["b"]["instance"] = "bedding_set"
     model = SetModel(draft=draft, rolls={"panel": 0, "left": 0, "right": 0})
     result = asyncio.run(Orchestrator(llm_client=model).run(
-        "Красное одеяло и две подушки", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose"},
+        "Красное одеяло и две подушки", branch=PipelineBranch.ASSEMBLY,
+        # The split adds a design, so one more planning round plus three more part
+        # nodes must fit; this scenario is about the return to the planner, not the
+        # cheapest profile's call ceiling.
+        context={"assembly_stage": "compose", "quality_profile": "high"},
     ))
     assert "error" not in result.metadata, result.metadata
     repair = result.metadata["assembly_repair"]
@@ -426,6 +498,88 @@ def test_a_plan_outside_its_own_envelope_stops_before_any_material(tmp_path: Pat
     assert not [key for key in result.artifacts if "material" in key or "geometry" in key]
 
 
+def test_a_scene_verdict_gates_publication_not_just_the_report() -> None:
+    """FIX-12: correct files plus a wrong shape is not an accepted publication."""
+    from shapeforge.assembly_publication import _publication_status
+
+    clean = {"status": "ok", "acceptance": {"status": "ok"}, "conformance": {"status": "ok"},
+             "export": {"status": "ok"}, "brief_validation": {"status": "ok"}}
+    # A rejected scene blocks acceptance even though every technical gate passed.
+    assert _publication_status({**clean, "scene": {"status": "rejected", "requested": True}}) == "rejected"
+    # A scene check that was asked for but never produced a verdict is unverified,
+    # which is not accepted; an unrun check is never evidence of correctness.
+    assert _publication_status({**clean, "scene": {"status": "unverified", "requested": True}}) == "unverified"
+    # A run that never asked for a scene verdict keeps its technical outcome.
+    assert _publication_status({**clean, "scene": {"status": "unverified", "requested": False}}) == "accepted"
+    assert _publication_status({**clean, "scene": {"status": "approved", "requested": True}}) == "accepted"
+
+
+def test_a_technical_pass_with_a_wrong_scene_is_not_approved(tmp_path, monkeypatch) -> None:
+    """FIX-12 acceptance: correct files with the wrong shape stay unapproved."""
+    class WrongScene(ComposeModel):
+        """Every layout and technical check passes; only the reading disagrees."""
+
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            if system.startswith("Describe the expected spatial arrangement"):
+                return {"choices": [{"message": {"content": json.dumps(
+                    {"expected_layout": "a plaque standing upright"})}}]}
+            if system.startswith("Review a proposed part layout"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "verdict": "approve", "instances": [], "observed_layout": "everything fits",
+                    "diagnostic": None, "axis_pairs": []})}}]}
+            if system.startswith("Describe only what you can see"):
+                # The image shows something the intent never asked for.
+                return {"choices": [{"message": {"content": json.dumps({
+                    "subject": "a bowl", "components": ["rim"], "arrangement": "one bowl"})}}]}
+            if system.startswith("You are given what the image was recognised as"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "matches": False, "discrepancies": ["the image shows a bowl, not a plaque"],
+                    "unobservable": []})}}]}
+            return await super().chat_with_functions(messages, functions, function_call)
+
+    monkeypatch.chdir(tmp_path)
+    result = asyncio.run(Orchestrator(llm_client=WrongScene()).run(
+        "Low plaque", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "visual_review": True, "quality_profile": "high"},
+    ))
+    # The technical work was fine, but the independent scene pass rejected it.
+    assert result.metadata["visual_review"]["scene_status"] == "rejected"
+    assert "bowl" in result.metadata["error"]
+
+
+def test_an_unobservable_property_stays_unverified_not_approved(tmp_path, monkeypatch) -> None:
+    """FIX-12: an unobservable check is unverified; unverified is never a pass."""
+    class Unobservable(ComposeModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            if system.startswith("Describe the expected spatial arrangement"):
+                return {"choices": [{"message": {"content": json.dumps(
+                    {"expected_layout": "a plaque"})}}]}
+            if system.startswith("Review a proposed part layout"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "verdict": "approve", "instances": [], "observed_layout": "fits",
+                    "diagnostic": None, "axis_pairs": []})}}]}
+            if system.startswith("Describe only what you can see"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "subject": "an object", "components": ["face"], "arrangement": "flat"})}}]}
+            if system.startswith("You are given what the image was recognised as"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "matches": False, "discrepancies": [],
+                    "unobservable": ["the back face cannot be seen"]})}}]}
+            return await super().chat_with_functions(messages, functions, function_call)
+
+    monkeypatch.chdir(tmp_path)
+    result = asyncio.run(Orchestrator(llm_client=Unobservable()).run(
+        "Low plaque", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "visual_review": True, "quality_profile": "high"},
+    ))
+    assert result.metadata["visual_review"]["scene_status"] == "unverified"
+    # Unverified never blocks the run, and never reports success either.
+    assert "error" not in result.metadata
+    assert result.metadata["gates"].get("primary") in {"ok", "unverified"}
+
+
 def test_persistent_collisions_stop_when_local_decisions_do_not_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -484,6 +638,15 @@ def test_visual_review_gates_composition_after_preparing_parts(tmp_path, monkeyp
         async def chat_with_functions(self, messages, functions, function_call="auto"):
             system = messages[0]["content"]
             user = messages[1]["content"]
+            if system.startswith("Describe only what you can see"):
+                self.calls.append("scene_reading")
+                return {"choices": [{"message": {"content": json.dumps({
+                    "subject": "a low plaque", "components": ["panel", "base"],
+                    "arrangement": "the panel rests on the base"})}}]}
+            if system.startswith("You are given what the image was recognised as"):
+                self.calls.append("scene_verdict")
+                return {"choices": [{"message": {"content": json.dumps(
+                    {"matches": True, "discrepancies": [], "unobservable": []})}}]}
             if system.startswith("Describe the expected spatial arrangement"):
                 self.calls.append("intent")
                 assert json.loads(user) == {"prompt": "Low plaque"}
@@ -529,10 +692,18 @@ def test_visual_review_gates_composition_after_preparing_parts(tmp_path, monkeyp
     assert rounds[0]["visual_review"]["verdict"] == "revise"
     assert report["repair"]["model_calls"] == len(model.calls)
     assert model.calls.count("intent") == 1
-    downstream = [call for call in model.calls if not call.startswith("A1 ")]
+    # The scene reading and its verdict are the two independent passes FIX-12 adds;
+    # they sit beside the layout review rather than replacing it.
+    downstream = [call for call in model.calls
+                  if not call.startswith("A1 ") and call not in ("scene_reading", "scene_verdict")]
     assert downstream[:6] == [
         "geometry:base", "geometry:panel", "material:base", "material:panel", "intent", "review",
     ]
+    # The two passes run only after the layout review passes: a rejected layout
+    # never reaches the final scene verdict, so it cannot approve itself.
+    assert model.calls.count("scene_reading") == model.calls.count("scene_verdict")
+    if converges:
+        assert model.calls.count("scene_reading") >= 1
     with Image.open(rounds[0]["visual_review"]["preview"]) as preview:
         assert preview.format == "PNG"
         assert len(preview.getcolors(maxcolors=65536)) > 2
@@ -588,6 +759,11 @@ def test_visual_review_uses_mesh_silhouettes_and_repairs_only_rejected_geometry(
             user = messages[1]["content"]
             if system.startswith("Describe the expected spatial arrangement"):
                 payload = {"expected_layout": "A panel with clipped corners sits on a square base"}
+            elif system.startswith("Describe only what you can see"):
+                payload = {"subject": "panel on a base", "components": ["panel", "base"],
+                           "arrangement": "the panel sits on the base"}
+            elif system.startswith("You are given what the image was recognised as"):
+                payload = {"matches": True, "discrepancies": [], "unobservable": []}
             elif system.startswith("Review a proposed part layout"):
                 self.calls.append("review")
                 request = json.loads(user[0]["text"])
@@ -652,6 +828,13 @@ def test_visual_approval_cannot_override_a_locked_joint_axis(
         async def chat_with_functions(self, messages, functions, function_call="auto"):
             system = messages[0]["content"]
             user = messages[1]["content"]
+            if system.startswith("Describe only what you can see"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "subject": "two pieces", "components": ["panel", "base"],
+                    "arrangement": "the pieces meet at a joint"})}}]}
+            if system.startswith("You are given what the image was recognised as"):
+                return {"choices": [{"message": {"content": json.dumps(
+                    {"matches": True, "discrepancies": [], "unobservable": []})}}]}
             if system.startswith("Describe the expected spatial arrangement"):
                 return {"choices": [{"message": {"content": json.dumps({
                     "expected_layout": f"Long axes should be {relation}",
