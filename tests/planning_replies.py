@@ -45,7 +45,7 @@ def planning_reply(draft: dict[str, Any], messages: list[dict[str, Any]]) -> dic
                 key = "pattern" if surface["visible_pattern"] else "material"
                 facts.append({"target": part["id"], key: surface["description"]})
             if part.get("detail"):
-                facts.append({"target": part["id"], "feature": "requested relief"})
+                facts.append({"target": part["id"], "relief": "requested relief"})
             if part.get("soft"):
                 facts.append({"target": part["id"], "fabric": part["soft"]["kind"]})
         return {"object": draft["name"], "requirements": [{"id": f"r{i}", **r} for i, r in enumerate(facts)]}

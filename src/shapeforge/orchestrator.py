@@ -1451,7 +1451,7 @@ def _apply_condition_change(
             mark(f"{session}_a1_envelope_root", reason)
         return first_affected, reasons
 
-    if "feature" in edited_fields:
+    if "relief" in edited_fields:
         for design in target_designs:
             detail_id = f"{session}_a1_details_{design}"
             if detail_id in by_id:

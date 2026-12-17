@@ -912,7 +912,7 @@ def test_requirement_strips_absent_sentinels_and_rejects_factless_requirement():
                 "pattern": "N/A",
                 "shape": "no",
                 "dimensions": "absent",
-                "feature": "null",
+                "relief": "null",
                 "fabric": "none",
                 "constraint": "none",
             },
@@ -920,7 +920,7 @@ def test_requirement_strips_absent_sentinels_and_rejects_factless_requirement():
                 "id": "r2",
                 "target": "drawer",
                 "source": "explicit",
-                "feature": "non-slip recessed pull",
+                "relief": "non-slip recessed pull",
             },
         ],
     }).model_dump(mode="json", exclude_none=True)
@@ -932,7 +932,7 @@ def test_requirement_strips_absent_sentinels_and_rejects_factless_requirement():
         "count": 1,
         "material": "wood",
     }
-    assert parsed["requirements"][1]["feature"] == "non-slip recessed pull"
+    assert parsed["requirements"][1]["relief"] == "non-slip recessed pull"
 
     with pytest.raises(ValidationError, match="explicit fact"):
         _Intent.model_validate({
@@ -1055,11 +1055,11 @@ def test_expand_planning_and_input_ignore_raw_sentinel_fields():
                 "source": "explicit",
                 "material": "wood",
                 "fabric": "none",
-                "feature": "N/A",
+                "relief": "N/A",
                 "dimensions": "-",
                 "constraint": "none",
             },
-            {"id": "r2", "target": "drawer", "source": "explicit", "feature": "recessed pull groove"},
+            {"id": "r2", "target": "drawer", "source": "explicit", "relief": "recessed pull groove"},
         ],
     }
     context.artifacts[_id(session, "construction")] = {"construction": "Wooden commode with cabinet and drawers."}
@@ -1119,7 +1119,7 @@ def test_overdecomposed_children_routes_graph_limit_to_children_and_recovers(tmp
     intent = {
         "object": "commode",
         "requirements": [
-            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "feature": "carved front"},
+            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "relief": "carved front"},
             {"id": "r2", "target": "drawer", "source": "explicit", "count": 3},
         ],
     }
@@ -1205,7 +1205,7 @@ def test_repeated_overdecomposed_children_stops_as_budget_exhausted_not_format_e
     intent = {
         "object": "commode",
         "requirements": [
-            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "feature": "carved front"},
+            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "relief": "carved front"},
         ],
     }
     construction = {"construction": "Wooden commode with a cabinet body and three drawers."}
@@ -1247,7 +1247,7 @@ def test_empty_details_skips_detail_method_call_and_omits_empty_part_detail(tmp_
     intent = {
         "object": "commode",
         "requirements": [
-            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "feature": "3 drawers"},
+            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "relief": "carved molding"},
         ],
     }
     construction = {"construction": "Wooden commode with a housing frame and three drawers."}
@@ -1330,3 +1330,127 @@ def test_empty_details_skips_detail_method_call_and_omits_empty_part_detail(tmp_
     parts = {part["id"]: part for part in _plan(result)["parts"]}
     assert "detail" not in parts["wooden_frame"]
     assert [d["id"] for d in parts["drawers"]["detail"]] == ["pull_groove"]
+
+
+# ─── FIX-21: unambiguous relief field & check_intent count-vs-relief guard ──
+
+
+def test_intent_uses_relief_not_legacy_feature_alias():
+    """FIX-21: _Intent accepts relief (surface relief) and rejects removed legacy feature key."""
+    from pydantic import ValidationError
+
+    from shapeforge.assembly_planning import _DECISIONS, _Intent
+
+    parsed = _Intent.model_validate({
+        "object": "commode",
+        "requirements": [
+            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood"},
+            {"id": "r2", "target": "drawer", "source": "explicit", "count": 3, "relief": "recessed pull groove"},
+        ],
+    }).model_dump(mode="json", exclude_none=True)
+    assert parsed["requirements"][1]["relief"] == "recessed pull groove"
+
+    with pytest.raises(ValidationError):
+        _Intent.model_validate({
+            "object": "commode",
+            "requirements": [
+                {"id": "r1", "target": "commode", "source": "explicit", "feature": "3 drawers"},
+            ],
+        })
+
+    assert "relief" in _DECISIONS["intent"].question
+    assert "relief or constraint" in _DECISIONS["check_intent"].question
+
+
+def test_check_intent_rejecting_counted_parts_in_relief_repairs_and_skips_details(tmp_path):
+    """FIX-21: misfiled '3 drawers' in relief is rejected by check_intent, repaired to count=3, and skips details."""
+    bad_intent = {
+        "object": "commode",
+        "requirements": [
+            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "relief": "3 drawers"},
+        ],
+    }
+    good_intent = {
+        "object": "commode",
+        "requirements": [
+            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood"},
+            {"id": "r2", "target": "drawer", "source": "explicit", "count": 3},
+        ],
+    }
+    construction = {"construction": "Wooden commode with a housing frame and three drawers."}
+    children = {
+        "children": [
+            {"name": "wooden_frame", "role": "housing", "kind": "part", "count": 1},
+            {"name": "drawer", "role": "sliding wooden drawer", "kind": "part", "count": 3,
+             "copies": ["top_drawer", "middle_drawer", "bottom_drawer"]},
+        ],
+    }
+    intent_calls = 0
+
+    class SelfCorrectingCommode(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            nonlocal intent_calls
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 intent:"):
+                intent_calls += 1
+                reply = bad_intent if intent_calls == 1 else good_intent
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            if system.startswith("A1 check_intent:"):
+                reqs = payload["intent"]["requirements"]
+                if any("relief" in r and "drawer" in r["relief"] for r in reqs):
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "passed": False,
+                        "violated": ["r1"],
+                        "discrepancy": "counted component '3 drawers' placed in relief instead of target+count",
+                    })}}]}
+                return {"choices": [{"message": {"content": json.dumps({"passed": True, "violated": []})}}]}
+            if system.startswith("A1 binding:"):
+                return {"choices": [{"message": {"content": json.dumps({"designs": ["wooden_frame", "drawer"]})}}]}
+            if system.startswith("A1 envelope:"):
+                return {"choices": [{"message": {"content": json.dumps({"size_m": [0.9, 0.5, 0.85]})}}]}
+            if system.startswith("A1 proportions:"):
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "wooden_frame", "share": [1.0, 1.0, 1.0]},
+                    {"name": "drawer", "share": [0.9, 0.9, 0.25]},
+                ]})}}]}
+            if system.startswith("A1 interface:"):
+                normal = "-y" if payload["design"]["id"] == "wooden_frame" else "+y"
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.05}
+                    for other in payload["neighbours"]
+                ]})}}]}
+            if system.startswith("A1 connections:"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "root": "wooden_frame",
+                    "links": [
+                        {"a": "wooden_frame", "b": name}
+                        for name in ("top_drawer", "middle_drawer", "bottom_drawer")
+                    ],
+                    "axis_relations": [],
+                })}}]}
+            if system.startswith("A1 contact:"):
+                z = 0.2 + 0.25 * (payload["b"]["copy"] - 1)
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": "-y", "uv": [0.5, z]},
+                    "b": {"normal": "+y", "uv": [0.5, 0.5]},
+                })}}]}
+            if system.startswith("A1 relations:"):
+                a_id, b_id = payload["joint"][0]["instance"], payload["joint"][1]["instance"]
+                return {"choices": [{"message": {"content": json.dumps({"relations": [
+                    {"kind": "parallel", "a": a_id, "b": b_id},
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = SelfCorrectingCommode(good_intent, construction, children)
+    orch = Orchestrator(llm_client=provider, session_store=SessionStore(tmp_path / "sessions"))
+    result = asyncio.run(orch.run("Деревянный комод с 3 ящиками", branch=PipelineBranch.ASSEMBLY,
+                                  context={"assembly_stage": "compose", "stop_after": "plan"}))
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert intent_calls == 2
+    assert not any(m[0]["content"].startswith(("A1 details:", "A1 detail_method:")) for m, _ in provider.calls)
+    saved_intent = result.artifacts[f"{result.session_id}_a1_intent_root"]
+    assert saved_intent["requirements"][1] == {"id": "r2", "target": "drawer", "source": "explicit", "count": 3}
+    assert all("relief" not in r for r in saved_intent["requirements"])

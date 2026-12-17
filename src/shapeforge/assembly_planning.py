@@ -117,7 +117,7 @@ _OPTIONAL_REQUIREMENT_FIELDS = (
     "pattern",
     "shape",
     "dimensions",
-    "feature",
+    "relief",
     "fabric",
     "constraint",
 )
@@ -177,9 +177,12 @@ class _Requirement(_Reply):
     pattern: Name | None = Field(default=None, description="Stated surface pattern; omit if unmentioned.")
     shape: Purpose | None = Field(default=None, description="Stated overall form or shape; omit if unmentioned.")
     dimensions: Purpose | None = Field(default=None, description="Stated size or measurement; omit if unmentioned.")
-    feature: Purpose | None = Field(
+    relief: Purpose | None = Field(
         default=None,
-        description="Secondary surface relief only (grooves, ribs, bevels, carving); never a count of sub-parts.",
+        description=(
+            "Secondary surface relief only (grooves, ribs, bevels, carving); "
+            "omit unless stated; never a count of sub-parts."
+        ),
     )
     fabric: Purpose | None = Field(default=None, description="Cloth or upholstery only; omit when absent.")
     constraint: Purpose | None = Field(
@@ -502,19 +505,21 @@ class _Decision:
 
 _DECISIONS = {
     "intent": _Decision(
-        'What exactly was requested? Return JSON matching the format '
-        '{"object":"<item>","requirements":[{"id":"r1","target":"<item>","material":"<material>",'
-        '"source":"explicit"},{"id":"r2","target":"<part>","count":2,"source":"explicit"}],'
-        '"forbidden":[],"conflicts":[]}, replacing angle-bracket values with the actual English item and '
-        'singular snake_case part nouns from the request. Record only facts the text states: count, '
-        'material, color, pattern, shape, dimensions, feature (secondary surface relief such as grooves, '
-        'ribs, bevels, or carving), fabric (drape or cushion), constraint. Omit any optional field not '
-        'stated in the request rather than writing empty or negative filler. Record each distinct '
-        'component or counted sub-part as its own requirement with target and count, never inside feature. '
-        'Mark source "explicit" only when the words state it; use "inferred" for what the named object '
-        'implies. Put a negation in forbidden as {"target":"<noun>","excludes":"<noun>"}. Two explicit '
+        'What exactly was requested? Return JSON with object (English noun), requirements (list), '
+        'forbidden (list), and conflicts (list). Put each distinct component or counted sub-part in its '
+        'OWN requirement with singular snake_case target and integer count — NEVER put parts or counts '
+        'into relief or constraint. Example for "metal table with 4 legs": '
+        '{"object":"table","requirements":['
+        '{"id":"r1","target":"table","source":"explicit","material":"metal"},'
+        '{"id":"r2","target":"leg","source":"explicit","count":4}],'
+        '"forbidden":[],"conflicts":[]}. '
+        'Record only facts the text states: count, material, color, pattern, shape, dimensions, '
+        'relief (surface relief only: grooves, ribs, bevels, carving), fabric (cloth/upholstery only), '
+        'constraint. Omit every optional field not stated in the request; never write empty or negative '
+        'filler. Mark source "explicit" only when the words state it; use "inferred" for what the named '
+        'object implies. Put a negation in forbidden as {"target":"...","excludes":"..."}. Two explicit '
         'facts that cannot both hold go to conflicts as '
-        '{"requirement_ids":["r1","r2"],"question":"<clarification>"}, never resolved by guessing. '
+        '{"requirement_ids":["r1","r2"],"question":"..."}, never resolved by guessing. '
         'Do not design anything.', _Intent, 12288),
     "construction": _Decision(
         'How does the object work? Return JSON with key construction containing a concise functional '
@@ -598,8 +603,10 @@ _DECISIONS = {
         'violated requirement ids or "object", empty when passed is true), and discrepancy (required when '
         'passed is false, naming the concrete loss, placeholder, or invention). Fail if object is missing, '
         'generic, or placeholder text instead of naming the requested item, if any requirement stated in the '
-        'text is missing or invented, or if a negation was turned into a mandatory part. A preference is not '
-        'a violation.', _Verdict, 4096),
+        'text is missing or invented, if a negation was turned into a mandatory part, or if a count or list '
+        'of separate components (such as "3 drawers" or "4 legs") was placed into relief or constraint on '
+        'the whole object instead of its own requirement with target and count. A preference is not a '
+        'violation.', _Verdict, 4096),
     "check_construction": _Decision(
         'Can this construction perform the requested function with these requirements? Return JSON with '
         'passed (boolean), violated (list of violated requirement ids, empty when passed is true), and '
@@ -985,7 +992,7 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
                 "interfaces", [])
             return {"design": {**role, **get("dimensions", scope)}, "contacts": contacts,
                     "features": [r[k] for r in _facts(context, scope)
-                                 for k in ("shape", "constraint", "feature") if _has_meaningful(r, k)]}
+                                 for k in ("shape", "constraint", "relief") if _has_meaningful(r, k)]}
         # The method reads only the class and the operations the engine can run. No
         # extent or other number enters: the approach is not a parameter choice.
         return {"design": role, "shape_class": get("shape_class", scope),
@@ -1005,7 +1012,7 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
                               "effect": item["effect"], "depends_on": item["depends_on"]}
                              for item in needs],
                 "available": sorted(_DETAIL_KINDS)}
-    key = "feature" if node == "details" else "fabric"
+    key = "relief" if node == "details" else "fabric"
     return {"design": designs[scope], key: [r[key] for r in facts if _has_meaningful(r, key)],
             **get("dimensions", scope)}
 
@@ -1643,7 +1650,7 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
             for fact in context.get_artifact(_id(session, "intent"))["requirements"]:
                 if not _targets(fact, inventory, context) and any(
                     _has_meaningful(fact, k)
-                    for k in ("color", "material", "pattern", "feature", "fabric", "dimensions")
+                    for k in ("color", "material", "pattern", "relief", "fabric", "dimensions")
                 ):
                     add("binding", fact["id"], ids("intent") + ids("inventory"))
             # Check the lower-bound full planning graph cost (per-design base nodes +
@@ -1691,12 +1698,12 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
                     class_parents.append(_id(session, "interface", key))
                 add("shape_class", key, class_parents)
                 add("shape_method", key, [*class_parents, _id(session, "shape_class", key)])
-                for field, decision in (("feature", "details"), ("fabric", "soft")):
+                for field, decision in (("relief", "details"), ("fabric", "soft")):
                     if any(_has_meaningful(r, field) for r in facts):
                         add(decision, key, [*parents, _id(session, "dimensions", key)])
-                # FIX-13: how each requested feature is built is a second question,
+                # FIX-13: how each requested relief feature is built is a second question,
                 # asked once the accepted needs and the accepted shape class exist.
-                if any(_has_meaningful(r, "feature") for r in facts):
+                if any(_has_meaningful(r, "relief") for r in facts):
                     add("detail_method", key, [*parents, _id(session, "details", key),
                                                _id(session, "shape_class", key)])
             projected_nodes = len(plan.steps) + len(added) + min_connection_nodes
