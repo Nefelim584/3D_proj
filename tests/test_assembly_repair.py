@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+from copy import deepcopy
+from pathlib import Path
+
 import pytest
 
 from shapeforge.assembly_repair import (
     BlockoutLock,
+    FailureKind,
     LockedRevision,
     Owner,
     RepairError,
@@ -18,12 +24,17 @@ from shapeforge.assembly_repair import (
     best_placement,
     blocking,
     changed_pose,
+    classify_failure,
     discrete_rolls,
     partition,
     patched_parts,
     reachable,
+    repair_packet,
     review_lock,
+    route_owner,
+    scoped_plan_signature,
     structure_digest,
+    unrelated_plan_signature,
 )
 
 
@@ -286,3 +297,229 @@ def test_a_manual_pose_edit_keeps_the_other_instances() -> None:
     assert edited["leg_1"]["center"] == (0.25, 0.2, 0.2)
     with pytest.raises(ViolationError, match="unknown instance"):
         changed_pose(poses, "nope")
+
+
+# --- FIX-14: failure classification, bounded packets, owner routing, resume -
+
+
+def test_failure_kinds_stay_distinct() -> None:
+    assert classify_failure(error="A1 envelope returned invalid JSON: EOF") is FailureKind.FORMAT_ERROR
+    assert classify_failure(source="check_children", error="missing second upright") is FailureKind.REQUIREMENT_CONFLICT
+    assert classify_failure(source="composition", error="panel and second interpenetrate") is FailureKind.UNPLACEABLE
+    assert classify_failure(error="property is unobservable from this view") is FailureKind.INSUFFICIENT_EVIDENCE
+    assert classify_failure(source="budget", outcome="blocked") is FailureKind.BUDGET_EXHAUSTED
+    assert route_owner("check_intent") == "intent"
+    assert route_owner("check_construction") == "construction"
+    assert route_owner("check_children") == "children"
+    assert route_owner("interface") == "interface"
+    assert route_owner("relations") == "relations/contact"
+    assert route_owner("visual_review", geometry_only=True) == "geometry"
+
+
+def test_repair_packet_and_scoped_signatures_reject_cosmetic_or_unrelated_edits() -> None:
+    packet = repair_packet(
+        scope_id="link_0",
+        condition="contact normal +x is outside allowed faces",
+        expected={"allowed_normals": ["+z"]},
+        measured={"normal": "+x"},
+        tolerance=0.001,
+        allowed_fields=["a", "b"],
+        previous={"a": {"normal": "+x", "uv": [0.5, 0.5]}, "b": {"normal": "-z", "uv": [0.5, 0.5]}},
+    )
+    assert set(packet) >= {"scope_id", "condition", "expected", "measured", "tolerance", "allowed_fields", "previous"}
+    assert "previous_plan" not in packet
+
+    base_plan = {
+        "name": "bed",
+        "size_m": [2.0, 2.0, 1.0],
+        "root": "frame",
+        "parts": [
+            {"id": "frame", "purpose": "oak frame", "size_m": [2.0, 2.0, 0.4]},
+            {"id": "pillow", "purpose": "soft pillow", "size_m": [0.6, 0.4, 0.15]},
+        ],
+        "instances": [{"id": "frame", "part": "frame"}, {"id": "pillow", "part": "pillow"}],
+        "joints": [{"a": {"instance": "frame", "normal": "+z", "uv": [0.5, 0.5]},
+                    "b": {"instance": "pillow", "normal": "-z", "uv": [0.5, 0.5]}}],
+    }
+    # Rewording purpose or editing the unrelated frame does not change pillow's scoped signature.
+    cosmetic = deepcopy(base_plan)
+    cosmetic["parts"][1]["purpose"] = "reworded fluffy pillow"
+    assert scoped_plan_signature(base_plan, ["pillow"]) == scoped_plan_signature(cosmetic, ["pillow"])
+
+    unrelated_edit = deepcopy(base_plan)
+    unrelated_edit["parts"][0]["size_m"] = [2.2, 2.0, 0.4]
+    assert scoped_plan_signature(base_plan, ["pillow"]) == scoped_plan_signature(unrelated_edit, ["pillow"])
+    assert unrelated_plan_signature(base_plan, ["pillow"]) != unrelated_plan_signature(unrelated_edit, ["pillow"])
+
+
+def test_critic_rejection_routes_to_owner_and_rechecks_same_criterion(tmp_path: Path) -> None:
+    """FIX-14: check_children routes back to children with bounded repair and re-verifies."""
+    from shapeforge.orchestrator import Orchestrator
+    from shapeforge.session import SessionStore
+    from shapeforge.types import PipelineBranch
+    from tests.test_assembly_planning import (
+        _DESCRIPTION,
+        _GROUP,
+        _LINKS,
+        _REPLY_INTENT,
+        _ROOT,
+        _SIZE,
+        Decisions,
+        _contact,
+    )
+
+    incomplete = {"children": [{"name": "plate", "role": "plate", "kind": "part", "count": 1}]}
+
+    class CriticRepairModel(Decisions):
+        def __init__(self) -> None:
+            super().__init__(
+                _REPLY_INTENT, _DESCRIPTION, incomplete,
+                _GROUP, _SIZE, _LINKS, {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]},
+                _contact(.1), _contact(.9),
+            )
+            self.repairs: list[dict] = []
+
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 check_children:"):
+                names = {c.get("name") for c in payload.get("children", [])}
+                if "frame" not in names:
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "passed": False, "violated": ["r1"], "discrepancy": "frame group is missing",
+                    })}}]}
+                return {"choices": [{"message": {"content": json.dumps({"passed": True, "violated": []})}}]}
+            if system.startswith("A1 children:") and "repair" in payload:
+                self.repairs.append(payload["repair"])
+                return {"choices": [{"message": {"content": json.dumps(_ROOT)}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    model = CriticRepairModel()
+    result = asyncio.run(Orchestrator(llm_client=model, session_store=SessionStore(tmp_path)).run(
+        "Stand", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose", "stop_after": "plan"},
+    ))
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert len(model.repairs) == 1
+    repair = model.repairs[0]
+    assert repair["scope_id"] == "root"
+    assert "frame group is missing" in repair["condition"]
+    assert repair["expected"] and repair["measured"] is not None
+    assert "children" in repair["allowed_fields"]
+    assert "previous_plan" not in repair
+    assert result.metadata["assembly_repair"]["replans"] == 1
+    assert result.metadata["assembly_repair"]["rounds"][0]["route"]["target"] == "children"
+    assert result.metadata["assembly_repair"]["rounds"][1]["route"]["verified_previous_source"] == "check_children"
+    # Upstream intent and construction were reused from round 1, not re-asked.
+    assert sum(m[0]["content"].startswith("A1 intent:") for m, _ in model.calls) == 1
+    assert sum(m[0]["content"].startswith("A1 construction:") for m, _ in model.calls) == 1
+
+
+def test_repair_payload_exposes_bounded_fields_and_preserves_last_accepted_on_budget_exhaustion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIX-14 acceptance: budget exhaustion preserves last accepted revision and stop reason."""
+    from shapeforge.orchestrator import Orchestrator
+    from shapeforge.types import PipelineBranch
+    from tests.test_assembly_compose import RepairModel
+
+    class ExhaustModel(RepairModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto"):
+            system = messages[0]["content"]
+            user = messages[1]["content"]
+            if system.startswith("Describe the expected spatial arrangement"):
+                payload = {"expected_layout": "Total height below 0.12m"}
+            elif system.startswith("Review a proposed part layout"):
+                too_tall = json.loads(user[0]["text"])["zero_roll_size_m"][2] > .12
+                payload = {
+                    "verdict": "revise" if too_tall else "approve",
+                    "instances": ["panel"] if too_tall else [],
+                    "observed_layout": "Panel is tall" if too_tall else "Height fits",
+                    "diagnostic": "Reduce the panel height" if too_tall else "No change needed",
+                }
+            else:
+                return await super().chat_with_functions(messages, functions, function_call)
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    monkeypatch.chdir(tmp_path)
+    model = ExhaustModel("mixed")
+    result = asyncio.run(Orchestrator(llm_client=model).run(
+        "Low plaque", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "visual_review": True, "quality_profile": "high"},
+    ))
+    repair_meta = result.metadata["assembly_repair"]
+    assert repair_meta["stop_reason"] == Stop.BUDGET.value
+    assert repair_meta["failure_kind"] == FailureKind.UNPLACEABLE.value
+    saved = repair_meta["last_accepted_revision"]
+    assert saved is not None
+    assert saved["revision"] and saved["plan"]["parts"]
+    assert saved["stage"] in {"blockout", "geometry", "compose", "plan"}
+    # Every owner repair packet carried bounded fields without the full plan.
+    assert model.repairs
+    for packet in model.repairs:
+        assert set(packet) >= {"scope_id", "condition", "expected", "measured", "tolerance", "allowed_fields"}
+        assert "previous_plan" not in packet
+
+
+def test_repair_of_one_part_keeps_unrelated_frame_and_support_change_recomputes_dependent_poses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIX-14 acceptance + item 4: incremental user condition change resumes from first affected node."""
+    from shapeforge.orchestrator import Orchestrator
+    from shapeforge.session import SessionStore
+    from shapeforge.types import PipelineBranch
+    from tests.test_assembly_compose import DRAFT, ComposeModel
+
+    monkeypatch.chdir(tmp_path)
+    store = SessionStore(tmp_path / "sessions")
+    cache = tmp_path / "cache"
+
+    initial_draft = deepcopy(DRAFT)
+    initial_draft["size_m"] = [0.6, 0.4, 0.25]
+    first_model = ComposeModel(draft=initial_draft)
+    first = asyncio.run(Orchestrator(llm_client=first_model, session_store=store).run(
+        "plaque", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "assembly_cache_dir": str(cache), "seed": 1},
+    ))
+    assert "error" not in first.metadata, first.metadata.get("error")
+    initial_poses = first.metadata["blockout"]["poses"]
+
+    # 1) Change ONLY a finish condition on panel -> only panel material + compose re-run;
+    #    base geometry, base material, panel geometry, and all A1 planning stay cached.
+    finish_model = ComposeModel(draft=deepcopy(initial_draft))
+    finish_resumed = asyncio.run(Orchestrator(llm_client=finish_model, session_store=store).resume(
+        first.session_id, changed={"target": "panel", "color": "crimson"},
+    ))
+    assert "error" not in finish_resumed.metadata, finish_resumed.metadata.get("error")
+    assert "geometry:base" not in finish_model.calls
+    assert "geometry:panel" not in finish_model.calls
+    assert "material:base" not in finish_model.calls
+    assert "material:panel" in finish_model.calls
+    assert not any(call.startswith("A1 ") for call in finish_model.calls)
+    summary = finish_resumed.metadata["resume_summary"]
+    assert summary["first_affected"] == ["surface/panel/material"]
+    assert any(item["key"] == "surface/panel/material" and "color" in item["reason"] for item in summary["called"])
+    assert any(item["key"] == "build_primary/base/geometry" and item["source"] == "checkpoint"
+               and item["reason"] for item in summary["cached"])
+
+    # 2) Change support (`base`) height -> resumes from plan/base/dimensions,
+    #    recomputes dependent panel pose, and reuses unaffected panel geometry/material.
+    resized_draft = deepcopy(initial_draft)
+    resized_draft["parts"][0]["size_m"] = [0.6, 0.4, 0.14]
+    resized_model = ComposeModel(draft=resized_draft)
+    resized = asyncio.run(Orchestrator(llm_client=resized_model, session_store=store).resume(
+        first.session_id, changed={"target": "base", "size_m": [0.6, 0.4, 0.14]},
+    ))
+    assert "error" not in resized.metadata, resized.metadata.get("error")
+    updated_poses = resized.metadata["blockout"]["poses"]
+    # Root base is centred at z=0 and grew by +0.09m, so its +z face and panel lifted by +0.045m.
+    assert updated_poses["panel"]["center"][2] == pytest.approx(initial_poses["panel"]["center"][2] + 0.045)
+    # Unaffected panel geometry & material were reused from checkpoint (0 LLM calls).
+    assert "geometry:panel" not in resized_model.calls
+    assert "material:panel" not in resized_model.calls
+    assert "geometry:base" in resized_model.calls
+    resize_summary = resized.metadata["resume_summary"]
+    assert resize_summary["first_affected"] == ["plan/base/dimensions"]
+    assert any(item["key"] == "build_primary/panel/geometry" and item["source"] in ("disk", "checkpoint")
+               and item["reason"] for item in resize_summary["cached"])

@@ -56,6 +56,211 @@ class Stop(StrEnum):
     INVALID = "invalid"
 
 
+class FailureKind(StrEnum):
+    """High-level failure class so format, requirement, layout and evidence faults stay separate."""
+
+    FORMAT_ERROR = "format_error"
+    REQUIREMENT_CONFLICT = "requirement_conflict"
+    UNPLACEABLE = "unplaceable"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+
+
+_OWNER_TARGETS: dict[str, str] = {
+    "check_intent": "intent",
+    "check_construction": "construction",
+    "check_children": "children",
+    "geometry": "children",
+    "envelope": "envelope/dimensions",
+    "dimensions": "dimensions",
+    "interface": "interface",
+    "contact": "contact",
+    "relations": "relations/contact",
+    "axes": "connections",
+    "composition": "dimensions/contact",
+    "visual_review": "dimensions/contact",
+    "form": "geometry",
+    "material": "material",
+    "detail": "detail",
+}
+
+
+def route_owner(source: str, *, geometry_only: bool = False) -> str:
+    """Map an observed violation source to the decision owner that can resolve it."""
+    if geometry_only:
+        return "geometry"
+    return _OWNER_TARGETS.get(source, "dimensions/contact")
+
+
+def classify_failure(
+    *,
+    source: str | None = None,
+    error: str | None = None,
+    outcome: str | None = None,
+    conflict: Mapping[str, Any] | None = None,
+) -> FailureKind:
+    """Distinguish format error, requirement conflict, unplaceable layout and missing evidence."""
+    text = (error or "").casefold()
+    if source == "budget" or outcome == "blocked" or "budget" in text:
+        return FailureKind.BUDGET_EXHAUSTED
+    if source in ("check_intent", "check_construction", "check_children"):
+        return FailureKind.REQUIREMENT_CONFLICT
+    if "unresolved requirement conflict" in text or "conflict" in text and "requirement" in text:
+        return FailureKind.REQUIREMENT_CONFLICT
+    if source in (
+        "composition", "blockout", "envelope", "axes", "relations", "interface", "contact", "geometry", "form",
+    ):
+        return FailureKind.UNPLACEABLE
+    if conflict and conflict.get("source") in (
+        "composition", "blockout", "envelope", "axes", "relations", "interface", "contact", "geometry", "form",
+    ):
+        return FailureKind.UNPLACEABLE
+    if any(token in text for token in (
+        "invalid json", "validation", "schema", "extra_forbidden", "extra inputs",
+        "unknown ids", "returned no json", "invalid refusal", "must be", "invalid link",
+    )):
+        return FailureKind.FORMAT_ERROR
+    if any(token in text for token in (
+        "unobservable", "unverified", "does not contain", "missing evidence", "no visual",
+        "cannot render", "cannot be checked",
+    )):
+        return FailureKind.INSUFFICIENT_EVIDENCE
+    if "refused" in text or outcome == "refused":
+        return FailureKind.REQUIREMENT_CONFLICT
+    if source == "visual_review":
+        return FailureKind.UNPLACEABLE
+    if any(token in text for token in ("interpenetrate", "collision", "overlap", "envelope", "placement", "pose")):
+        return FailureKind.UNPLACEABLE
+    return FailureKind.FORMAT_ERROR
+
+
+def repair_packet(
+    *,
+    scope_id: str,
+    condition: str,
+    expected: Any,
+    measured: Any,
+    tolerance: float | None,
+    allowed_fields: Sequence[str],
+    previous: Any = None,
+    conflict: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Bounded repair payload for one owner: never carries the whole previous plan."""
+    packet: dict[str, Any] = {
+        "scope_id": scope_id,
+        "condition": condition,
+        "expected": expected,
+        "measured": measured,
+        "tolerance": tolerance,
+        "allowed_fields": list(allowed_fields),
+    }
+    if previous is not None:
+        packet["previous"] = previous
+    if conflict is not None:
+        packet["conflict"] = dict(conflict)
+    return packet
+
+
+def _structural_part(part: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in part.items() if key not in ("purpose", "surface")}
+
+
+def _joint_endpoints(joint: Mapping[str, Any]) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    if "parent" in joint or "child" in joint:
+        return joint.get("parent") or {}, joint.get("child") or {}
+    return joint.get("a") or {}, joint.get("b") or {}
+
+
+def _incident_anchors(
+    plan: Mapping[str, Any], joints: Sequence[Mapping[str, Any]],
+) -> dict[str, set[str]]:
+    inst_map = {item["id"]: item["part"] for item in plan.get("instances", ())}
+    refs: dict[str, set[str]] = {}
+    for joint in joints:
+        for end in _joint_endpoints(joint):
+            inst = end.get("instance")
+            anchor = end.get("anchor")
+            if inst in inst_map and isinstance(anchor, str):
+                refs.setdefault(inst_map[inst], set()).add(anchor)
+    return refs
+
+
+def scoped_plan_signature(plan: Mapping[str, Any], instances: Iterable[str]) -> str:
+    """Structural hash of only the affected instances, their designs, and incident contacts.
+
+    Renames, reworded descriptions and edits to unrelated parts leave this digest
+    identical so they cannot masquerade as a repair of the failing scope.
+    """
+    affected = set(instances)
+    if not affected:
+        structural = {
+            "size_m": plan.get("size_m"),
+            "root": plan.get("root"),
+            "instances": plan.get("instances", []),
+            "parts": [_structural_part(part) for part in plan.get("parts", [])],
+            "joints": plan.get("joints", []),
+        }
+        return json.dumps(structural, sort_keys=True, separators=(",", ":"))
+    inst_map = {item["id"]: item["part"] for item in plan.get("instances", ())}
+    designs = {inst_map[name] for name in affected if name in inst_map}
+    scoped_parts = [_structural_part(part) for part in plan.get("parts", ()) if part["id"] in designs]
+    scoped_instances = [item for item in plan.get("instances", ()) if item["id"] in affected]
+    scoped_joints = [
+        joint for joint in plan.get("joints", ())
+        if any(end.get("instance") in affected for end in _joint_endpoints(joint))
+    ]
+    anchor_refs = _incident_anchors(plan, scoped_joints)
+    partner_anchors = {
+        part["id"]: [
+            anchor for anchor in part.get("anchors", ())
+            if anchor.get("id") in anchor_refs.get(part["id"], ())
+        ]
+        for part in plan.get("parts", ())
+        if part["id"] not in designs and part["id"] in anchor_refs
+    }
+    payload = {
+        "parts": sorted(scoped_parts, key=lambda item: item.get("id", "")),
+        "instances": sorted(scoped_instances, key=lambda item: item.get("id", "")),
+        "joints": scoped_joints,
+        "partner_anchors": partner_anchors,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def unrelated_plan_signature(plan: Mapping[str, Any], instances: Iterable[str]) -> str:
+    """Structural hash of the parts and instances outside the failing scope."""
+    affected = set(instances)
+    inst_map = {item["id"]: item["part"] for item in plan.get("instances", ())}
+    designs = {inst_map[name] for name in affected if name in inst_map}
+    scoped_joints = [
+        joint for joint in plan.get("joints", ())
+        if any(end.get("instance") in affected for end in _joint_endpoints(joint))
+    ]
+    anchor_refs = _incident_anchors(plan, scoped_joints)
+    other_parts = []
+    for part in plan.get("parts", ()):
+        if part["id"] in designs:
+            continue
+        cleaned = _structural_part(part)
+        if "anchors" in cleaned and part["id"] in anchor_refs:
+            cleaned["anchors"] = [
+                anchor for anchor in cleaned["anchors"]
+                if anchor.get("id") not in anchor_refs[part["id"]]
+            ]
+        other_parts.append(cleaned)
+    other_instances = [item for item in plan.get("instances", ()) if item["id"] not in affected]
+    other_joints = [
+        joint for joint in plan.get("joints", ())
+        if not any(end.get("instance") in affected for end in _joint_endpoints(joint))
+    ]
+    payload = {
+        "parts": sorted(other_parts, key=lambda item: item.get("id", "")),
+        "instances": sorted(other_instances, key=lambda item: item.get("id", "")),
+        "joints": other_joints,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
 # Which fields each owner may change. A patch outside this set is rejected
 # before it can be described to the model as a legitimate repair.
 PATCH_FIELDS: dict[Owner, frozenset[str]] = {

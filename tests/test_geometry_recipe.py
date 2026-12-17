@@ -12,9 +12,15 @@ from shapeforge.assembly_schema import fragment_schema, geometry_schema
 from shapeforge.geometry_recipe import (
     REGISTRY,
     Feature,
+    GeometryRecipe,
+    Mesh,
+    Operation,
+    RecipeBuild,
     available_operations,
     build_recipe,
     compile_recipe,
+    interface_status,
+    validate_fragment,
 )
 from tests.test_assembly_local_regressions import Replies
 
@@ -292,3 +298,114 @@ def test_unknown_input_names_the_legal_ids_and_the_profile_shortcut() -> None:
     assert "IDs defined before this node: pillow_base" in message
     assert "surface must name an earlier node that produces body" in message
     assert "parameters" not in message.split("surface must")[1], "a body slot is never a parameter"
+
+
+def test_a_fragment_that_removes_a_contact_plane_is_named_by_its_own_id():
+    """FIX-09: a fragment build keeps each earlier operation and blames the one at fault.
+
+    A cut in the middle of the graph erased the material under a planned anchor,
+    yet only the final node was checked, so the last operation was told to fix a
+    contact it never touched. Each accepted fragment is now executed once and its
+    output held to the interface contract, so the diagnostic names the cut.
+    """
+    from shapeforge.geometry_recipe import RecipeBuild
+
+    part = {"id": "plate", "size_m": [.6, .4, .05],
+            "anchors": [{"id": "mount", "position": [.5, .5, 1], "normal": "+z"}]}
+    core = Operation.model_validate(node("core", "extrude", {"axis": "z", "depth_m": .05,
+                                                             "outline": deepcopy(OUTLINE)}))
+    bore = {"mode": "through", "surface": "+z", "centers_m": [[.3, .2]], "diameter_m": .3, "margin_m": .01}
+    cut = Operation.model_validate(node("cut", "difference", {"feature": "mount", "material_from": "body",
+                                                              "bore": bore}, body="core"))
+    build = RecipeBuild(part)
+    validate_fragment([core], part, build=build)
+    assert build.executions == {"core": 1}
+    assert build.interfaces["core"]["status"] == "preserved"
+    with pytest.raises(ValueError, match="^cut: .*needs a contact on this face"):
+        validate_fragment([core, cut], part, build=build)
+    # The rejected operation is dropped, so the fault is not inherited as state.
+    # Its execution is still counted: the retry costs another build, and the
+    # trace must price the work done rather than the work that survived.
+    assert build.executions == {"core": 1, "cut": 1} and "cut" not in build.values
+    # A cut that spares the anchor is accepted and executed once.
+    safe = Operation.model_validate(node("cut", "difference", {
+        "feature": "rim", "material_from": "body",
+        "bore": {"mode": "through", "surface": "+z", "centers_m": [[.12, .1]],
+                 "diameter_m": .05, "margin_m": .005},
+    }, body="core"))
+    validate_fragment([core, safe], part, build=build)
+    # The corrected cut is a second run of the same node, so its retry is priced.
+    assert build.executions == {"core": 1, "cut": 2}
+    assert build.interfaces["cut"]["status"] == "preserved"
+    assert build.check_interfaces(validate_fragment([core, safe], part, build=build), "cut") is None
+
+
+def test_a_body_built_in_pieces_is_only_judged_once_it_spans_the_part():
+    """A half-built body must not be rejected for contacts it has not reached yet."""
+    part = {"id": "plate", "size_m": [.6, .4, .05],
+            "anchors": [{"id": "mount", "position": [.5, .5, 1], "normal": "+z"}]}
+    # A half-height slab never reaches the declared +Z face, so the anchor is not
+    # assessable on it; treating that as a break would refuse a legal first step.
+    half = [tuple(point) for point in ((0, 0, 0), (.6, 0, 0), (.6, .4, 0), (0, .4, 0),
+                                       (0, 0, .025), (.6, 0, .025), (.6, .4, .025), (0, .4, .025))]
+    faces = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+             (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]
+    recipe = GeometryRecipe.model_validate({
+        "version": 2, "basis": "xyz", "transform": "identity",
+        "operations": [{"id": "half", "op": "mesh", "inputs": {}, "result": "body",
+                        "params": {"vertices_m": [list(v) for v in half], "faces": [list(f) for f in faces]}}],
+        "output": "half",
+    })
+    assert interface_status(recipe, Mesh(half, faces), part)["status"] == "not_assessable"
+    assert RecipeBuild(part).interface_state is None
+
+
+def test_the_first_body_that_spans_the_part_already_owns_its_contacts():
+    """A single-operation design is judged on that operation, not on a later one.
+
+    Blaming only a *regression* from an earlier preserved verdict left the first
+    body unchecked: a plate whose only cut erases the mount point spans the whole
+    part, so nothing else can carry the anchor either.
+    """
+    part = {"id": "plate", "size_m": [.6, .4, .05],
+            "anchors": [{"id": "mount", "position": [.5, .5, 1], "normal": "+z"}]}
+    # An L-shaped slab spans the whole part yet leaves no material under the
+    # anchor, so the very first body is already missing the planned contact.
+    corner = Operation.model_validate(node("corner", "extrude", {
+        "axis": "z", "depth_m": .05,
+        "outline": [[0, 0], [.6, 0], [.6, .1], [.1, .1], [.1, .4], [0, .4]],
+    }))
+    build = RecipeBuild(part)
+    with pytest.raises(ValueError, match="^corner: .*needs a contact on this face"):
+        validate_fragment([corner], part, build=build)
+    assert build.interface_state is None, "a refused fragment must not become the baseline"
+
+
+def test_a_final_fragment_is_retried_without_duplicating_its_operation():
+    """A refused output fragment is rebuilt from the accepted prefix on its retry."""
+    part = {"id": "plate", "size_m": [.6, .4, .05],
+            "anchors": [{"id": "mount", "position": [.5, .5, 1], "normal": "+z"}]}
+    plan = {"name": "plate", "size_m": [.6, .4, .05], "parts": [part],
+            "instances": [{"id": "plate", "part": "plate"}], "joints": []}
+    structure = {"part": "plate", "method": "features", "output": "cut", "operations": [
+        {"id": "core", "op": "extrude", "inputs": {}, "result": "body"},
+        {"id": "cut", "op": "difference", "inputs": {"body": "core"}, "result": "body"},
+    ]}
+    core = {"params": {"axis": "z", "depth_m": .05, "outline": deepcopy(OUTLINE)}}
+    bore = {"mode": "through", "surface": "+z", "centers_m": [[.3, .2]],
+            "diameter_m": .3, "margin_m": .01}
+    bad = {"params": {"feature": "mount", "material_from": "body", "bore": bore}}
+    good = {"params": {"feature": "rim", "material_from": "body", "bore": {
+        **bore, "centers_m": [[.12, .1]], "diameter_m": .05, "margin_m": .005}}}
+    model = Replies(structure, core, bad, good)
+    model.supports_json_schema = True
+    trace: dict = {}
+    mesh = asyncio.run(generate_assembly_part(model, plan, "plate", trace, prompt="plate"))
+    assert len(mesh["faces"]) == 144
+    # The cut ran twice — once refused, once corrected — and the base only once.
+    assert trace["feature_builds"] == {"core": 1, "cut": 2}
+    # Two breadths of work: the graph, then the one refused fragment. The rejected
+    # cut was not re-executed as part of the accepted prefix, so it costs two runs
+    # of itself and nothing else.
+    assert trace["attempts"] == 2
+    assert "needs a contact on this face" in trace["validation_errors"][0]

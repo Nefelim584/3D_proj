@@ -806,6 +806,7 @@ def test_visual_review_uses_mesh_silhouettes_and_repairs_only_rejected_geometry(
     assert first["route"] == {
         "source": "visual_review", "action": "replan", "target": "geometry", "next_round": 2,
         "geometry_only": True, "instances": ["panel"], "reason": reason,
+        "failure_kind": "unplaceable",
     }
     assert first["plan"] == second["plan"]
     assert first["visual_review"]["zero_roll_size_m"] == second["visual_review"]["zero_roll_size_m"]

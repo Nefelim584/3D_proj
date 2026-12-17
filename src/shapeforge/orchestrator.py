@@ -15,7 +15,7 @@ import logging
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +23,7 @@ from typing import Any
 
 from shapeforge.assembly import AssemblyPlan
 from shapeforge.assembly_agent import (
+    _conflict_signature,
     _geometry_input,
     compose_assembly,
     design_assembly_part,
@@ -52,7 +53,18 @@ from shapeforge.assembly_passes import (
     validate_steps,
 )
 from shapeforge.assembly_planning import compile_plan, decide, decision_input, expand_planning, planning_step
-from shapeforge.assembly_repair import BlockoutLock, edit_pose, violations_from_blockout
+from shapeforge.assembly_repair import (
+    PATCH_FIELDS,
+    BlockoutLock,
+    Owner,
+    Stop,
+    classify_failure,
+    edit_pose,
+    repair_packet,
+    route_owner,
+    structure_digest,
+    violations_from_blockout,
+)
 from shapeforge.assets import AssetDatabase, default_asset_database
 from shapeforge.blender.client import BlenderDaemonClient
 from shapeforge.function_schemas import get_schemas_by_category
@@ -470,6 +482,12 @@ class GenerativeAgent(ToolAgent):
                     "source": "visual_review",
                     "instances": result["instances"],
                     "diagnostic": result["diagnostic"],
+                    "expected": trace["layout_intent"]["expected_layout"],
+                    "measured": {
+                        "observed_layout": trace["observed_layout"],
+                        "zero_roll_size_m": trace["zero_roll_size_m"],
+                    },
+                    "tolerance": None,
                     "zero_roll_size_m": trace["zero_roll_size_m"],
                     "expected_layout": trace["layout_intent"]["expected_layout"],
                     "observed_layout": trace["observed_layout"],
@@ -496,6 +514,12 @@ class GenerativeAgent(ToolAgent):
                 trace["plan_conflict"] = {
                     "source": "visual_review", "instances": result["instances"],
                     "diagnostic": "; ".join(verdict["discrepancies"]),
+                    "expected": trace["layout_intent"]["expected_layout"],
+                    "measured": {
+                        "observed_layout": reading["arrangement"],
+                        "zero_roll_size_m": trace["zero_roll_size_m"],
+                    },
+                    "tolerance": None,
                     "zero_roll_size_m": trace["zero_roll_size_m"],
                     "expected_layout": trace["layout_intent"]["expected_layout"],
                     "observed_layout": reading["arrangement"],
@@ -527,13 +551,21 @@ class GenerativeAgent(ToolAgent):
         if feedback is None and cache is not None and (previous := cache["geometry"].get(part_id)) is not None:
             part = next(p for p in plan["parts"] if p["id"] == part_id)
             # A rejection names this design's mesh, so feedback always rebuilds it.
-            if geometry_still_fits(part, cache["parts"][part_id], previous["geometry"]):
+            if part_id in cache["parts"] and geometry_still_fits(part, cache["parts"][part_id], previous["geometry"]):
                 _record_assembly_reuse(trace, cache, "geometry", part_id)
+                trace["cache_reason"] = (
+                    "geometry still fits revised plan (preserved from checkpoint)"
+                    if cache.get("source") == "checkpoint"
+                    else f"geometry still fits revised plan (reused from round {cache['round']})"
+                )
                 return previous
+        feedback_text = feedback["condition"] if isinstance(feedback, dict) else feedback
+        repair_info = feedback if isinstance(feedback, dict) else None
         try:
             mesh = await generate_assembly_part(
                 context.variables["_assembly_client"], plan, part_id, trace,
-                prompt=next(p["purpose"] for p in plan["parts"] if p["id"] == part_id), review_feedback=feedback,
+                prompt=next(p["purpose"] for p in plan["parts"] if p["id"] == part_id),
+                review_feedback=feedback_text, repair=repair_info,
             )
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
@@ -561,11 +593,18 @@ class GenerativeAgent(ToolAgent):
                 decided_materials[part_id] = decided_materials[source]
                 return {"part_id": part_id, "material": decided_materials[source]}
         cache = context.variables.get("_assembly_cache")
-        if "ledger" not in part and cache is not None and (previous := cache["materials"].get(part_id)) is not None:
+        if ("ledger" not in part and cache is not None
+                and (previous := cache["materials"].get(part_id)) is not None
+                and part_id in cache["parts"] and part_id in cache["geometry"]):
             current_part = next(p for p in plan["parts"] if p["id"] == part_id)
             original = material_inputs(cache["parts"][part_id], cache["geometry"][part_id]["geometry"])
             if original == material_inputs(current_part, part["geometry"]):
                 _record_assembly_reuse(trace, cache, "materials", part_id)
+                trace["cache_reason"] = (
+                    "material inputs unchanged (preserved from checkpoint)"
+                    if cache.get("source") == "checkpoint"
+                    else f"material inputs unchanged (reused from round {cache['round']})"
+                )
                 return previous
         try:
             material = await generate_assembly_material(
@@ -649,9 +688,13 @@ class GenerativeAgent(ToolAgent):
             )
             if offenders:
                 affected = sorted({name for names in offenders.values() for name in names})
+                tol = _envelope_tolerance_m(assembly)
                 context.variables["_axis_failure"] = (assembly, {
                     "source": "envelope", "instances": affected,
                     "diagnostic": "; ".join(blockout.verdict.proven),
+                    "expected": {"size_m": list(assembly["size_m"])},
+                    "measured": {"size_m": list(report["size_m"])},
+                    "tolerance": tol,
                 })
             raise GenerativeError(
                 "blockout rejected the plan: " + "; ".join(blockout.verdict.proven)
@@ -1098,9 +1141,10 @@ def profile_from_context(context: dict[str, Any] | None) -> Any:
 def _record_assembly_reuse(
     trace: dict[str, Any], cache: dict[str, Any], stage: str, part_id: str,
 ) -> None:
-    previous = cache["traces"][stage][part_id]
+    previous = cache["traces"].get(stage, {}).get(part_id, {})
     trace.update({key: previous[key] for key in ("method", "pattern", "warnings") if key in previous})
-    trace.update(attempts=0, validation_errors=[], reused_from_round=previous.get("reused_from_round", cache["round"]))
+    source = "checkpoint" if cache.get("source") == "checkpoint" else previous.get("reused_from_round", cache["round"])
+    trace.update(attempts=0, validation_errors=[], reused_from_round=source)
 
 
 def _assembly_round(context: ExecutionContext, round_number: int, plan: dict[str, Any] | None) -> dict[str, Any]:
@@ -1137,36 +1181,37 @@ def _resume_identity() -> dict[str, Any]:
     return {"identity": identity["code_sha256"], "profile": "preview", "schema": _CACHE_SCHEMA}
 
 
-def _identity_of(key: str, context: ExecutionContext) -> Identity:
-    """Rebuild an identity only to reuse the cache's own path/format rules.
-
-    The key already *is* the identity digest; verification reads the record the
-    key names, so the fields below are placeholders that cannot change the key.
-    """
-    return Identity(
-        operation="resume", operation_version=1, schema_version=_CACHE_SCHEMA,
-        profile=str(context.variables.get("quality_profile") or "preview"),
-        seed=0, input_digest="0" * 64, executor="", executor_version="",
-    )
-
-
-def _invalidate_subtree(plan: ExecutionPlan, step_id: str) -> None:
-    """Mark one node and every dependent node pending, deepest last."""
+def _invalidate_subtree(
+    plan: ExecutionPlan, step_id: str, *, reasons: dict[str, str] | None = None, root_reason: str | None = None,
+) -> list[str]:
+    """Mark one node and every dependent node pending, recording why each was invalidated."""
+    by_id = {step.id: step for step in plan.steps}
     pending = {step_id}
+    if reasons is not None and root_reason is not None:
+        reasons.setdefault(step_id, root_reason)
     changed = True
     while changed:
         changed = False
         for step in plan.steps:
             if step.id in pending:
                 continue
-            if pending.intersection(step.depends_on):
+            hit = [dep for dep in step.depends_on if dep in pending]
+            if hit:
                 pending.add(step.id)
+                if reasons is not None:
+                    parent_label = by_id[hit[0]].key or hit[0]
+                    reasons.setdefault(step.id, f"upstream dependency changed: {parent_label}")
                 changed = True
+    invalidated: list[str] = []
     for step in plan.steps:
         if step.id in pending:
             step.status = StepStatus.PENDING
             step.result = None
             step.outcome = None
+            step.error = None
+            step.started_at = step.completed_at = None
+            invalidated.append(step.id)
+    return invalidated
 
 
 #: Only pure decisions can be restored. Compilation and checks republish their gates on every run.
@@ -1247,22 +1292,175 @@ def _envelope_tolerance_m(assembly: dict[str, Any]) -> float:
 
 
 def _assembly_cache(
-    previous: ExecutionContext, plan: dict[str, Any], round_number: int, conflict: dict[str, Any],
+    previous: ExecutionContext, plan: dict[str, Any] | None, round_number: int, conflict: dict[str, Any],
+    *, source: str = "round",
 ) -> dict[str, Any]:
-    affected = set(conflict["instances"]) if conflict.get("geometry_only") else set()
+    affected = set(conflict.get("instances") or ()) if conflict.get("geometry_only") else set()
+    plan_parts = (plan or {}).get("parts", ())
+    plan_instances = (plan or {}).get("instances", ())
+    geometry_feedback: dict[str, Any] = {}
+    if conflict.get("geometry_only"):
+        target_parts = {
+            instance["part"] for instance in plan_instances if instance["id"] in affected
+        }
+        if part_id := conflict.get("part_id"):
+            target_parts.add(part_id)
+        for part_id in target_parts:
+            geometry_feedback[part_id] = repair_packet(
+                scope_id=part_id,
+                condition=conflict["diagnostic"],
+                expected=conflict.get("expected") or conflict.get("expected_layout") or conflict["diagnostic"],
+                measured=conflict.get("measured") or (
+                    {k: conflict[k] for k in ("observed_layout", "zero_roll_size_m", "bounds_m") if k in conflict}
+                    or None
+                ),
+                tolerance=conflict.get("tolerance"),
+                allowed_fields=sorted(PATCH_FIELDS[Owner.GEOMETRY]),
+                conflict={k: conflict[k] for k in ("source", "instances", "diagnostic") if k in conflict},
+            )
     return {
-        "round": round_number, "plan": plan, "conflict": conflict,
+        "round": round_number, "source": source, "plan": plan, "conflict": conflict,
         "decisions": {key: previous.artifacts[key] for key in previous.metadata.get("decision_traces", {})
                       if key in previous.artifacts},
-        "parts": {part["id"]: part for part in plan["parts"]},
+        "parts": {part["id"]: part for part in plan_parts},
         "geometry": {a["part_id"]: a for a in previous.artifacts.values()
-                     if "geometry" in a and "instance" not in a and "ledger" not in a},
-        "geometry_feedback": {
-            instance["part"]: conflict["diagnostic"] for instance in plan["instances"] if instance["id"] in affected
-        },
-        "materials": {a["part_id"]: a for a in previous.artifacts.values() if "material" in a},
+                     if isinstance(a, dict) and "geometry" in a and "instance" not in a and "ledger" not in a},
+        "geometry_feedback": geometry_feedback,
+        "materials": {a["part_id"]: a for a in previous.artifacts.values()
+                      if isinstance(a, dict) and "material" in a},
         "traces": previous.metadata,
     }
+
+
+def _apply_condition_change(
+    plan: ExecutionPlan, context: ExecutionContext, changed: Mapping[str, Any],
+) -> tuple[list[str], dict[str, str]]:
+    """Invalidate from the first affected decision when the user edits one condition."""
+    session = plan.session_id
+    by_id = {step.id: step for step in plan.steps}
+    reasons: dict[str, str] = {}
+    first_affected: list[str] = []
+
+    def mark(step_id: str, reason: str) -> None:
+        if step_id not in by_id:
+            return
+        first_affected.append(by_id[step_id].key or step_id)
+        for invalidated_id in _invalidate_subtree(plan, step_id, reasons=reasons, root_reason=reason):
+            context.artifacts.pop(invalidated_id, None)
+            context.step_results.pop(invalidated_id, None)
+
+    if "prompt" in changed and isinstance(changed["prompt"], str):
+        plan.user_prompt = changed["prompt"]
+        context.user_prompt = changed["prompt"]
+        mark(f"{session}_a1_intent_root", "condition changed: prompt")
+        return first_affected, reasons
+
+    intent_id = f"{session}_a1_intent_root"
+    intent = context.artifacts.get(intent_id)
+    if not isinstance(intent, dict):
+        mark(intent_id, "condition changed: intent unavailable")
+        return first_affected, reasons
+
+    updated_intent = json.loads(json.dumps(intent))
+    target = str(changed.get("target") or "").strip()
+    if "forbidden" in changed:
+        updated_intent["forbidden"] = list(changed["forbidden"])
+    reqs = updated_intent.setdefault("requirements", [])
+    matched_req: dict[str, Any] | None = None
+    if target:
+        for req in reqs:
+            if str(req.get("target", "")).casefold() == target.casefold():
+                matched_req = req
+                break
+        if matched_req is None:
+            next_index = len(reqs) + 1
+            existing_ids = {str(r.get("id")) for r in reqs}
+            while f"r{next_index}" in existing_ids:
+                next_index += 1
+            matched_req = {"id": f"r{next_index}", "target": target, "source": "explicit"}
+            reqs.append(matched_req)
+
+    edited_fields = [k for k in changed if k not in ("target", "prompt", "forbidden")]
+    for field in edited_fields:
+        value = changed[field]
+        if matched_req is not None:
+            if field == "size_m" and isinstance(value, (list, tuple)) and len(value) == 3:
+                matched_req["dimensions"] = [float(value[0]), float(value[1]), float(value[2])]
+            elif value is None:
+                matched_req.pop(field, None)
+            else:
+                matched_req[field] = value
+
+    # Persist the updated intent back onto both the artifact and the recorded step.
+    context.artifacts[intent_id] = updated_intent
+    if intent_id in by_id:
+        by_id[intent_id].result = updated_intent
+
+    finish_fields = {"color", "material", "pattern"}
+    inventory = context.artifacts.get(f"{session}_a1_inventory_root") or {}
+    designs = [d["id"] for d in inventory.get("designs", ())]
+    target_designs = (
+        [d["id"] for d in inventory.get("designs", ())
+         if target.casefold() in (d["id"].casefold(), str(d.get("role", "")).casefold())]
+        if target else []
+    )
+    if not target_designs and target in designs:
+        target_designs = [target]
+
+    summary = ", ".join(f"{k}={changed[k]!r}" for k in changed)
+    reason = f"condition changed: {summary}"
+
+    if "forbidden" in changed or any(k in ("shape", "constraint") for k in edited_fields):
+        mark(f"{session}_a1_construction_root", reason)
+        return first_affected, reasons
+
+    if "count" in edited_fields:
+        mark(f"{session}_a1_children_root", reason)
+        return first_affected, reasons
+
+    if edited_fields and set(edited_fields) <= finish_fields and target_designs:
+        # Finish-only edit: recompile plan metadata in place (CPU) and invalidate
+        # only the affected material step(s) and their downstream dependents.
+        planner_id = f"{session}_planner"
+        if planner_id in by_id and by_id[planner_id].status == StepStatus.COMPLETED:
+            recompiled = compile_plan(context)
+            context.artifacts[planner_id] = recompiled
+            by_id[planner_id].result = recompiled
+        decided = context.metadata.get("material_assignments")
+        if isinstance(decided, dict):
+            for design in target_designs:
+                decided.pop(design, None)
+        for design in target_designs:
+            mat_id = f"{session}_material_{design}"
+            if mat_id in by_id:
+                mark(mat_id, reason)
+        if not first_affected:
+            mark(planner_id, reason)
+        return first_affected, reasons
+
+    if any(k in ("dimensions", "size_m") for k in edited_fields):
+        if target.casefold() in ("", "root") or not target_designs:
+            mark(f"{session}_a1_envelope_root", reason)
+            return first_affected, reasons
+        for design in target_designs:
+            dim_id = f"{session}_a1_dimensions_{design}"
+            if dim_id in by_id:
+                mark(dim_id, reason)
+        if not first_affected:
+            mark(f"{session}_a1_envelope_root", reason)
+        return first_affected, reasons
+
+    if "feature" in edited_fields:
+        for design in target_designs:
+            detail_id = f"{session}_a1_details_{design}"
+            if detail_id in by_id:
+                mark(detail_id, reason)
+        if not first_affected:
+            mark(f"{session}_a1_inventory_root", reason)
+        return first_affected, reasons
+
+    mark(f"{session}_a1_construction_root", reason)
+    return first_affected, reasons
 
 
 def quality_move_region(context: ExecutionContext) -> float:
@@ -1715,7 +1913,11 @@ class Orchestrator:
         return steps
 
     async def resume(
-        self, session_id: str, *, expected: dict[str, Any] | None = None,
+        self,
+        session_id: str,
+        *,
+        expected: dict[str, Any] | None = None,
+        changed: Mapping[str, Any] | None = None,
     ) -> ExecutionContext:
         """Continue a persisted DAG from its last valid node.
 
@@ -1757,7 +1959,7 @@ class Orchestrator:
                 if step.status != StepStatus.COMPLETED:
                     continue
                 key = (checkpoint.get("cache_keys") or {}).get(step.id)
-                if key is None or cache.verify(cache.lookup(_identity_of(key, context))):
+                if key is None or cache.verify_key(key):
                     continue
                 # A damaged reference invalidates this node; its descendants follow.
                 _invalidate_subtree(plan, step.id)
@@ -1772,10 +1974,67 @@ class Orchestrator:
         for step in plan.steps:
             if step.status == StepStatus.COMPLETED:
                 context.set_artifact(step.id, step.result)
+        pre_resume_plan = (context.artifacts.get(f"{plan.session_id}_planner") or {}).get("assembly_plan")
+        first_affected: list[str] = []
+        invalidation_reasons: dict[str, str] = {}
+        if changed:
+            # Keep a checkpoint reuse snapshot before invalidation so unaffected
+            # parts keep their geometry/material even when an upstream plan step
+            # re-runs to recompute dependent poses.
+            if pre_resume_plan is not None:
+                context.variables["_assembly_cache"] = _assembly_cache(
+                    context, pre_resume_plan, 0, {"source": "condition_change", "instances": []},
+                    source="checkpoint",
+                )
+            first_affected, invalidation_reasons = _apply_condition_change(plan, context, changed)
+            context.variables["_invalidation_reasons"] = invalidation_reasons
+        preserved = [
+            step for step in plan.steps
+            if step.status == StepStatus.COMPLETED and step.result is not None
+        ]
+        nodes_before = len(context.metadata.get("nodes") or [])
         context.metadata["resumed_from"] = checkpoint.get("step_id")
         # Execute the restored context directly: ``execute_plan`` builds a fresh one
         # from the plan and would discard the restored artifacts and metadata.
         await self._execute_steps(plan, context)
+        context.variables.pop("_assembly_cache", None)
+        context.variables.pop("_invalidation_reasons", None)
+        ran_nodes = (context.metadata.get("nodes") or [])[nodes_before:]
+        cached_summary = [
+            {
+                "key": step.key,
+                "node": step.params.get("node", step.function),
+                "scope_id": (
+                    step.params.get("scope_id") or step.params.get("part") or step.params.get("instance") or "root"
+                ),
+                "source": "checkpoint",
+                "reason": "unchanged inputs (preserved from checkpoint)",
+            }
+            for step in preserved
+        ]
+        called_summary = []
+        for entry in ran_nodes:
+            if entry.get("cached"):
+                cached_summary.append({
+                    "key": entry.get("key"),
+                    "node": entry.get("node"),
+                    "scope_id": entry.get("scope_id"),
+                    "source": entry.get("cache_source", "cache"),
+                    "reason": entry.get("cache_reason") or "cached result reused",
+                })
+            else:
+                called_summary.append({
+                    "key": entry.get("key"),
+                    "node": entry.get("node"),
+                    "scope_id": entry.get("scope_id"),
+                    "reason": entry.get("call_reason") or "executed",
+                })
+        context.metadata["resume_summary"] = {
+            "changed": dict(changed) if changed else None,
+            "first_affected": first_affected,
+            "called": called_summary,
+            "cached": cached_summary,
+        }
         return self._finish_plan(plan, context)
 
     async def execute_plan(self, plan: ExecutionPlan) -> ExecutionContext:
@@ -1788,8 +2047,10 @@ class Orchestrator:
         rounds = []
         context = self._execution_context(plan)
         client = self._assembly_client()
-        seen_conflicts: set[str] = set()
-        accepted: tuple[ExecutionContext, dict[str, Any]] | None = None
+        seen_conflicts: dict[str, int] = {}
+        accepted: tuple[ExecutionContext, dict[str, Any] | None] | None = None
+        last_accepted: dict[str, Any] | None = None
+        previous_source: str | None = None
         for round_number in range(1, _MAX_ASSEMBLY_REPLANS + 2):
             budget = {
                 "used": round_number - 1,
@@ -1812,37 +2073,107 @@ class Orchestrator:
                 if conflict is None:
                     for part_trace in current["geometry"].values():
                         if conflict := part_trace.get("plan_conflict"):
-                            source = "geometry"
+                            source = conflict.get("source", "geometry")
                             break
                 if failure := context.variables.pop("_axis_failure", None):
-                    previous, conflict = failure
+                    failed_plan, conflict = failure
+                    if failed_plan is not None:
+                        previous = failed_plan
                     source = conflict["source"]
                 route: dict[str, Any]
-                if previous is not None and conflict is not None:
-                    stamp = digest_inputs([source, conflict["instances"], conflict["diagnostic"], previous])
-                    route = {"source": source, "instances": conflict["instances"], "reason": conflict["diagnostic"]}
+                if conflict is not None:
+                    if previous is not None:
+                        state_sig: Any = _conflict_signature(previous)
+                    else:
+                        owner_node = route_owner(source, geometry_only=bool(conflict.get("geometry_only")))
+                        owner_scope = conflict.get("scope_id", "root")
+                        owner_art = context.artifacts.get(f"{plan.session_id}_a1_{owner_node}_{owner_scope}")
+                        state_sig = (
+                            owner_art if owner_node == "construction"
+                            else structure_digest(owner_art, []) if isinstance(owner_art, dict)
+                            else owner_art
+                        )
+                    stamp = digest_inputs([
+                        source,
+                        sorted(conflict.get("instances") or ()),
+                        conflict.get("scope_id"),
+                        conflict["diagnostic"],
+                        state_sig,
+                    ])
+                    failure_kind = classify_failure(
+                        source=source, error=conflict["diagnostic"], conflict=conflict,
+                    ).value
+                    route = {
+                        "source": source,
+                        "instances": list(conflict.get("instances") or ()),
+                        "reason": conflict["diagnostic"],
+                        "failure_kind": failure_kind,
+                    }
                     if conflict.get("geometry_only"):
                         route["geometry_only"] = True
                     if stamp in seen_conflicts:
-                        route["action"] = "no_progress"
+                        is_cycle = len(seen_conflicts) > 1 and seen_conflicts[stamp] < round_number - 1
+                        route["action"] = "cycle" if is_cycle else "no_progress"
+                        route["stop_reason"] = Stop.CYCLE.value if is_cycle else Stop.REPEATED.value
                     elif budget["remaining"]:
-                        target = ("geometry" if conflict.get("geometry_only") else "children" if source == "geometry"
-                                  else "connections" if source == "axes" else "dimensions/contact")
+                        target = route_owner(source, geometry_only=bool(conflict.get("geometry_only")))
                         route.update(action="replan", target=target, next_round=round_number + 1)
                     else:
                         route["action"] = "budget_exhausted"
-                    seen_conflicts.add(stamp)
+                        route["stop_reason"] = Stop.BUDGET.value
+                    seen_conflicts.setdefault(stamp, round_number)
                 elif exhausted := context.metadata.get("budget_exceeded"):
                     # A spent budget is not a rejected plan: say which resource ran
                     # out and leave the unfinished node named, rather than blaming a
                     # check that never ran.
-                    route = {"action": "budget_exhausted", "source": "budget",
-                             "reason": exhausted.get("code", "budget_exceeded"),
-                             "resource": exhausted.get("resource"), "unfinished": context.metadata.get("unfinished")}
+                    route = {
+                        "action": "budget_exhausted",
+                        "stop_reason": Stop.BUDGET.value,
+                        "failure_kind": classify_failure(source="budget", outcome="blocked").value,
+                        "source": "budget",
+                        "reason": exhausted.get("code", "budget_exceeded"),
+                        "resource": exhausted.get("resource"),
+                        "unfinished": context.metadata.get("unfinished"),
+                    }
                 elif error := context.metadata.get("error"):
-                    route = {"action": "failed", "source": context.metadata.get("failed_step"), "reason": error}
+                    failed_outcome = next(
+                        (s.outcome for s in plan.steps if s.status == StepStatus.FAILED and s.outcome),
+                        None,
+                    )
+                    route = {
+                        "action": "failed",
+                        "stop_reason": failed_outcome or "failed",
+                        "failure_kind": classify_failure(
+                            source=context.metadata.get("failed_step"), error=error, outcome=failed_outcome,
+                        ).value,
+                        "source": context.metadata.get("failed_step"),
+                        "reason": error,
+                    }
                 else:
-                    route = {"action": "complete"}
+                    route = {"action": "complete", "stop_reason": Stop.FIXED.value if round_number > 1 else "complete"}
+                    if previous_source is not None:
+                        route["verified_previous_source"] = previous_source
+                if previous is not None and (
+                    route["action"] == "complete"
+                    or (context.metadata.get("blockout") or {}).get("accepted")
+                    or any(isinstance(v, dict) and "geometry" in v for v in context.artifacts.values())
+                ):
+                    blockout_meta = context.metadata.get("blockout") or {}
+                    has_comp = any(isinstance(v, dict) and "composition" in v for v in context.artifacts.values())
+                    has_geom = any(isinstance(v, dict) and "geometry" in v for v in context.artifacts.values())
+                    stage = (
+                        "compose" if has_comp
+                        else "geometry" if has_geom
+                        else "blockout" if blockout_meta.get("accepted")
+                        else "plan"
+                    )
+                    last_accepted = {
+                        "round": round_number,
+                        "revision": blockout_meta.get("revision") or digest_inputs(previous),
+                        "stage": stage,
+                        "plan": previous,
+                        "gates": dict(context.metadata.get("gates") or {}),
+                    }
                 current["replan_budget"] = budget
                 current["route"] = route
                 rounds.append(current)
@@ -1858,11 +2189,12 @@ class Orchestrator:
                             handoff.update(output={"remaining": budget["remaining"] - 1})
             if route["action"] != "replan":
                 break
+            previous_source = source
             plan.steps[:] = [planning_step(plan.session_id)]
             # A round that failed while planning has no produced artifacts; keep the
             # last round that actually built geometry as the reuse base, or every
             # unaffected part would be regenerated after one rejected attempt.
-            if any("geometry" in value for value in context.artifacts.values()):
+            if any(isinstance(value, dict) and "geometry" in value for value in context.artifacts.values()):
                 accepted = (context, previous)
             source_context, source_plan = accepted if accepted is not None else (context, previous)
             cache = _assembly_cache(source_context, source_plan, round_number, conflict)
@@ -1872,13 +2204,19 @@ class Orchestrator:
                 context.variables["_visual_layout_intent"] = intent
         context.variables.pop("_assembly_cache", None)
         context.variables.pop("_visual_layout_intent", None)
+        final_route = rounds[-1]["route"]
         context.metadata["assembly_repair"] = {
             "replans": len(rounds) - 1,
             "max_replans": _MAX_ASSEMBLY_REPLANS,
             "model_calls": sum(item["model_calls"] for item in rounds),
             "retry_calls": rounds[0]["retries_within_round"] + sum(item["model_calls"] for item in rounds[1:]),
+            "stop_reason": final_route.get("stop_reason") or final_route["action"],
+            "failure_kind": final_route.get("failure_kind"),
+            "last_accepted_revision": last_accepted,
             "rounds": rounds,
         }
+        if last_accepted is not None:
+            context.metadata["last_accepted_revision"] = last_accepted
         return self._finish_plan(plan, context)
 
     def _assembly_client(self) -> MeasuredAssemblyClient:
@@ -2142,6 +2480,19 @@ class Orchestrator:
                      checks_run=max(1, calls - retries) if check else 0, cached=cached)
         if cached:
             entry["cache_source"] = (trace or {}).get("reused_from_round", "disk")
+            entry["cache_reason"] = (
+                (trace or {}).get("cache_reason")
+                or ("matching input digest in disk cache" if entry["cache_source"] == "disk"
+                    else f"reused from round {entry['cache_source']}")
+            )
+        else:
+            inv_reasons = context.variables.get("_invalidation_reasons") or {}
+            if step.id in inv_reasons:
+                entry["call_reason"] = inv_reasons[step.id]
+            elif (cache := context.variables.get("_assembly_cache")) is not None:
+                entry["call_reason"] = f"repaired for {cache['conflict'].get('source', 'conflict')}"
+            else:
+                entry["call_reason"] = "initial execution"
         if step.status == StepStatus.COMPLETED:
             entry["revision"] = revisions[step.id] = digest_inputs(step.result)
         context.metadata.setdefault("nodes", []).append(entry)

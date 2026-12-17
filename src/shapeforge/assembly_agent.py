@@ -38,7 +38,17 @@ from .composition import (
 from .detail_mesh import Branch, Dimensions, Patch, edit, local_view, plan_patch
 from .detail_plan import DetailLedger, apply_plan, order_plans
 from .generative import GenerativeError
-from .geometry_recipe import REGISTRY, Feature, FeaturePlan, Operation, build_recipe, check_graph, validate_fragment
+from .geometry_recipe import (
+    REGISTRY,
+    Feature,
+    FeaturePlan,
+    Operation,
+    RecipeBuild,
+    build_recipe,
+    check_graph,
+    finalize_recipe,
+    validate_fragment,
+)
 from .instance_geometry import points, triangle_count
 from .llm_clients import LLMClient
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
@@ -1094,11 +1104,30 @@ async def _generate_features(
     client: LLMClient | None, plan: FeaturePlan, request: dict[str, Any], part: dict[str, Any],
     trace: dict[str, Any],
 ) -> dict[str, Any]:
-    built: list[Operation] = []
     fragments: dict[str, Any] = {}
     trace["features"] = fragments
     trace["model_calls"] = trace["attempts"]
-    axes = request["part"]["revolve_axes"]
+    # One build for the whole graph: each accepted operation is executed once, and
+    # the node whose parameters remove a contact plane is the node told about it.
+    build = RecipeBuild(part)
+    executed: dict[str, Any] = {}
+    trace["interface_checks"] = executed
+    try:
+        return await _generate_feature_fragments(
+            client, plan, request, part, trace, fragments, build, executed, request["part"]["revolve_axes"],
+        )
+    finally:
+        # Recorded even when a fragment is refused: the graph's cost is the work
+        # actually executed, not a claim about the whole plan.
+        trace["feature_builds"] = build.executions
+
+
+async def _generate_feature_fragments(
+    client: LLMClient | None, plan: FeaturePlan, request: dict[str, Any], part: dict[str, Any],
+    trace: dict[str, Any], fragments: dict[str, Any], build: RecipeBuild, executed: dict[str, Any],
+    axes: list[str],
+) -> dict[str, Any]:
+    built: list[Operation] = []
     changing_span = {"bend", "twist", "taper", "curve_deform", "union", "difference", "intersection"}
     deforming = any(op.op in changing_span or op.result == "instances" or op.op == "complete_half"
                     for op in plan.operations)
@@ -1134,12 +1163,20 @@ async def _generate_features(
                 node = node.model_copy(update={"params": node.params.model_copy(
                     update={"segments": adjusted["segments"]},
                 )})
-            recipe = validate_fragment([*built, node], part, deforming=deforming)
-            if feature.id == plan.output:
-                if feature.result == "instances" or feature.op == "complete_half":
-                    recipe = recipe.model_copy(update={"transform": "translate_to_origin"})
-                return build_recipe(recipe, part, require_solid=True)
+            final = feature.id == plan.output
+            try:
+                recipe = validate_fragment([*built, node], part, deforming=deforming, build=build, final=final)
+                if final:
+                    if feature.result == "instances" or feature.op == "complete_half":
+                        recipe = recipe.model_copy(update={"transform": "translate_to_origin"})
+                    return finalize_recipe(build, recipe, part)
+            except (ValueError, GenerativeError):
+                # A refused fragment is rebuilt from the accepted prefix on its next
+                # attempt; appending it first would duplicate its ID in that prefix.
+                build.forget(feature.id)
+                raise
             built.append(node)
+            executed[feature.id] = build.interfaces.get(feature.id) or {"status": "not_a_body"}
             return node.model_dump(mode="json", exclude_none=True)
 
         try:
@@ -1196,7 +1233,7 @@ def _feature_wiring(proposed: FeaturePlan) -> FeaturePlan:
 
 async def generate_assembly_part(
     client: LLMClient | None, plan: dict[str, Any], part_id: str, trace: dict[str, Any],
-    *, prompt: str, review_feedback: str | None = None,
+    *, prompt: str, review_feedback: str | None = None, repair: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     part_input = _part_input(plan, part_id)
     part = part_input["part"]
@@ -1226,6 +1263,8 @@ async def generate_assembly_part(
     }
     if review_feedback is not None:
         request["review_feedback"] = review_feedback
+    if repair is not None:
+        request["repair"] = dict(repair)
     request["mesh_budget"] = {
         method: {"vertices": vertices, "triangles": triangles}
         for method, (vertices, triangles) in (("mesh", DIRECT_LIMIT), ("procedural", PROCEDURAL_LIMIT))
@@ -1287,6 +1326,16 @@ async def generate_assembly_part(
     trace["form"] = [item.to_dict() for item in form]
     if failed := failing(form):
         trace["form_failure"] = failed[0].to_dict()
+        trace["plan_conflict"] = {
+            "source": "form",
+            "geometry_only": True,
+            "instances": part_input["instances"],
+            "part_id": part_id,
+            "diagnostic": f"{part_id}: {failed[0].name} failed: {failed[0].detail}",
+            "expected": failed[0].name,
+            "measured": {"detail": failed[0].detail, "form": trace["form"]},
+            "tolerance": 0.001,
+        }
         raise GenerativeError(f"{part_id}: {failed[0].name} failed: {failed[0].detail}")
     trace["method"] = result["method"]
     trace["triangles"] = triangle_count(result)
@@ -1661,10 +1710,15 @@ async def compose_assembly(
             if constraints:
                 _check_placed_axes(validated, composition, constraints)
         except PlacementConflict as exc:
+            rolls = [{"child": placement.child, "roll_deg": placement.roll_deg} for placement in placements]
             conflict = {
+                "source": "composition",
                 "instances": list(exc.instances), "diagnostic": str(exc), "bounds_m": exc.bounds,
+                "expected": "placed instances must not interpenetrate and must satisfy declared contacts",
+                "measured": {"bounds_m": exc.bounds, "rolls": rolls},
+                "tolerance": 0.001,
                 **({"axis_constraints": axis_constraints} if constraints else {}),
-                "rolls": [{"child": placement.child, "roll_deg": placement.roll_deg} for placement in placements],
+                "rolls": rolls,
             }
             raise
         return {

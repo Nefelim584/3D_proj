@@ -321,11 +321,15 @@ class Branch:
                 'vertices_m': [list(p) for p in self.solid.vertices], 'faces': [list(f) for f in self.solid.faces]}
 
 
-def _measure(solid: Solid, plane: Plane, patch: Patch) -> dict[str, float]:
+def _observe(solid: Solid, plane: Plane, patch: Patch) -> dict[str, float]:
+    """What this feature measures right now, without judging it.
+
+    Separated from :func:`_measure` because a declared parent is expected to lose
+    floor area to the feature built inside it: its numbers must still be reported
+    truthfully, but a change there is not a loss.
+    """
     label = f'detail:{patch.id}'
     count = patch_counts(solid.faces, solid.labels).get(label, 0)
-    if not count or (patch.kind != 'bevel' and count != patch.count):
-        raise ValueError(f'{count} surviving elements instead of {patch.count}')
     area = depth = 0.
     for (a, b, c), name in zip(solid.faces, solid.labels, strict=True):
         if name == label or name == f'{label}:wall':
@@ -333,12 +337,23 @@ def _measure(solid: Solid, plane: Plane, patch: Patch) -> dict[str, float]:
             if name == label:
                 area += math.hypot(*cross(sub(q, p), sub(r, p))) / 2
             depth = max(depth, *(abs(dot(sub(v, plane.origin), plane.normal)) for v in (p, q, r)))
+    return {f'detail_depth:{patch.id}': depth, f'detail_profile:{patch.id}': depth,
+            f'detail_count:{patch.id}': count, f'detail_area:{patch.id}': area}
+
+
+def _measure(solid: Solid, plane: Plane, patch: Patch) -> dict[str, float]:
+    """Measure one feature and require it to be the one that was planned."""
+    values = _observe(solid, plane, patch)
+    count = values[f'detail_count:{patch.id}']
+    depth = values[f'detail_profile:{patch.id}']
+    area = values[f'detail_area:{patch.id}']
+    if not count or (patch.kind != 'bevel' and count != patch.count):
+        raise ValueError(f'{count} surviving elements instead of {patch.count}')
     if not math.isclose(depth, patch.size_m, abs_tol=1e-9):
         raise ValueError(f'measured profile {depth:g} m differs from planned {patch.size_m:g} m')
     if patch.kind != 'bevel' and not math.isclose(area, patch.dimensions.width_m * patch.dimensions.length_m * count):
         raise ValueError('measured footprint differs from planned area')
-    return {f'detail_depth:{patch.id}': depth, f'detail_profile:{patch.id}': depth,
-            f'detail_count:{patch.id}': count, f'detail_area:{patch.id}': area}
+    return values
 
 
 def edit(branch: Branch, patch: Patch, part: PartSpec) -> Branch:
@@ -389,10 +404,51 @@ def edit(branch: Branch, patch: Patch, part: PartSpec) -> Branch:
     validate_part_anchors(points, contact_faces, [a.model_dump() for a in part.anchors])
     result = Solid(result.vertices, list(faces), result.labels)
     check_walls(result.vertices, result.faces, patch.region.keepout_m)
-    branch.metrics.update(_measure(result, plane, patch))
+    # FIX-13: an accepted feature is not frozen, but it may only change where this
+    # patch was allowed to build. Everything else is re-measured on the candidate
+    # and refused on drift, so "the new relief did not move the seat" is a measured
+    # claim about this exact mesh rather than a promise.
+    branch.metrics.update(_remeasure(result, [*branch.plans, patch], patch, part))
     branch.solid = result
     branch.plans.append(patch)
     return branch
+
+
+def _ancestors(plan: Patch, intents: dict[str, DetailIntent]) -> set[str]:
+    """Every feature this one is permitted to rebuild, following ``depends_on``."""
+    allowed: set[str] = set()
+    stack = [plan.id]
+    while stack:
+        current = stack.pop()
+        for parent in intents[current].depends_on if current in intents else ():
+            if parent not in allowed:
+                allowed.add(parent)
+                stack.append(parent)
+    return allowed
+
+
+def _remeasure(solid: Solid, accepted: list[Patch], patch: Patch, part: PartSpec) -> dict[str, float]:
+    """Re-measure every accepted feature; only an unrelated one may refuse the patch.
+
+    A feature is built inside its declared parents, so those may lose floor area to
+    it by design — their numbers are refreshed, not rejected. An independent
+    feature has no such licence: if its label vanished, or its own profile or count
+    no longer matches what was planned, the candidate is refused instead of
+    publishing a quietly different part.
+    """
+    intents = {item.id: item for item in part.detail}
+    parents = _ancestors(patch, intents)
+    measured: dict[str, float] = {}
+    for plan in accepted:
+        label = f'detail:{plan.id}'
+        if not any(name == label or name.startswith(label + ':') for name in solid.labels):
+            raise ValueError(f'{patch.id} removed the accepted feature {plan.id}')
+        plane = _plane(solid, intents[plan.id])
+        # The patch itself must be exactly what was planned; a declared parent may
+        # only have its numbers refreshed, because the child is built inside it.
+        measured.update(_observe(solid, plane, plan) if plan.id in parents else _measure(solid, plane, plan))
+    return measured
+
 
 
 def rebuild(base: dict[str, Any], part: PartSpec, saved: object, *, remove: str | None = None) -> dict[str, Any]:

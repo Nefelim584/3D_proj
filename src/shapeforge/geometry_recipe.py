@@ -1386,11 +1386,21 @@ def _preflight(recipe: GeometryRecipe, part: dict[str, Any]) -> list[Instruction
     return instructions
 
 
-def validate_fragment(operations: list[Operation], part: dict[str, Any], *, deforming: bool = False) -> GeometryRecipe:
-    """Check a prefix of a previously type-checked feature plan, including its resource cost."""
+def validate_fragment(
+    operations: list[Operation], part: dict[str, Any], *, deforming: bool = False,
+    build: RecipeBuild | None = None, final: bool = False,
+) -> GeometryRecipe:
+    """Check a prefix of a previously type-checked feature plan, including its resource cost.
+
+    With a ``build`` the new operations are executed once, as they arrive, and the
+    prefix output must be a closed solid that still carries the plan's interfaces.
+    Waiting for the output fragment would blame whichever operation happens to be
+    last, and the node that broke a contact could not be asked to fix it.
+    """
     prefix = GeometryRecipe(version=2, basis="xyz", transform="identity", operations=operations,
                             output=operations[-1].id)
-    latest = _preflight(prefix, part)[-1]
+    instructions = _preflight(prefix, part)
+    latest = instructions[-1]
     # A subsequent deformation can change the longitudinal span.
     if not deforming and latest.node.op in ("extrude", "curve_extrude", "revolve", "loft", "advanced_loft"):
         shape = latest.shape
@@ -1398,6 +1408,32 @@ def validate_fragment(operations: list[Operation], part: dict[str, Any], *, defo
         if abs(shape.low) > 1e-9 or abs(shape.high - span) > 1e-9:
             raise ValueError(f"{latest.node.id}.params: {shape.axis} must span [0, {span}] m, "
                              f"got [{shape.low}, {shape.high}]")
+    if build is not None:
+        if build.empty is not None:
+            raise ValueError(f"{build.empty}: empty intersection cannot supply a solid part")
+        previous = build.interface_state
+        build.advance(prefix, instructions)
+        if build.empty is not None and not final:
+            # Only the part itself may be empty, and only where no contact is
+            # required; an empty intermediate cannot feed another operation.
+            empty = build.empty
+            build.forget(empty)
+            raise ValueError(
+                f"{empty}: empty intersection cannot feed another operation; "
+                "change the tool or the offset"
+            )
+        broken = build.check_interfaces(prefix, prefix.output)
+        if broken is not None:
+            # The rejected operation is discarded and the verdict restored, so its
+            # corrected retry is judged against the same input again: a repeat of
+            # the same cut fails again instead of passing on a previous failure.
+            build.forget(prefix.output)
+            build.interface_state = previous
+            build.interfaces.pop(prefix.output, None)
+            raise ValueError(
+                f"{latest.node.id}: {broken['detail']}; the plan needs a contact on this face, so "
+                "change the operation rather than the interface"
+            )
     return prefix
 
 
@@ -1520,6 +1556,215 @@ def _validate_intermediate(mesh: Mesh, shape: Shape) -> None:
         raise ValueError(_path_error(mesh, exc)) from None
 
 
+def interface_status(recipe: GeometryRecipe, body: Mesh, part: dict[str, Any]) -> dict[str, Any]:
+    """Whether this body still carries every plan interface, in the part's own frame.
+
+    An anchor is a decision of an earlier planning node, so an operation that
+    removes the material under it is the node that has to be told. The check is
+    the one the finished part gets, on the same normalized coordinates, and it is
+    only conclusive once the body spans the declared extents: a half-built body
+    may legitimately not reach an anchor yet.
+    """
+    anchors = part.get("anchors") or ()
+    if not anchors:
+        return {"status": "none"}
+    order = [recipe.basis.index(axis) for axis in "xyz"]
+    lows = [min(point[axis] for point in body.vertices) for axis in order]
+    points = [(vertex[order[0]] - lows[0], vertex[order[1]] - lows[1], vertex[order[2]] - lows[2])
+              for vertex in body.vertices]
+    size = [float(value) for value in part["size_m"]]
+    spans = [max(point[index] for point in points) for index in range(3)]
+    if any(abs(span - want) > 1e-9 for span, want in zip(spans, size)):
+        return {"status": "not_assessable",
+                "detail": f"the body spans {[round(span, 6) for span in spans]} m, "
+                          f"not the declared {[round(want, 6) for want in size]} m yet"}
+    unit = tuple((point[0] / size[0], point[1] / size[1], point[2] / size[2]) for point in points)
+    try:
+        validate_part_anchors(unit, tuple(body.faces), anchors)
+    except ValueError as exc:
+        return {"status": "broken", "detail": str(exc)}
+    return {"status": "preserved"}
+
+
+class RecipeBuild:
+    """One execution state for a recipe that arrives one fragment at a time.
+
+    A feature graph is planned as IDs and links, then filled operation by
+    operation, and a rejected fragment is retried on its own. Re-executing the
+    accepted prefix on every fragment would build the same body up to eight times
+    and would still inspect its interfaces only at the end. The values and the
+    per-node costs are kept here, so each operation runs once, and the node that
+    removes a contact plane is the node whose error names it.
+    """
+
+    def __init__(self, part: Mapping[str, Any]) -> None:
+        self.part: dict[str, Any] = dict(part)
+        self.values: dict[str, Value] = {}
+        self.costs: dict[str, Any] = {}
+        self.shapes: dict[str, Shape] = {}
+        #: The preflight instruction of every executed operation, in graph order.
+        self.instructions: list[Instruction] = []
+        self.sources: set[str] = set()
+        self.fitted: set[str] = set()
+        self.order: list[str] = []
+        #: How many times each operation was executed, so a rebuild is visible.
+        self.runs: Counter[str] = Counter()
+        #: The id of an empty intersection, which ends any further execution.
+        self.empty: str | None = None
+        #: Last conclusive interface verdict, so a break is blamed on its own node.
+        self.interface_state: dict[str, Any] | None = None
+        #: Per-fragment interface evidence, including the input that broke it.
+        self.interfaces: dict[str, dict[str, Any]] = {}
+
+    @property
+    def executed(self) -> list[str]:
+        """Every operation built so far, in graph order."""
+        return list(self.order)
+
+    @property
+    def executions(self) -> dict[str, int]:
+        """Per-operation execution count; more than one means a fragment was retried."""
+        return dict(self.runs)
+
+    def advance(self, recipe: GeometryRecipe, instructions: Sequence[Instruction]) -> None:
+        """Execute only the operations this prefix adds to the accepted state."""
+        self.shapes.update({inst.node.id: inst.shape for inst in instructions})
+        self.sources.update(ref for op in recipe.operations
+                            if op.result == "instances" or op.op == "complete_half"
+                            for key, ref in op.inputs.items() if key != "instances")
+        for name, profile in recipe.inputs.items():
+            if name in self.values or profile.outline is None:
+                continue
+            try:
+                self.values[name] = kernels.metric_outline({"outline": profile.outline})
+            except ValueError as exc:
+                raise ValueError(f"inputs.{name}.outline: {exc}") from None
+        # A prototype built before its array existed still has to pass the winding
+        # check that array relies on, exactly as a single full build would. The
+        # consumer can arrive in a later fragment, so it is checked here too.
+        for name in sorted(self.sources.intersection(self.values).difference(self.fitted)):
+            if isinstance(self.values[name], Mesh):
+                self.values[name] = self._fitted(self.values[name], self.shapes[name])
+            self.fitted.add(name)
+        for inst in instructions:
+            node = inst.node
+            if node.id in self.values:
+                continue
+            if self.empty is not None:
+                # Nothing downstream can be built on a body that has no faces.
+                break
+            try:
+                self._execute(inst, recipe)
+            except ValueError:
+                # A rejected fragment leaves no trace: its retry is a new attempt,
+                # not a reuse of the value that just failed.
+                self.forget(node.id)
+                raise
+            self.instructions.append(inst)
+
+    def forget(self, node_id: str) -> None:
+        """Drop one operation's result, so its corrected retry is executed again."""
+        self.values.pop(node_id, None)
+        self.values.pop(node_id + ":outline", None)
+        self.costs.pop(node_id, None)
+        self.fitted.discard(node_id)
+        self.instructions = [inst for inst in self.instructions if inst.node.id != node_id]
+        while node_id in self.order:
+            self.order.remove(node_id)
+        if self.empty == node_id:
+            self.empty = None
+
+    def _execute(self, inst: Instruction, recipe: GeometryRecipe) -> None:
+        node, shape = inst.node, inst.shape
+        spec = REGISTRY[node.op]
+        try:
+            if shape.csg and spec.selector and node.selector is not None:
+                source = self.values[node.inputs["body"]]
+                assert isinstance(source, Mesh)
+                inst = _resolve_patches(inst, source, recipe)
+            result = spec.execute(inst, self.values)
+            spec.postcondition(inst, result)
+            if (isinstance(result, Mesh) and (result.grid or shape.modified)
+                    and node.op != "tag" and node.id != recipe.output):
+                _validate_intermediate(result, shape)
+        except ValueError as exc:
+            raise ValueError(f"{node.id}.params: {exc}") from None
+        if isinstance(result, Mesh) and "body" not in node.inputs and recipe.free_anchors_m:
+            result = replace(result, markers={k: (x, y, z) for k, (x, y, z) in recipe.free_anchors_m.items()})
+        elif isinstance(result, Mesh) and node.op in ("bevel", "round"):
+            original = self.values[node.inputs["body"]]
+            assert isinstance(original, Mesh)
+            result = replace(result, markers=original.markers)
+        if node.id in self.sources and isinstance(result, Mesh):
+            result = self._fitted(result, shape)
+            self.fitted.add(node.id)
+        self.values[node.id] = result
+        self.order.append(node.id)
+        self.runs[node.id] += 1
+        if isinstance(result, Instances):
+            actual = {"vertices": len(result.prototype.vertices) * len(result.poses),
+                      "triangles": len(result.prototype.faces) * len(result.poses), "instances": len(result.poses)}
+        elif isinstance(result, Mesh):
+            actual = {"vertices": len(result.vertices), "triangles": len(result.faces)}
+        elif isinstance(result, SampledProfile):
+            actual = {"vertices": sum(map(len, result.rings)), "triangles": 0}
+        else:
+            actual = {"vertices": len(result) if node.result == "profile" else 0, "triangles": 0}
+        self.costs[node.id] = {"version": spec.version, "estimated": {"vertices": shape.vertices * shape.copies,
+                                                                     "triangles": shape.triangles * shape.copies},
+                               "actual": actual}
+        if isinstance(node.params, Mirror):
+            tangent, handedness, direction = reflect_frame(node.params.axis, (1., 0., 0.), 1., (0., 1., 0.))
+            self.costs[node.id]["reflected_frame"] = {"tangent": list(tangent), "handedness": handedness,
+                                                      "pattern": list(direction)}
+        if node.op == "complete_half":
+            half = self.values[node.inputs["body"]]
+            assert isinstance(half, Mesh) and isinstance(node.params, SymmetryPlane)
+            axis_index = "xyz".index(node.params.axis)
+            below = min(v[axis_index] for v in half.vertices) < node.params.plane_m - 1e-9
+            self.costs[node.id]["kept_side"] = -1 if below else 1
+        if isinstance(node.params, SurfaceEdit) and isinstance(result, Mesh) and result.report:
+            self.costs[node.id].update(result.report)
+        if isinstance(node.params, Boolean):
+            assert isinstance(result, Mesh)
+            self.costs[node.id]["boolean"] = result.boolean_report
+            if not result.faces:
+                self.empty = node.id
+        if shape.sampled and shape.sampled.changes and node.op in ("profile", "extrude"):
+            self.costs[node.id]["changes"] = list(shape.sampled.changes)
+
+    def _fitted(self, value: Value, shape: Shape) -> Mesh:
+        """Re-wind a body that a later operation consumes as a prototype."""
+        assert isinstance(value, Mesh)
+        fitted, raw = fit_solid_to_unit_box(value.vertices, value.faces, max_vertices=shape.vertices,
+                                            max_triangles=shape.triangles)
+        _, wound = validate_solid_mesh(fitted, raw, max_vertices=shape.vertices, max_triangles=shape.triangles)
+        return replace(value, faces=list(wound), labels=_face_labels(value, shape))
+
+    def check_interfaces(self, recipe: GeometryRecipe, output: str) -> dict[str, Any] | None:
+        """Record this fragment's interfaces, returning the break it introduced.
+
+        Only a regression is a fragment's own fault: a body may legitimately be
+        built in pieces, so an anchor that was never carried yet is the graph's
+        problem to finish, while an anchor that this operation removed is not.
+        """
+        body = self.values.get(output)
+        if not isinstance(body, Mesh) or not body.vertices:
+            return None
+        status = interface_status(recipe, body, self.part)
+        self.interfaces[output] = status
+        if status["status"] not in ("preserved", "broken"):
+            # The body does not span the part yet, so no contact is decidable on it.
+            return None
+        previous, self.interface_state = self.interface_state, status
+        # Only the operation that removes a contact is at fault. The first body that
+        # spans the whole part owns the anchors as much as a later one does, so it is
+        # blamed too; a body already blamed is not blamed twice.
+        if status["status"] == "broken" and (previous is None or previous["status"] == "preserved"):
+            return status
+        return None
+
+
 def _resolve_patches(inst: Instruction, body: Mesh, recipe: GeometryRecipe) -> Instruction:
     """Preflight only knows possible provenance. Resolve it against surviving connected patches."""
     selector = inst.node.selector
@@ -1572,84 +1817,39 @@ def _instance_result(group: Instances, recipe: GeometryRecipe, shape: Shape, par
 def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = False) -> dict[str, Any]:
     """Build in metres. Only the validation copy is ever expressed in unit coordinates."""
     recipe, instructions = compile_recipe(value, part)
-    values: dict[str, Value] = {}
-    costs: dict[str, Any] = {}
-    sources = {ref for op in recipe.operations if op.result == "instances" or op.op == "complete_half"
-               for key, ref in op.inputs.items() if key != "instances"}
-    for name, profile in recipe.inputs.items():
-        if profile.outline is not None:
-            try:
-                values[name] = kernels.metric_outline({"outline": profile.outline})
-            except ValueError as exc:
-                raise ValueError(f"inputs.{name}.outline: {exc}") from None
-    for inst in instructions:
-        node, shape = inst.node, inst.shape
-        if shape.seats:
-            pass
-        spec = REGISTRY[node.op]
-        try:
-            if shape.csg and spec.selector and node.selector is not None:
-                source = values[node.inputs["body"]]
-                assert isinstance(source, Mesh)
-                inst = _resolve_patches(inst, source, recipe)
-            result = spec.execute(inst, values)
-            spec.postcondition(inst, result)
-            if (isinstance(result, Mesh) and (result.grid or shape.modified)
-                    and node.op != "tag" and node.id != recipe.output):
-                _validate_intermediate(result, shape)
-        except ValueError as exc:
-            raise ValueError(f"{node.id}.params: {exc}") from None
-        if isinstance(result, Mesh) and "body" not in node.inputs and recipe.free_anchors_m:
-            result = replace(result, markers={k: (x, y, z) for k, (x, y, z) in recipe.free_anchors_m.items()})
-        elif isinstance(result, Mesh) and node.op in ("bevel", "round"):
-            original = values[node.inputs["body"]]
-            assert isinstance(original, Mesh)
-            result = replace(result, markers=original.markers)
-        if node.id in sources and isinstance(result, Mesh):
-            fitted, raw = fit_solid_to_unit_box(result.vertices, result.faces, max_vertices=shape.vertices,
-                                                max_triangles=shape.triangles)
-            _, wound = validate_solid_mesh(fitted, raw, max_vertices=shape.vertices, max_triangles=shape.triangles)
-            result = replace(result, faces=list(wound), labels=_face_labels(result, shape))
-        values[node.id] = result
-        if isinstance(result, Instances):
-            actual = {"vertices": len(result.prototype.vertices) * len(result.poses),
-                      "triangles": len(result.prototype.faces) * len(result.poses), "instances": len(result.poses)}
-        elif isinstance(result, Mesh):
-            actual = {"vertices": len(result.vertices), "triangles": len(result.faces)}
-        elif isinstance(result, SampledProfile):
-            actual = {"vertices": sum(map(len, result.rings)), "triangles": 0}
-        else:
-            actual = {"vertices": len(result) if node.result == "profile" else 0, "triangles": 0}
-        costs[node.id] = {"version": spec.version, "estimated": {"vertices": shape.vertices * shape.copies,
-                                                                "triangles": shape.triangles * shape.copies},
-                          "actual": actual}
-        if isinstance(node.params, Mirror):
-            tangent, handedness, direction = reflect_frame(node.params.axis, (1., 0., 0.), 1., (0., 1., 0.))
-            costs[node.id]["reflected_frame"] = {"tangent": list(tangent), "handedness": handedness,
-                                                "pattern": list(direction)}
-        if node.op == "complete_half":
-            half = values[node.inputs["body"]]
-            assert isinstance(half, Mesh) and isinstance(node.params, SymmetryPlane)
-            axis_index = "xyz".index(node.params.axis)
-            below = min(v[axis_index] for v in half.vertices) < node.params.plane_m - 1e-9
-            costs[node.id]["kept_side"] = -1 if below else 1
-        if isinstance(node.params, SurfaceEdit) and isinstance(result, Mesh) and result.report:
-            costs[node.id].update(result.report)
-        if isinstance(node.params, Boolean):
-            assert isinstance(result, Mesh)
-            costs[node.id]["boolean"] = result.boolean_report
-            if not result.faces:
-                if require_solid or node.id != recipe.output or part["anchors"] or recipe.free_anchors_m:
-                    raise ValueError(f"{node.id}: empty intersection cannot supply a solid part or attachment")
-                return {"method": "recipe", "recipe": recipe.model_dump(mode="json", exclude_none=True),
-                        "vertices_m": [], "faces": [], "surfaces": {}, "costs": costs}
-        if shape.sampled and shape.sampled.changes and node.op in ("profile", "extrude"):
-            costs[node.id]["changes"] = list(shape.sampled.changes)
+    build = RecipeBuild(part)
+    build.advance(recipe, instructions)
+    if build.empty is not None:
+        node = build.empty
+        if require_solid or node != recipe.output or part["anchors"] or recipe.free_anchors_m:
+            raise ValueError(f"{node}: empty intersection cannot supply a solid part or attachment")
+        return {"method": "recipe", "recipe": recipe.model_dump(mode="json", exclude_none=True),
+                "vertices_m": [], "faces": [], "surfaces": {}, "costs": build.costs}
+    return finalize_recipe(build, recipe, part, require_solid=require_solid)
+
+
+def finalize_recipe(
+    build: RecipeBuild, recipe: GeometryRecipe, part: dict[str, Any], *, require_solid: bool = True,
+) -> dict[str, Any]:
+    """Turn an executed body into the stored geometry, held to the plan's contracts.
+
+    Kept apart from the execution so a feature graph, which already built every
+    operation once while its fragments were accepted, is not executed a second
+    time merely to be measured and serialized.
+    """
+    values, costs = build.values, build.costs
     body = values[recipe.output]
-    shape = instructions[-1].shape
+    shape = build.shapes[recipe.output]
     if isinstance(body, Instances):
         return _instance_result(body, recipe, shape, part, costs)
     assert isinstance(body, Mesh)
+    if not body.vertices:
+        # The recipe's intersection met nothing. Only a part with no contact and
+        # no requirement to be solid may stay empty; anything else is not a body.
+        if require_solid or part["anchors"]:
+            raise ValueError(f"{recipe.output}: empty intersection cannot supply a solid part")
+        return {"method": "recipe", "recipe": recipe.model_dump(mode="json", exclude_none=True),
+                "vertices_m": [], "faces": [], "surfaces": {}, "costs": costs}
     order = [recipe.basis.index(axis) for axis in "xyz"]
     offsets = [min(v[i] for v in body.vertices) for i in order]
     if recipe.transform == "identity":
@@ -1657,7 +1857,7 @@ def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = F
             raise ValueError(f"{recipe.output}.transform: nonzero minimum {offsets}; request translate_to_origin")
         offsets = [0.0] * 3
     vertices = [[v[i] - offset for i, offset in zip(order, offsets, strict=True)] for v in body.vertices]
-    if instructions[-1].shape.limit_kind == "field":
+    if shape.limit_kind == "field":
         # An interpolated isosurface does not hit the analytic extreme, so its
         # measured size is one cell short. Stretch only the samples so the
         # declared metric envelope is exact; the aspect ratio error is below
@@ -1674,8 +1874,8 @@ def build_recipe(value: object, part: dict[str, Any], *, require_solid: bool = F
     # match the declared size without slack; only a sampled body may explain a
     # difference smaller than its own cell.
     sampled = None
-    if instructions[-1].shape.limit_kind == "field":
-        params = instructions[-1].node.params
+    if shape.limit_kind == "field":
+        params = build.instructions[-1].node.params if build.instructions else None
         sampled = params.cell_m if isinstance(params, FieldBody) else None
     for i, span in enumerate(size):
         measured = max(v[i] for v in vertices)

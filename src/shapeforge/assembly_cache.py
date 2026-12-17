@@ -339,6 +339,13 @@ class AssemblyCache:
             self._mutate(lambda records: records.__setitem__(key, record.to_dict()))
             return record
 
+    def verify_key(self, key: str) -> bool:
+        """Whether the committed record for ``key`` exists and passes digest verification."""
+        records = self._read_index()["records"]
+        raw = records.get(key)
+        record = Record.from_dict(raw) if raw is not None else self._record_from_disk(key)
+        return record is not None and record.state is RecordState.COMPLETE and self.verify(record)
+
     def verify(self, record: Record | None) -> bool:
         """Whether every artifact is present and matches its recorded digest."""
         if record is None or record.path is None:

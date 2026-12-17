@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -12,7 +12,6 @@ from .assembly import (
     MAX_JOINTS,
     MAX_PARTS,
     AssemblyDraft,
-    DetailIntent,
     Identifier,
     Name,
     Purpose,
@@ -33,6 +32,7 @@ from .assembly_agent import (
 from .assembly_blockout import relation_checks
 from .assembly_measurements import MeasuredAssemblyClient
 from .assembly_passes import MAX_NODES, Executor, Pass, StepKey, digest_inputs, validate_steps
+from .assembly_repair import repair_packet, scoped_plan_signature, unrelated_plan_signature
 from .assembly_schema import with_refusal
 from .composition import joint_roll_frames
 from .generative import GenerativeError
@@ -283,8 +283,58 @@ class _Verdict(_Reply):
         return self
 
 
+#: The tools the local detail pass can execute, one kind each.
+_DETAIL_KINDS = ("groove", "ribs", "bevel", "pad", "micro", "color")
+
+
+class _DetailNeed(_Reply):
+    """What one region needs, before any way of building it is chosen.
+
+    The need states the region, its importance and what must become visible. It
+    does not say whether that happens by cutting, bevel or a raised pad, so a
+    refused method cannot silently change the feature it was meant to make.
+    """
+
+    id: Identifier
+    purpose: Purpose
+    face: SignedAxis
+    priority: Literal["requested", "necessary", "optional"]
+    effect: Purpose
+    depends_on: Annotated[tuple[Identifier, ...], Field(max_length=8)] = ()
+
+
 class _Details(_Reply):
-    detail: list[DetailIntent] = Field(min_length=1, max_length=8)
+    detail: list[_DetailNeed] = Field(min_length=1, max_length=8)
+
+    @model_validator(mode="after")
+    def _unique(self) -> _Details:
+        ids = [item.id for item in self.detail]
+        if len(set(ids)) != len(ids):
+            raise ValueError("detail ids must be unique")
+        known = set(ids)
+        for item in self.detail:
+            if item.id in item.depends_on:
+                raise ValueError(f"{item.id}: a feature cannot depend on itself")
+            if set(item.depends_on) - known:
+                raise ValueError(f"{item.id} depends on unknown details {sorted(set(item.depends_on) - known)}")
+        return self
+
+
+class _DetailMethod(_Reply):
+    """How one requested feature is realised, chosen against this design only.
+
+    The kind names the tool the engine has for that effect. It is a separate
+    decision from the need, so an unavailable or refused way of building it is
+    answered locally instead of reshaping the requirement.
+    """
+
+    id: Identifier
+    kind: Literal["groove", "ribs", "bevel", "pad", "micro", "color"]
+    reason: str = Field(min_length=1, max_length=400)
+
+
+class _DetailMethods(_Reply):
+    method: list[_DetailMethod] = Field(min_length=1, max_length=8)
 
 
 @dataclass(frozen=True)
@@ -375,9 +425,21 @@ _DECISIONS = {
         'Does this component tree contain the construction\'s parts and no others? Return {"passed":true,'
         '"violated":[]} or {"passed":false,"violated":["role"],"discrepancy":"what is missing or invented"}. '
         'Ignore naming style and decoration.', _Verdict, 4096),
-    "details": _Decision('Which secondary relief features are requested on this design? Return detail with id, '
-                         'purpose, face, kind, priority and depends_on for each. '
-                         'No optional decoration.', _Details, 4096),
+    "details": _Decision(
+        'Which secondary relief features are requested on this design? Return detail with id, purpose, face, '
+        'priority, effect and depends_on for each. State what must become visible, not which operation makes '
+        'it. Ground each one in the component role, a stated finish or the function of this face; do not add '
+        'decoration just to fill the budget. An object that needs nothing gets one truthful feature at most.',
+        _Details, 4096),
+    # FIX-13: the way of building a need is its own decision, so a method the mesh
+    # cannot execute is corrected here instead of rewriting what was requested.
+    "detail_method": _Decision(
+        'Which build method realises each requested feature on this design? Return method with id, kind and '
+        'reason. groove cuts a channel, ribs leaves parallel raised bands, bevel rounds a perimeter or rim, '
+        'pad seats a raised island in an existing recess, micro is relief supplied by the surface map, color is '
+        'tint only. Use micro or color when the visible effect is texture or shade rather than profile, so a '
+        'fine grain is never cut into the mesh. Pick one kind per id and keep the requested list intact.',
+        _DetailMethods, 4096),
     "soft": _Decision('What cloth simulation settings fit this fabric? Give kind, sim_edge_m, render_edge_m and '
                       'applicable cloth settings in metres.', SoftIntent, 2048),
 }
@@ -718,11 +780,35 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         # then proves the posed layout still fits what the plan declares.
         return {"design": designs[scope], "envelope_m": get("envelope")["size_m"],
                 "dimensions": [r["dimensions"] for r in facts if "dimensions" in r]}
+    if node == "detail_method":
+        # Only the accepted needs are named, so the method cannot invent or drop a
+        # feature; the design's class and real extents say what the mesh can hold.
+        needs = (get("details", scope) or {}).get("detail") or []
+        return {"design": designs[scope], "shape_class": get("shape_class", scope),
+                "features": [{"id": item["id"], "purpose": item["purpose"], "face": item["face"],
+                              "effect": item["effect"], "depends_on": item["depends_on"]}
+                             for item in needs],
+                "available": sorted(_DETAIL_KINDS)}
     key = "feature" if node == "details" else "fabric"
     return {"design": designs[scope], key: [r[key] for r in facts if key in r], **get("dimensions", scope)}
 
 
 def _validate(node: str, value: dict[str, Any], request: dict[str, Any]) -> None:
+    if node == "detail_method":
+        # The method answers the accepted needs one for one. Dropping a feature here
+        # would remove work the user asked for; adding one would invent decoration.
+        wanted = {item["id"]: item for item in request["features"]}
+        given = {item["id"]: item for item in value["method"]}
+        if set(given) != set(wanted):
+            missing = sorted(set(wanted) - set(given))
+            extra = sorted(set(given) - set(wanted))
+            raise ValueError(f"method must answer exactly the requested ids; missing {missing}, unexpected {extra}")
+        for name, item in given.items():
+            # A pad is seated inside another feature's recess; without that parent
+            # there is no recess to sit in, and the envelope it must preserve is open.
+            if item["kind"] == "pad" and not wanted[name]["depends_on"]:
+                raise ValueError(f"{name}: a pad needs a recessed parent in depends_on")
+        return
     if node == "interface":
         known = {item["id"] for item in request["neighbours"]}
         too_large = []
@@ -814,13 +900,24 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
         return None
     conflict = cache["conflict"]
     node, scope = params["node"], params["scope_id"]
-    affected = set(conflict["instances"])
-    designs = {i["part"] for i in cache["plan"]["instances"] if i["id"] in affected}
+    affected = set(conflict.get("instances") or ())
+    plan_instances = (cache.get("plan") or {}).get("instances", ())
+    designs = {i["part"] for i in plan_instances if i["id"] in affected}
     source = conflict.get("source", "composition")
-    # An envelope overflow is owned by the sizing decisions: the object envelope and
-    # the per-design extents that made it impossible. Every other node keeps its
-    # accepted answer, so the repair stays local to the question that was wrong.
-    if source == "envelope":
+    if source == "condition_change":
+        return None
+    # Route each observed failure strictly to the decision that owns it. Every
+    # unaffected node keeps its accepted answer through cache reuse.
+    if source == "check_intent":
+        if node != "intent":
+            return None
+    elif source == "check_construction":
+        if node != "construction":
+            return None
+    elif source == "check_children":
+        if node != "children" or scope != conflict.get("scope_id", "root"):
+            return None
+    elif source == "envelope":
         # The shares were chosen against the old extent: a new envelope reopens
         # every proportion decision whose children live inside it, and the sizes
         # that were derived from them.
@@ -835,6 +932,24 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
     elif source == "geometry":
         if node != "children" or not any(name.startswith(scope + "_") or scope == "root" for name in designs):
             return None
+    elif source == "interface":
+        if node != "interface" or (scope != conflict.get("scope_id") and scope not in designs):
+            return None
+    elif source == "contact":
+        if node != "contact":
+            return None
+        if scope != conflict.get("scope_id") and not any(request[end]["instance"] in affected for end in ("a", "b")):
+            return None
+    elif source == "relations":
+        if node == "relations":
+            joint_instances = {piece["instance"] for piece in request.get("joint", ())}
+            if scope != conflict.get("scope_id") and not (joint_instances & affected):
+                return None
+        elif node == "contact":
+            if not any(request[end]["instance"] in affected for end in ("a", "b")):
+                return None
+        else:
+            return None
     elif node == "dimensions":
         if scope not in designs:
             return None
@@ -846,12 +961,30 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
     previous = cache["decisions"].get(_id(context.session_id, node, scope))
     if previous is None:
         return None
-    return {
-        "scope_id": scope, "allowed_fields": list(_DECISIONS[node].reply.model_fields),
-        "conflict": {key: conflict[key] for key in ("instances", "diagnostic", "source", "bounds_m",
-                                                   "expected_layout", "zero_roll_size_m") if key in conflict},
-        "previous": previous,
+    conflict_summary = {
+        key: conflict[key]
+        for key in ("instances", "diagnostic", "source", "bounds_m",
+                    "expected_layout", "zero_roll_size_m", "violated")
+        if key in conflict
     }
+    expected = (
+        conflict["expected"] if "expected" in conflict
+        else conflict.get("expected_layout") or conflict["diagnostic"]
+    )
+    measured = (
+        conflict["measured"] if "measured" in conflict
+        else ({k: conflict[k] for k in ("bounds_m", "zero_roll_size_m", "observed_layout") if k in conflict} or None)
+    )
+    return repair_packet(
+        scope_id=scope,
+        condition=conflict["diagnostic"],
+        expected=expected,
+        measured=measured,
+        tolerance=conflict.get("tolerance"),
+        allowed_fields=list(_DECISIONS[node].reply.model_fields),
+        previous=previous,
+        conflict=conflict_summary,
+    )
 
 
 def decision_input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
@@ -902,6 +1035,7 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
         previous = cache["traces"]["decision_traces"].get(step_id)
         if previous and previous["input_digest"] == record["input_digest"]:
             record["reused_from_round"] = cache["round"]
+            record["cache_reason"] = f"unchanged input digest (reused from round {cache['round']})"
             reused = cache["decisions"][step_id]
             return reused
     schema = with_refusal(spec.reply.model_json_schema())
@@ -991,17 +1125,36 @@ async def _critic(client: MeasuredAssemblyClient, params: dict[str, Any], contex
     record = context.metadata["decision_traces"][step_id]
     trace = context.metadata["assembly_planning"]
     cache = context.variables.get("_assembly_cache")
+    def _critic_failure(verdict: dict[str, Any]) -> None:
+        violated = list(verdict.get("violated") or ())
+        discrepancy = verdict.get("discrepancy") or f"{node} rejected the plan"
+        context.variables["_axis_failure"] = (None, {
+            "source": node,
+            "scope_id": scope,
+            "instances": [],
+            "violated": violated,
+            "diagnostic": discrepancy,
+            "expected": f"satisfy {', '.join(violated)}" if violated else "satisfy recorded requirements",
+            "measured": {"violated": violated, "discrepancy": discrepancy},
+            "tolerance": None,
+        })
+
     if cache is not None:
         previous = cache["traces"]["decision_traces"].get(step_id)
         if previous and previous["input_digest"] == record["input_digest"]:
-            # A repair that leaves this property untouched does not need the same
-            # verdict again; re-asking would spend calls without new information.
-            record["reused_from_round"] = cache["round"]
-            reused = cache["decisions"][step_id]
-            trace.setdefault("checks", {})[f"{node}:{scope}"] = reused
-            if not reused["passed"]:
-                raise GenerativeError(f"{node} rejected the plan: {reused['discrepancy']}")
-            return reused
+            reused = cache["decisions"].get(step_id) or (
+                cache["traces"].get("assembly_planning", {}).get("checks", {}).get(f"{node}:{scope}")
+            )
+            if reused is not None:
+                # A repair that leaves this property untouched does not need the same
+                # verdict again; re-asking would spend calls without new information.
+                record["reused_from_round"] = cache["round"]
+                record["cache_reason"] = f"unchanged input digest (reused from round {cache['round']})"
+                trace.setdefault("checks", {})[f"{node}:{scope}"] = reused
+                if not reused["passed"]:
+                    _critic_failure(reused)
+                    raise GenerativeError(f"{node} rejected the plan: {reused['discrepancy']}")
+                return reused
     schema = with_refusal(spec.reply.model_json_schema())
     question = f"A1 {node}: {spec.question} Return only JSON or {{\"refusal\":\"reason\"}}."
     before = client.model_calls
@@ -1015,8 +1168,29 @@ async def _critic(client: MeasuredAssemblyClient, params: dict[str, Any], contex
     _validate(node, value, request)
     trace.setdefault("checks", {})[f"{node}:{scope}"] = value
     if not value["passed"]:
+        _critic_failure(value)
         raise GenerativeError(f"{node} rejected the plan: {value['discrepancy']}")
     return value
+
+
+def _join_details(needs: list[dict[str, Any]], methods: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Combine what was requested with how it will be built, refusing half answers.
+
+    The need is the requirement and the method is the engine's choice, so a need
+    whose method is missing cannot become a silent default: the plan would claim a
+    feature nobody chose how to build.
+    """
+    chosen = {item["id"]: item["kind"] for item in (methods or {}).get("method", ())}
+    joined = []
+    for need in needs:
+        kind = chosen.get(need["id"])
+        if kind is None:
+            raise GenerativeError(f"{need['id']}: no build method was chosen for this feature")
+        # The need's own wording of its effect stays out of the plan: the executor
+        # works from the kind it was given, and an unused free-text field would be a
+        # second, unchecked answer to the same question.
+        joined.append({key: value for key, value in need.items() if key != "effect"} | {"kind": kind})
+    return joined
 
 
 def _part(context: ExecutionContext, design: dict[str, Any]) -> dict[str, Any]:
@@ -1028,7 +1202,7 @@ def _part(context: ExecutionContext, design: dict[str, Any]) -> dict[str, Any]:
     if finishes:
         result["surface"] = {"description": ", ".join(finishes), "visible_pattern": any("pattern" in r for r in facts)}
     if detail := context.get_artifact(_id(session, "details", key)):
-        result.update(detail)
+        result["detail"] = _join_details(detail["detail"], context.artifacts.get(_id(session, "detail_method", key)))
     if soft := context.get_artifact(_id(session, "soft", key)):
         result["soft"] = soft
     if kind := context.artifacts.get(_id(session, "shape_class", key)):
@@ -1068,6 +1242,7 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
             context.variables["_axis_failure"] = (plan, {
                 "source": "axes" if not fixed else "visual_review", "instances": list(proof[0]),
                 "diagnostic": proof[1], "axis_constraints": trace["axis_constraints"],
+                "expected": trace["axis_constraints"], "measured": {"diagnostic": proof[1]}, "tolerance": None,
             })
             raise GenerativeError(proof[1])
     # A contact must land on the face its design's interface allows, so the exact
@@ -1088,15 +1263,29 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
             # other, so the union of all its faces is not the permitted set.
             faces_for_neighbour = {item["normal"] for item in allowed if item["node"] == neighbour}
             if not faces_for_neighbour:
-                raise GenerativeError(
+                diagnostic = (
                     f"{instance}: no interface with {neighbour} was decided, so this joint has no allowed face"
                 )
+                trace["validation_errors"].append(diagnostic)
+                context.variables["_axis_failure"] = (plan, {
+                    "source": "interface", "scope_id": design, "instances": [instance, other],
+                    "diagnostic": diagnostic, "expected": {"neighbour": neighbour},
+                    "measured": {"interfaces": allowed}, "tolerance": None,
+                })
+                raise GenerativeError(diagnostic)
             if faces[end]["normal"] not in faces_for_neighbour:
-                raise GenerativeError(
+                diagnostic = (
                     f"{instance}: the contact normal {faces[end]['normal']} is not one of the faces its "
-                    f"interface with {neighbour} allows "
-                    f"({', '.join(sorted(faces_for_neighbour))})"
+                    f"interface with {neighbour} allows ({', '.join(sorted(faces_for_neighbour))})"
                 )
+                trace["validation_errors"].append(diagnostic)
+                context.variables["_axis_failure"] = (plan, {
+                    "source": "contact", "scope_id": f"link_{index}", "instances": [instance, other],
+                    "diagnostic": diagnostic,
+                    "expected": {"allowed_normals": sorted(faces_for_neighbour)},
+                    "measured": {"normal": faces[end]["normal"]}, "tolerance": None,
+                })
+                raise GenerativeError(diagnostic)
     relations = [
         item for index in range(len(connections["links"]))
         for item in (context.get_artifact(_id(session, "relations", f"link_{index}")) or {}).get("relations", ())
@@ -1113,14 +1302,32 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
                 "source": "relations", "instances": sorted({str(item.node) for item in failures} |
                                                            {str(item.other) for item in failures if item.other}),
                 "diagnostic": diagnostic,
+                "expected": [item.task or item.detail for item in failures],
+                "measured": [{"node": item.node, "other": item.other, "check": item.check, "detail": item.detail}
+                             for item in failures],
+                "tolerance": 0.001,
             })
             raise GenerativeError(diagnostic)
-    if cache and not conflict.get("geometry_only") and conflict.get("source") not in ("axes", "envelope"):
+    if (cache and cache.get("plan") is not None and not conflict.get("geometry_only")
+            and conflict.get("source") not in (
+                "axes", "envelope", "condition_change",
+                "check_intent", "check_construction", "check_children",
+            )):
         # An envelope round may legitimately republish the same plan once the
         # sizing decisions it depends on have been revised; the progress check
-        # belongs to the geometry sources, where the plan itself must change.
-        if _conflict_signature(plan) == _conflict_signature(cache["plan"]):
+        # belongs to the geometry sources, where the affected scope itself must change.
+        affected_instances = conflict.get("instances") or ()
+        if (_conflict_signature(plan) == _conflict_signature(cache["plan"])
+                or scoped_plan_signature(plan, affected_instances)
+                == scoped_plan_signature(cache["plan"], affected_instances)):
             raise GenerativeError("the repair left the conflicting geometry unchanged")
+        if (conflict.get("source") in (
+                "composition", "visual_review", "dimensions", "contact", "interface", "relations",
+            )
+                and affected_instances
+                and unrelated_plan_signature(plan, affected_instances)
+                != unrelated_plan_signature(cache["plan"], affected_instances)):
+            raise GenerativeError("the repair altered an unrelated part")
         if conflict.get("source") == "geometry":
             prior = cache["plan"]["instances"]
             unaffected = [i for i in prior if i["id"] not in conflict["instances"]]
@@ -1217,6 +1424,11 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
                 for field, decision in (("feature", "details"), ("fabric", "soft")):
                     if any(field in r for r in facts):
                         add(decision, key, [*parents, _id(session, "dimensions", key)])
+                # FIX-13: how each requested feature is built is a second question,
+                # asked once the accepted needs and the accepted shape class exist.
+                if any("feature" in r for r in facts):
+                    add("detail_method", key, [*parents, _id(session, "details", key),
+                                               _id(session, "shape_class", key)])
     elif node == "connections":
         inventory = context.get_artifact(_id(session, "inventory"))
         designs = {i["id"]: i["part"] for i in inventory["instances"]}

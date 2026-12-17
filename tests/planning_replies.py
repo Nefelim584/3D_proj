@@ -124,7 +124,13 @@ def planning_reply(draft: dict[str, Any], messages: list[dict[str, Any]]) -> dic
     if node == "dimensions":
         return {"size_m": design["size_m"]}
     if node == "details":
-        return {"detail": design["detail"]}
+        # The need names what must become visible; the kind is a separate decision.
+        return {"detail": [{key: item[key] for key in ("id", "purpose", "face", "priority", "depends_on")}
+                           | {"effect": item.get("effect", item["purpose"])}
+                           for item in design.get("detail", ())]}
+    if node == "detail_method":
+        return {"method": [{"id": item["id"], "kind": item["kind"], "reason": "the requested effect"}
+                           for item in design.get("detail", ())]}
     if node == "soft":
         return design["soft"]
     raise AssertionError(node)

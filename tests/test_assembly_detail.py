@@ -285,3 +285,96 @@ def test_a_rigid_part_never_creates_a_simulation_step(monkeypatch, tmp_path):
     assert not calls and 'soft' not in report
     panel = next(p for p in report['part_geometries'] if p['part_id'] == 'panel')
     assert 'soft' not in panel['geometry']
+
+
+# ─── FIX-13: refine only accepted forms; a refusal stays local ──────────────
+
+
+def _built(features, tools):
+    """Build a branch through the real executor, exactly as the detail pass does."""
+    part = deepcopy(_document()['plan']['parts'][1])
+    part['detail'] = features
+    spec = PartSpec.model_validate(part)
+    base = build_recipe(_plate_recipe(*part['size_m']), part)
+    branch = Branch.primary(base)
+    for item, params in zip(spec.detail, tools, strict=True):
+        patch = plan_patch(item, local_view(branch.solid, item, spec), Dimensions.model_validate(params))
+        branch = edit(branch, patch, spec)
+    return spec, base, branch
+
+
+def test_a_later_refinement_cannot_take_over_an_unrelated_accepted_area():
+    """A patch must fit beside an accepted feature, not rebuild over it.
+
+    Every accepted detail leaves a minimum clearance on its face, and the next tool
+    is measured against it. A later groove that would cut through the accepted rim
+    is refused before the branch changes, so the accepted feature keeps its region.
+    """
+    features = [intent('rack', 'ribs'), intent('rim', 'groove')]
+    spec, base, branch = _built(features, [tool(count=3), tool(.35, width=.01)])
+    accepted = dict(branch.metrics)
+    before_faces = len(branch.solid.faces)
+    grown = PartSpec.model_validate({**spec.model_dump(mode='json'),
+                                     'detail': [*spec.model_dump(mode='json')['detail'],
+                                                intent('trim', 'groove')]})
+    trim = grown.detail[-1]
+    over = plan_patch(trim, local_view(branch.solid, trim, grown),
+                      Dimensions.model_validate(tool(.35, width=.01)))
+    with pytest.raises(ValueError, match='seam, opening or earlier patch'):
+        edit(branch, over, grown)
+    assert branch.metrics == accepted and len(branch.solid.faces) == before_faces
+
+
+def test_an_accepted_parent_is_remeasured_rather_than_rejected():
+    """A pad inside a tray legitimately takes floor area from it.
+
+    The tray is a declared parent, so its numbers are refreshed instead of being
+    held to their old value; an independent feature would have to stay identical.
+    """
+    features = [intent('tray', 'groove'), intent('boss', 'pad', parents=['tray'])]
+    spec, base, branch = _built(features, [tool(width=.05, depth=.01), tool(length=.02)])
+    # The tray keeps its depth and both features survive; only its floor area shrank
+    # where the boss was seated, and the reported number is the measured one.
+    assert branch.metrics['detail_area:tray'] < .002
+    assert branch.metrics['detail_area:boss'] == pytest.approx(.0002)
+    # The parent's own numbers are still honest and its label still exists.
+    assert branch.metrics['detail_profile:tray'] == pytest.approx(.01)
+    assert 'detail:tray' in set(branch.solid.labels)
+
+
+def test_a_refused_optional_refinement_leaves_the_accepted_branch_intact(tmp_path):
+    """A refused decorative edit must not destroy the accepted primary form."""
+    model = Model([intent('valid', 'groove'), intent('edge', 'groove', priority='optional')],
+                  {'valid': tool(), 'edge': tool(.499)})
+    report = run(tmp_path, model)
+    assert report['status'] == 'ok', report.get('error')
+    ledger = report['details']['panel']['ledger']
+    assert ledger['geometry'] == ['valid'] and 'edge' in ledger['skipped']
+    faces = len(report['part_geometries'][1]['geometry']['faces'])
+    assert faces == 28, 'the accepted groove must survive a refused later one'
+
+
+def test_remeasure_refuses_a_candidate_that_lost_an_independent_feature():
+    """The survival check fires even where no clearance test can see the loss.
+
+    A pad inside a tray legitimately reshapes its parent, so only declared parents
+    may change. An accepted feature whose label is gone is a lost decision, and the
+    candidate is refused with the feature named — not with a generic fit error.
+    """
+    from shapeforge.detail_mesh import _remeasure
+    from shapeforge.face_mesh import Solid as Mesh
+
+    features = [intent('rack', 'ribs'), intent('rim', 'groove')]
+    spec, base, branch = _built(features, [tool(count=3), tool(.35, width=.01)])
+    absent = Mesh(branch.solid.vertices, branch.solid.faces,
+                  ['wall:outer' if name.startswith('detail:rack') else name for name in branch.solid.labels])
+    # The patch itself was planned against the intact branch; the candidate is what
+    # lost the feature, which is the situation the check has to catch.
+    later = plan_patch(spec.detail[1], local_view(branch.solid, spec.detail[1], spec),
+                       Dimensions.model_validate(tool(.35, width=.01)))
+    with pytest.raises(ValueError, match='removed the accepted feature rack'):
+        _remeasure(absent, branch.plans, later, spec)
+    # With every accepted feature present the same re-measurement succeeds and
+    # reports the rim's own numbers.
+    kept = _remeasure(branch.solid, branch.plans, branch.plans[1], spec)
+    assert kept['detail_count:rim'] == 1 and kept['detail_area:rack'] == pytest.approx(.0012)

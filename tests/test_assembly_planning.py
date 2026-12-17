@@ -629,6 +629,9 @@ def test_a_rejecting_critic_names_what_is_missing_and_stops_sizing(tmp_path):
                 return {"choices": [{"message": {"content": json.dumps({
                     "passed": False, "violated": ["r1"], "discrepancy": "the second upright is missing",
                 })}}]}
+            if messages[0]["content"].startswith("A1 children:") and "repair" in json.loads(messages[1]["content"]):
+                # Owner repeats the same incomplete tree -> no_progress stops before sizing.
+                return {"choices": [{"message": {"content": json.dumps(_ROOT)}}]}
             return await super().chat_with_functions(messages, functions, function_call,
                                                      response_format=response_format)
 
@@ -637,5 +640,64 @@ def test_a_rejecting_critic_names_what_is_missing_and_stops_sizing(tmp_path):
     result = _run(tmp_path, provider)
     assert result.metadata["failed_step"] == "A1 check_children: root"
     assert "the second upright is missing" in result.metadata["error"]
+    assert result.metadata["assembly_repair"]["stop_reason"] == "repeated"
+    assert result.metadata["assembly_repair"]["failure_kind"] == "requirement_conflict"
     # The rejection happens before any sizing decision runs.
     assert not [m for m, _ in provider.calls if m[0]["content"].startswith(("A1 envelope", "A1 dimensions"))]
+
+
+# ─── FIX-13: the need and the way of building it are separate decisions ─────
+
+
+def test_a_detail_need_is_decided_before_any_build_method(tmp_path):
+    """Asking what a region needs and how to build it are two different answers.
+
+    A single answer mixed requirement with implementation, so a method the mesh
+    could not execute silently reworded the feature. The method node reads only the
+    accepted needs, and the plan refuses a need nobody chose how to build.
+    """
+    from shapeforge.assembly_planning import _DetailMethods, _Details, _join_details
+
+    needs = _Details.model_validate({"detail": [
+        {"id": "grain", "purpose": "fine wood grain", "face": "+z", "priority": "requested",
+         "effect": "texture rather than profile"},
+    ]})
+    # The need carries no kind: the way of building it is not part of the request.
+    assert "kind" not in needs.detail[0].model_dump()
+    method = _DetailMethods.model_validate({"method": [
+        {"id": "grain", "kind": "micro", "reason": "map relief keeps the profile"},
+    ]})
+    joined = _join_details([needs.detail[0].model_dump(mode="json")], method.model_dump(mode="json"))
+    # ``effect`` guided the method choice and does not enter the plan: the executor
+    # works from the kind it was given, so an unused second answer cannot disagree.
+    assert joined == [{"id": "grain", "purpose": "fine wood grain", "face": "+z",
+                       "priority": "requested", "depends_on": [], "kind": "micro"}]
+
+
+def test_a_need_without_a_chosen_method_is_not_defaulted(tmp_path):
+    from shapeforge.assembly_planning import _join_details
+    from shapeforge.generative import GenerativeError
+
+    with pytest.raises(GenerativeError, match="no build method"):
+        _join_details([{"id": "slot", "purpose": "recessed channel", "face": "+z",
+                        "priority": "requested", "effect": "depth", "depends_on": []}], None)
+
+
+def test_the_method_node_answers_exactly_the_accepted_needs():
+    from shapeforge.assembly_planning import _validate
+
+    request = {"features": [{"id": "slot", "purpose": "channel", "face": "+z", "effect": "depth",
+                             "depends_on": []},
+                            {"id": "boss", "purpose": "raised island", "face": "+z", "effect": "height",
+                             "depends_on": ["slot"]}]}
+    _validate("detail_method", {"method": [
+        {"id": "slot", "kind": "groove", "reason": "cut"}, {"id": "boss", "kind": "pad", "reason": "raised"},
+    ]}, request)
+    with pytest.raises(ValueError, match="exactly the requested ids"):
+        _validate("detail_method", {"method": [{"id": "slot", "kind": "groove", "reason": "cut"}]}, request)
+    # A pad is seated inside a recess, so it has to name its parent.
+    with pytest.raises(ValueError, match="recessed parent"):
+        _validate("detail_method", {"method": [
+            {"id": "slot", "kind": "groove", "reason": "cut"},
+            {"id": "boss", "kind": "pad", "reason": "raised"},
+        ]}, {"features": [request["features"][0], {**request["features"][1], "depends_on": []}]})
