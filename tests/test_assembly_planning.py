@@ -701,3 +701,113 @@ def test_the_method_node_answers_exactly_the_accepted_needs():
             {"id": "slot", "kind": "groove", "reason": "cut"},
             {"id": "boss", "kind": "pad", "reason": "raised"},
         ]}, {"features": [request["features"][0], {**request["features"][1], "depends_on": []}]})
+
+
+# ─── FIX-16: no copyable placeholder text in prompts or accepted state ──────
+
+
+def test_decision_prompts_avoid_copyable_placeholder_strings():
+    from shapeforge.assembly_planning import _DECISIONS
+
+    banned = ('"short name"', '"singular role"', '"shape and function"', '"brief functional description"')
+    for name, spec in _DECISIONS.items():
+        for snippet in banned:
+            assert snippet not in spec.question, f"A1 {name} still embeds copyable placeholder {snippet}"
+
+
+def test_placeholder_object_and_role_are_rejected_before_reaching_state(tmp_path):
+    """FIX-16 acceptance: 'short name' and 'shape and function' are rejected before state."""
+    bad_intent = {
+        "object": "short name",
+        "requirements": [{"id": "r1", "target": "dresser", "source": "explicit", "material": "wood"}],
+    }
+    provider = Decisions(bad_intent, bad_intent)
+    result = _run(tmp_path, provider)
+    assert result.metadata["failed_step"] == "A1 intent: root"
+    assert "placeholder" in result.metadata["error"]
+    assert result.artifacts == {}
+
+    bad_children = {"children": [{"name": "drawer", "role": "shape and function", "kind": "part", "count": 3}]}
+    provider2 = Decisions(_REPLY_INTENT, _DESCRIPTION, bad_children, bad_children)
+    result2 = _run(tmp_path, provider2)
+    assert result2.metadata["failed_step"] == "A1 children: root"
+    assert "placeholder" in result2.metadata["error"]
+    assert f"{result2.session_id}_a1_children_root" not in result2.artifacts
+
+
+def test_placeholder_retry_and_missing_housing_critic_recover_on_dresser_prompt(tmp_path):
+    """FIX-16 acceptance: placeholder intent retries cleanly and missing housing routes back to children."""
+    good_intent = {
+        "object": "wooden dresser",
+        "requirements": [
+            {"id": "r1", "target": "dresser", "source": "explicit", "material": "wood"},
+            {"id": "r2", "target": "drawer", "source": "explicit", "count": 3},
+        ],
+    }
+    construction = {"construction": "Wooden cabinet housing supporting three stacked pull-out drawers."}
+    drawers_only = {"children": [{"name": "drawer", "role": "pull-out wooden drawer box", "kind": "part", "count": 3}]}
+    complete_tree = {"children": [
+        {"name": "cabinet", "role": "wooden dresser outer housing", "kind": "part", "count": 1},
+        {"name": "drawer", "role": "pull-out wooden drawer box", "kind": "part", "count": 3},
+    ]}
+    bad_intent = {**good_intent, "object": "short name"}
+
+    class DresserModel(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 check_children:"):
+                names = {c.get("name") for c in payload.get("children", ())}
+                if "cabinet" not in names:
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "passed": False,
+                        "violated": ["construction"],
+                        "discrepancy": "primary cabinet housing from construction is missing",
+                    })}}]}
+                return {"choices": [{"message": {"content": json.dumps({"passed": True, "violated": []})}}]}
+            if system.startswith("A1 children:") and "repair" in payload:
+                return {"choices": [{"message": {"content": json.dumps(complete_tree)}}]}
+            if system.startswith("A1 binding:"):
+                return {"choices": [{"message": {"content": json.dumps({"designs": ["cabinet", "drawer"]})}}]}
+            if system.startswith("A1 interface:"):
+                normal = "-z" if payload["design"]["id"] == "cabinet" else "+z"
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.01}
+                    for other in payload["neighbours"]
+                ]})}}]}
+            if system.startswith("A1 connections:"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "root": "cabinet",
+                    "links": [{"a": "cabinet", "b": f"drawer_{i}"} for i in (1, 2, 3)],
+                    "axis_relations": [],
+                })}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = DresserModel(
+        bad_intent, good_intent, construction, drawers_only,
+        {"size_m": [0.9, 0.45, 0.85]},
+    )
+    orch = Orchestrator(llm_client=provider, session_store=SessionStore(tmp_path / "sessions"))
+    result = asyncio.run(orch.run(
+        "комод из дерева 3 ящика", branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "stop_after": "plan"},
+    ))
+    assert "error" not in result.metadata, result.metadata.get("error")
+    intent = result.get_artifact(f"{result.session_id}_a1_intent_root")
+    children = result.get_artifact(f"{result.session_id}_a1_children_root")["children"]
+    assert intent["object"] == "wooden dresser"
+    assert {c["name"] for c in children} == {"cabinet", "drawer"}
+    assert all(c["role"] != "shape and function" for c in children)
+    assert result.metadata["assembly_repair"]["rounds"][0]["route"]["source"] == "check_children"
+    assert result.metadata["assembly_repair"]["rounds"][0]["route"]["target"] == "children"
+
+
+def test_check_intent_can_flag_object_field_while_still_rejecting_unknown_ids():
+    from shapeforge.assembly_planning import _validate
+
+    request = {"prompt": "wooden dresser", "intent": {"object": "furniture", "requirements": []}}
+    _validate("check_intent", {"passed": False, "violated": ["object"], "discrepancy": "too vague"}, request)
+    with pytest.raises(ValueError, match="unknown ids"):
+        _validate("check_intent", {"passed": False, "violated": ["r99"], "discrepancy": "invented"}, request)
