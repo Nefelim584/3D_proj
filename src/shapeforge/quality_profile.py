@@ -184,8 +184,8 @@ class Tessellation:
 
 @dataclass(frozen=True, slots=True)
 class BudgetCaps:
-    model_calls: int = 40
-    retries: int = 12
+    model_calls: int = 80
+    retries: int = 16
     tokens: int = 200_000
     seconds: float = 1800.0
     triangles: int = HARD_ASSEMBLY_TRIANGLES
@@ -219,7 +219,7 @@ class QualityProfile:
     tessellation: Tessellation = Tessellation()
     budget: BudgetCaps = BudgetCaps()
     planning_depth: int = 4
-    planning_nodes: int = 80
+    planning_nodes: int = 120
 
     def to_dict(self) -> dict[str, Any]:
         return {"version": self.version, "name": self.name, "recipe": self.recipe.to_dict(),
@@ -238,7 +238,7 @@ STANDARD_TARGET = QualityProfile(
                    segments=(8, 12, 16, 24, 32, 48, 64, 128), max_operations=16),
     assembly=AssemblyCaps(100_000, 32, HARD_INSTANCES, HARD_JOINTS, HARD_ANCHORS),
     bake=BakeCaps(2048), tessellation=Tessellation(0.001, 8, derive_from_chord=True),
-    budget=BudgetCaps(80, 24, 500_000, 3600), planning_depth=6, planning_nodes=160,
+    budget=BudgetCaps(160, 32, 500_000, 3600), planning_depth=6, planning_nodes=200,
 )
 HIGH_TARGET = QualityProfile(
     PROFILE_VERSION, "high",
@@ -246,7 +246,7 @@ HIGH_TARGET = QualityProfile(
                    segments=(8, 12, 16, 24, 32, 48, 64, 128, 256), max_operations=32),
     assembly=AssemblyCaps(500_000, 64, HARD_INSTANCES, HARD_JOINTS, HARD_ANCHORS),
     bake=BakeCaps(HARD_BAKE_SIDE), tessellation=Tessellation(0.0005, 8, derive_from_chord=True),
-    budget=BudgetCaps(160, 48, 1_000_000, 7200), planning_depth=8, planning_nodes=320,
+    budget=BudgetCaps(320, 64, 1_000_000, 7200), planning_depth=8, planning_nodes=360,
 )
 PROFILES: dict[str, QualityProfile] = {"preview": PREVIEW, "standard": STANDARD_TARGET, "high": HIGH_TARGET}
 

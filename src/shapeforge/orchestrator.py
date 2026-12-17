@@ -56,6 +56,7 @@ from shapeforge.assembly_planning import compile_plan, decide, decision_input, e
 from shapeforge.assembly_repair import (
     PATCH_FIELDS,
     BlockoutLock,
+    FailureKind,
     Owner,
     Stop,
     classify_failure,
@@ -2140,12 +2141,17 @@ class Orchestrator:
                         (s.outcome for s in plan.steps if s.status == StepStatus.FAILED and s.outcome),
                         None,
                     )
+                    failure_kind = classify_failure(
+                        source=context.metadata.get("failed_step"), error=error, outcome=failed_outcome,
+                    ).value
                     route = {
                         "action": "failed",
-                        "stop_reason": failed_outcome or "failed",
-                        "failure_kind": classify_failure(
-                            source=context.metadata.get("failed_step"), error=error, outcome=failed_outcome,
-                        ).value,
+                        "stop_reason": (
+                            Stop.BUDGET.value
+                            if failure_kind == FailureKind.BUDGET_EXHAUSTED.value
+                            else (failed_outcome or "failed")
+                        ),
+                        "failure_kind": failure_kind,
                         "source": context.metadata.get("failed_step"),
                         "reason": error,
                     }

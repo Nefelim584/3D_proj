@@ -308,6 +308,12 @@ def test_failure_kinds_stay_distinct() -> None:
     assert classify_failure(source="composition", error="panel and second interpenetrate") is FailureKind.UNPLACEABLE
     assert classify_failure(error="property is unobservable from this view") is FailureKind.INSUFFICIENT_EVIDENCE
     assert classify_failure(source="budget", outcome="blocked") is FailureKind.BUDGET_EXHAUSTED
+    assert classify_failure(error="unfinished A1 detail_method: part_10: node limit 80") is FailureKind.BUDGET_EXHAUSTED
+    assert classify_failure(error="unfinished children:legs: depth limit 4") is FailureKind.BUDGET_EXHAUSTED
+    assert classify_failure(error="unfinished children:part_13: design limit 12") is FailureKind.BUDGET_EXHAUSTED
+    assert classify_failure(error="unfinished children:part_49: instance limit 48") is FailureKind.BUDGET_EXHAUSTED
+    assert classify_failure(source="graph_limit", error="too many nodes") is FailureKind.BUDGET_EXHAUSTED
+    assert route_owner("graph_limit") == "children"
     assert route_owner("check_intent") == "intent"
     assert route_owner("check_construction") == "construction"
     assert route_owner("check_children") == "children"

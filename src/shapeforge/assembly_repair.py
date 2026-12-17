@@ -70,6 +70,7 @@ _OWNER_TARGETS: dict[str, str] = {
     "check_intent": "intent",
     "check_construction": "construction",
     "check_children": "children",
+    "graph_limit": "children",
     "geometry": "children",
     "envelope": "envelope/dimensions",
     "dimensions": "dimensions",
@@ -101,7 +102,12 @@ def classify_failure(
 ) -> FailureKind:
     """Distinguish format error, requirement conflict, unplaceable layout and missing evidence."""
     text = (error or "").casefold()
-    if source == "budget" or outcome == "blocked" or "budget" in text:
+    if (
+        source in ("budget", "graph_limit")
+        or outcome == "blocked"
+        or "budget" in text
+        or any(token in text for token in ("node limit", "depth limit", "instance limit", "design limit"))
+    ):
         return FailureKind.BUDGET_EXHAUSTED
     if source in ("check_intent", "check_construction", "check_children"):
         return FailureKind.REQUIREMENT_CONFLICT

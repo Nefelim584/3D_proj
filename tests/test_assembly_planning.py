@@ -562,6 +562,8 @@ def test_expansion_stops_before_an_unbounded_group(tmp_path, limits, reason):
     # the limit; the plan is never published from a rejected graph.
     assert f"{reason} limit" in result.metadata["error"]
     assert result.metadata["unfinished"] == result.metadata["error"]
+    assert result.metadata["assembly_repair"]["failure_kind"] == "budget_exhausted"
+    assert result.metadata["assembly_repair"]["stop_reason"] == "budget"
     assert not any("assembly_plan" in r for r in result.artifacts.values())
     assert result.metadata["steps"][-1]["name"].startswith("A1 ")
 
@@ -1089,3 +1091,242 @@ def test_expand_planning_and_input_ignore_raw_sentinel_fields():
     assert "dimensions" not in env_req
     shape_req = _input({"node": "shape_class", "scope_id": "cabinet"}, context)
     assert shape_req["features"] == []
+
+
+# ─── FIX-19: children over-decomposition and profile graph-limit routing ────
+
+
+def _oversized_commode_children():
+    """Exact 10-design / 34-instance hardware explosion observed in run-88h5p5he."""
+    return {
+        "children": [
+            {"name": "main_frame", "role": "main frame", "kind": "part", "count": 1},
+            {"name": "drawer_front", "role": "drawer front", "kind": "part", "count": 3},
+            {"name": "drawer_box", "role": "drawer box", "kind": "part", "count": 3},
+            {"name": "drawer_runner", "role": "drawer runner", "kind": "part", "count": 6},
+            {"name": "drawer_stop", "role": "drawer stop", "kind": "part", "count": 6},
+            {"name": "drawer_pull", "role": "drawer pull", "kind": "part", "count": 3},
+            {"name": "leg", "role": "leg", "kind": "part", "count": 4},
+            {"name": "foot", "role": "foot", "kind": "part", "count": 4},
+            {"name": "hinge", "role": "hinge", "kind": "part", "count": 2},
+            {"name": "drawer_stopper", "role": "drawer stopper", "kind": "part", "count": 2},
+        ],
+    }
+
+
+def test_overdecomposed_children_routes_graph_limit_to_children_and_recovers(tmp_path):
+    """FIX-19 (run-88h5p5he): projected node overflow routes to children and recovers without crashing on binding."""
+    intent = {
+        "object": "commode",
+        "requirements": [
+            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "feature": "carved front"},
+            {"id": "r2", "target": "drawer", "source": "explicit", "count": 3},
+        ],
+    }
+    construction = {"construction": "Wooden commode with a cabinet body and three drawers."}
+    simplified = {
+        "children": [
+            {"name": "cabinet", "role": "wooden housing frame", "kind": "part", "count": 1},
+            {"name": "drawer", "role": "sliding wooden drawer", "kind": "part", "count": 3},
+        ],
+    }
+    children_calls = []
+
+    class RecoveringCommode(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 children:"):
+                children_calls.append(payload)
+                reply = simplified if "repair" in payload else _oversized_commode_children()
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            if system.startswith("A1 binding:"):
+                designs = [d["id"] for d in payload["designs"]]
+                return {"choices": [{"message": {"content": json.dumps({"designs": designs})}}]}
+            if system.startswith("A1 envelope:"):
+                return {"choices": [{"message": {"content": json.dumps({"size_m": [0.9, 0.5, 0.85]})}}]}
+            if system.startswith("A1 proportions:"):
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "cabinet", "share": [1.0, 1.0, 1.0]},
+                    {"name": "drawer", "share": [0.9, 0.9, 0.25]},
+                ]})}}]}
+            if system.startswith("A1 interface:"):
+                normal = "-y" if payload["design"]["id"] == "cabinet" else "+y"
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.05}
+                    for other in payload["neighbours"]
+                ]})}}]}
+            if system.startswith("A1 details:"):
+                return {"choices": [{"message": {"content": json.dumps({"detail": [
+                    {"id": "carving", "purpose": "front relief", "face": "-y",
+                     "priority": "requested", "effect": "micro", "depends_on": []},
+                ]})}}]}
+            if system.startswith("A1 detail_method:"):
+                return {"choices": [{"message": {"content": json.dumps({"method": [
+                    {"id": "carving", "kind": "micro", "reason": "fine surface relief"},
+                ]})}}]}
+            if system.startswith("A1 connections:"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "root": "cabinet",
+                    "links": [{"a": "cabinet", "b": f"drawer_{i}"} for i in (1, 2, 3)],
+                    "axis_relations": [],
+                })}}]}
+            if system.startswith("A1 contact:"):
+                z = 0.2 + 0.25 * (payload["b"]["copy"] - 1)
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": "-y", "uv": [0.5, z]},
+                    "b": {"normal": "+y", "uv": [0.5, 0.5]},
+                })}}]}
+            if system.startswith("A1 relations:"):
+                a_id, b_id = payload["joint"][0]["instance"], payload["joint"][1]["instance"]
+                return {"choices": [{"message": {"content": json.dumps({"relations": [
+                    {"kind": "parallel", "a": a_id, "b": b_id},
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = RecoveringCommode(intent, construction)
+    orch = Orchestrator(llm_client=provider, session_store=SessionStore(tmp_path / "sessions"))
+    result = asyncio.run(orch.run("Деревянный комод с 3 щиками", branch=PipelineBranch.ASSEMBLY,
+                                  context={"assembly_stage": "compose", "stop_after": "plan"}))
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert len(children_calls) == 2
+    assert "repair" in children_calls[1]
+    assert children_calls[1]["repair"]["measured"]["designs"] == 10
+    assert children_calls[1]["repair"]["measured"]["instances"] == 34
+    assert result.metadata["assembly_repair"]["replans"] == 1
+    assert result.metadata["assembly_repair"]["rounds"][0]["route"]["target"] == "children"
+    assert result.metadata["assembly_repair"]["rounds"][0]["route"]["failure_kind"] == "budget_exhausted"
+
+
+def test_repeated_overdecomposed_children_stops_as_budget_exhausted_not_format_error(tmp_path):
+    """FIX-19: repeating an oversized tree stops cleanly on no_progress with failure_kind=budget_exhausted."""
+    intent = {
+        "object": "commode",
+        "requirements": [
+            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "feature": "carved front"},
+        ],
+    }
+    construction = {"construction": "Wooden commode with a cabinet body and three drawers."}
+
+    class StubbornCommode(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 children:"):
+                return {"choices": [{"message": {"content": json.dumps(_oversized_commode_children())}}]}
+            if system.startswith("A1 binding:"):
+                designs = [d["id"] for d in payload["designs"]]
+                return {"choices": [{"message": {"content": json.dumps({"designs": designs})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = StubbornCommode(intent, construction)
+    orch = Orchestrator(llm_client=provider, session_store=SessionStore(tmp_path / "sessions"))
+    result = asyncio.run(orch.run("Деревянный комод с 3 щиками", branch=PipelineBranch.ASSEMBLY,
+                                  context={"assembly_stage": "compose", "stop_after": "plan"}))
+    assert "node limit" in result.metadata["error"]
+    assert result.metadata["unfinished"] == result.metadata["error"]
+    repair = result.metadata["assembly_repair"]
+    assert repair["failure_kind"] == "budget_exhausted"
+    assert repair["stop_reason"] == "repeated"
+    assert repair["replans"] == 1
+
+
+# ─── FIX-20: empty A1 details skips A1 detail_method without refusal ────────
+
+
+def test_empty_details_skips_detail_method_call_and_omits_empty_part_detail(tmp_path):
+    """FIX-20 (session 00e7fe95): A1 details returning [] skips detail_method LLM call and compiles cleanly."""
+    from shapeforge.assembly_planning import _Details
+
+    assert _Details.model_validate({"detail": []}).detail == []
+
+    intent = {
+        "object": "commode",
+        "requirements": [
+            {"id": "r1", "target": "commode", "source": "explicit", "material": "wood", "feature": "3 drawers"},
+        ],
+    }
+    construction = {"construction": "Wooden commode with a housing frame and three drawers."}
+    children = {
+        "children": [
+            {"name": "wooden_frame", "role": "housing", "kind": "part", "count": 1},
+            {"name": "drawers", "role": "storage_container", "kind": "part", "count": 3,
+             "copies": ["top_drawer", "middle_drawer", "bottom_drawer"]},
+        ],
+    }
+    detail_method_scopes: list[str] = []
+
+    class SmoothHousingCommode(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 binding:"):
+                return {"choices": [{"message": {"content": json.dumps({"designs": ["wooden_frame", "drawers"]})}}]}
+            if system.startswith("A1 envelope:"):
+                return {"choices": [{"message": {"content": json.dumps({"size_m": [0.9, 0.5, 0.85]})}}]}
+            if system.startswith("A1 proportions:"):
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "wooden_frame", "share": [1.0, 1.0, 1.0]},
+                    {"name": "drawers", "share": [0.9, 0.9, 0.25]},
+                ]})}}]}
+            if system.startswith("A1 interface:"):
+                normal = "-y" if payload["design"]["id"] == "wooden_frame" else "+y"
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.05}
+                    for other in payload["neighbours"]
+                ]})}}]}
+            if system.startswith("A1 details:"):
+                if payload["design"]["id"] == "wooden_frame":
+                    return {"choices": [{"message": {"content": json.dumps({"detail": []})}}]}
+                return {"choices": [{"message": {"content": json.dumps({"detail": [
+                    {"id": "pull_groove", "purpose": "finger pull recess", "face": "-y",
+                     "priority": "requested", "effect": "recessed slot", "depends_on": []},
+                ]})}}]}
+            if system.startswith("A1 detail_method:"):
+                detail_method_scopes.append(payload["design"]["id"])
+                return {"choices": [{"message": {"content": json.dumps({"method": [
+                    {"id": "pull_groove", "kind": "groove", "reason": "recessed finger pull"},
+                ]})}}]}
+            if system.startswith("A1 connections:"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "root": "wooden_frame",
+                    "links": [
+                        {"a": "wooden_frame", "b": name}
+                        for name in ("top_drawer", "middle_drawer", "bottom_drawer")
+                    ],
+                    "axis_relations": [],
+                })}}]}
+            if system.startswith("A1 contact:"):
+                z = 0.2 + 0.25 * (payload["b"]["copy"] - 1)
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": "-y", "uv": [0.5, z]},
+                    "b": {"normal": "+y", "uv": [0.5, 0.5]},
+                })}}]}
+            if system.startswith("A1 relations:"):
+                a_id, b_id = payload["joint"][0]["instance"], payload["joint"][1]["instance"]
+                return {"choices": [{"message": {"content": json.dumps({"relations": [
+                    {"kind": "parallel", "a": a_id, "b": b_id},
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = SmoothHousingCommode(intent, construction, children)
+    orch = Orchestrator(llm_client=provider, session_store=SessionStore(tmp_path / "sessions"))
+    result = asyncio.run(orch.run("Деревянный комод с 3 щиками", branch=PipelineBranch.ASSEMBLY,
+                                  context={"assembly_stage": "compose", "stop_after": "plan"}))
+    assert "error" not in result.metadata, result.metadata.get("error")
+
+    # detail_method was called ONLY for drawers, NOT for wooden_frame (derived locally with 0 LLM calls).
+    assert detail_method_scopes == ["drawers"]
+    dm_trace = result.metadata["decision_traces"][f"{result.session_id}_a1_detail_method_wooden_frame"]
+    assert dm_trace["derived"] == "no secondary relief features requested"
+    assert dm_trace["attempts"] == 0
+
+    parts = {part["id"]: part for part in _plan(result)["parts"]}
+    assert "detail" not in parts["wooden_frame"]
+    assert [d["id"] for d in parts["drawers"]["detail"]] == ["pull_groove"]

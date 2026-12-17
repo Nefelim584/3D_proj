@@ -168,15 +168,24 @@ class _Requirement(_Reply):
     #: ``explicit`` is the user's own words; ``inferred`` follows from the role and
     #: may never override it. The engine never promotes an inference to explicit.
     source: Literal["explicit", "inferred"] = "explicit"
-    count: int | None = Field(default=None, strict=True, gt=0)
-    material: Name | None = None
-    color: Name | None = None
-    pattern: Name | None = None
-    shape: Purpose | None = None
-    dimensions: Purpose | None = None
-    feature: Purpose | None = None
-    fabric: Purpose | None = None
-    constraint: Purpose | None = None
+    count: int | None = Field(
+        default=None, strict=True, gt=0,
+        description="Positive integer count of this target component; use a separate requirement per counted sub-part.",
+    )
+    material: Name | None = Field(default=None, description="Stated material; omit if unmentioned.")
+    color: Name | None = Field(default=None, description="Stated color; omit if unmentioned.")
+    pattern: Name | None = Field(default=None, description="Stated surface pattern; omit if unmentioned.")
+    shape: Purpose | None = Field(default=None, description="Stated overall form or shape; omit if unmentioned.")
+    dimensions: Purpose | None = Field(default=None, description="Stated size or measurement; omit if unmentioned.")
+    feature: Purpose | None = Field(
+        default=None,
+        description="Secondary surface relief only (grooves, ribs, bevels, carving); never a count of sub-parts.",
+    )
+    fabric: Purpose | None = Field(default=None, description="Cloth or upholstery only; omit when absent.")
+    constraint: Purpose | None = Field(
+        default=None,
+        description="Explicit geometric or functional constraint; omit when absent.",
+    )
 
     @field_validator(*_OPTIONAL_REQUIREMENT_FIELDS, mode="before")
     @classmethod
@@ -449,7 +458,9 @@ class _DetailNeed(_Reply):
 
 
 class _Details(_Reply):
-    detail: list[_DetailNeed] = Field(min_length=1, max_length=8)
+    # A design touched by a broad requirement may legitimately need no secondary
+    # surface relief: an empty list is the truthful answer, not a refusal.
+    detail: list[_DetailNeed] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def _unique(self) -> _Details:
@@ -512,14 +523,16 @@ _DECISIONS = {
         'finishes, dimensions or coordinates. A forbidden feature stays absent: never add it as an optional '
         'or assumed element.', _Construction, 4096),
     "children": _Decision(
-        'What are the immediate physical components of this construction? Return JSON with key children: a '
-        'list of items, each with name (unique local English snake_case identifier), role (concrete physical '
-        'shape and function of that component), kind ("part" or "group"), count (positive integer), and '
-        'optional copies (distinct placement names). Include the primary structural body/frame/housing as '
-        'well as any attached or nested components; omit only the parent container itself when decomposing a '
-        'subassembly. Use kind "group" only for a separable subassembly. A solid object is one part. Never '
-        'bundle independent objects, never divide a surface pattern into objects, and never use generic '
-        'placeholder text.', _Children, 8192),
+        'What are the immediate visible structural components of this construction? Return JSON with key '
+        'children: a list of items, each with name (unique local English snake_case identifier), role '
+        '(concrete physical shape and function of that component), kind ("part" or "group"), count '
+        '(positive integer), and optional copies (distinct placement names). Include the primary structural '
+        'body/frame/housing and only the major visible functional components described in construction; omit '
+        'only the parent container itself when decomposing a subassembly. Do not invent hidden internal '
+        'hardware, fasteners, tracks, stops, hinges, or duplicate roles (for example splitting one support '
+        'into separate leg and foot pieces unless construction states both). Use kind "group" only for a '
+        'separable subassembly. A solid object is one part. Never bundle independent objects, never divide a '
+        'surface pattern into objects, and never use generic placeholder text.', _Children, 8192),
     "envelope": _Decision(
         'What is the overall bounding envelope [width, depth, height] of this object in metres? '
         'Return JSON {"size_m":[width,depth,height]}. If explicit dimensions are given, satisfy them; '
@@ -593,18 +606,21 @@ _DECISIONS = {
         'discrepancy (required when passed is false, explaining why it cannot). Judge function only; do not '
         'design or add requirements.', _Verdict, 4096),
     "check_children": _Decision(
-        'Does this component tree contain all physical parts of the construction and no others? Return JSON '
-        'with passed (boolean), violated (list of violated component names, requirement ids, or '
-        '"construction", empty when passed is true), and discrepancy (required when passed is false, naming '
-        'what is missing, placeholder, or invented). Fail if any component uses generic placeholder text '
-        'instead of a concrete role, or if a primary structural body/frame/housing described in construction '
-        'is missing (for example, only nested/attached elements are listed without the structure that holds '
-        'them). Ignore naming style and decoration.', _Verdict, 4096),
+        'Does this component tree contain all visible physical parts of the construction and no invented or '
+        'duplicate extras? Return JSON with passed (boolean), violated (list of violated component names, '
+        'requirement ids, or "construction", empty when passed is true), and discrepancy (required when '
+        'passed is false, naming what is missing, placeholder, invented, or duplicated). Fail if any '
+        'component uses generic placeholder text instead of a concrete role, if a primary structural '
+        'body/frame/housing described in construction is missing, or if hidden internal hardware, '
+        'unmentioned sub-parts, or duplicate roles not stated in construction were invented. Ignore naming '
+        'style and decoration.', _Verdict, 4096),
     "details": _Decision(
         'Which secondary relief features are requested on this design? Return detail with id, purpose, face, '
         'priority, effect and depends_on for each. State what must become visible, not which operation makes '
         'it. Ground each one in the component role, a stated finish or the function of this face; do not add '
-        'decoration just to fill the budget. An object that needs nothing gets one truthful feature at most.',
+        'decoration just to fill the budget. If this design needs no secondary surface relief (or the stated '
+        'item is already realized as separate components in the assembly), return {"detail":[]} instead of '
+        'inventing decoration or refusing.',
         _Details, 4096),
     # FIX-13: the way of building a need is its own decision, so a method the mesh
     # cannot execute is corrected here instead of rewriting what was requested.
@@ -783,7 +799,16 @@ def _inventory(context: ExecutionContext) -> dict[str, Any]:
             design = _scoped(group, name)
             count = child["count"]
             if len(prefixes) * count + len(instances) > caps.instances:
-                raise GenerativeError(f"unfinished children:{design}: instance limit {caps.instances}")
+                diagnostic = f"unfinished children:{design}: instance limit {caps.instances}"
+                context.variables["_axis_failure"] = (None, {
+                    "source": "graph_limit",
+                    "scope_id": group or "root",
+                    "instances": [],
+                    "diagnostic": diagnostic,
+                    "expected": f"at most {caps.instances} total instances",
+                    "measured": {"instances": len(prefixes) * count + len(instances), "limit": caps.instances},
+                })
+                raise GenerativeError(diagnostic)
             copies = child.get("copies") or ([name] if count == 1 else [f"{name}_{i + 1}" for i in range(count)])
             names = [_scoped(prefix, copy) for prefix in prefixes for copy in copies]
             if child["kind"] == "group":
@@ -793,7 +818,16 @@ def _inventory(context: ExecutionContext) -> dict[str, Any]:
                 visit(design, group, names)
             else:
                 if len(designs) >= caps.designs:
-                    raise GenerativeError(f"unfinished children:{design}: design limit {caps.designs}")
+                    diagnostic = f"unfinished children:{design}: design limit {caps.designs}"
+                    context.variables["_axis_failure"] = (None, {
+                        "source": "graph_limit",
+                        "scope_id": group or "root",
+                        "instances": [],
+                        "diagnostic": diagnostic,
+                        "expected": f"at most {caps.designs} distinct designs",
+                        "measured": {"designs": len(designs) + 1, "limit": caps.designs},
+                    })
+                    raise GenerativeError(diagnostic)
                 designs.append({"id": design, "role": child["role"], "count": len(names), "group": group})
                 instances.extend({"id": copy, "part": design} for copy in names)
 
@@ -1100,7 +1134,7 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
     elif source == "check_construction":
         if node != "construction":
             return None
-    elif source == "check_children":
+    elif source in ("check_children", "graph_limit"):
         if node != "children" or scope != conflict.get("scope_id", "root"):
             return None
     elif source == "envelope":
@@ -1214,6 +1248,12 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
             record["derived"] = "proportion_of_parent"
             context.metadata["assembly_planning"].setdefault("derived", {})[f"{node}:{scope}"] = list(derived)
             return {"size_m": list(derived)}
+    if node == "detail_method" and not params["input"]["features"]:
+        # FIX-20: A1 details may truthfully return {"detail": []} when a design
+        # needs no secondary surface relief; skip the model call cleanly.
+        record = context.metadata["decision_traces"][_id(context.session_id, node, scope)]
+        record["derived"] = "no secondary relief features requested"
+        return {"method": []}
     spec = _DECISIONS[node]
     request = params["input"]
     trace = context.metadata["assembly_planning"]
@@ -1222,7 +1262,7 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
     cache = context.variables.get("_assembly_cache")
     if cache and "repair" not in request:
         previous = cache["traces"]["decision_traces"].get(step_id)
-        if previous and previous["input_digest"] == record["input_digest"]:
+        if previous and previous["input_digest"] == record["input_digest"] and step_id in cache["decisions"]:
             record["reused_from_round"] = cache["round"]
             record["cache_reason"] = f"unchanged input digest (reused from round {cache['round']})"
             reused = cache["decisions"][step_id]
@@ -1391,7 +1431,7 @@ def _part(context: ExecutionContext, design: dict[str, Any]) -> dict[str, Any]:
     finishes = [r[k] for r in facts for k in ("color", "material", "pattern") if k in r]
     if finishes:
         result["surface"] = {"description": ", ".join(finishes), "visible_pattern": any("pattern" in r for r in facts)}
-    if detail := context.get_artifact(_id(session, "details", key)):
+    if (detail := context.get_artifact(_id(session, "details", key))) and detail.get("detail"):
         result["detail"] = _join_details(detail["detail"], context.artifacts.get(_id(session, "detail_method", key)))
     if soft := context.get_artifact(_id(session, "soft", key)):
         result["soft"] = soft
@@ -1501,7 +1541,7 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
     if (cache and cache.get("plan") is not None and not conflict.get("geometry_only")
             and conflict.get("source") not in (
                 "axes", "envelope", "condition_change",
-                "check_intent", "check_construction", "check_children",
+                "check_intent", "check_construction", "check_children", "graph_limit",
             )):
         # An envelope round may legitimately republish the same plan once the
         # sizing decisions it depends on have been revised; the progress check
@@ -1573,6 +1613,32 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
         add("inventory", parents=ids("children") + [step.id])
     elif node in ("inventory", "binding"):
         inventory = context.get_artifact(_id(session, "inventory"))
+        limit = min(MAX_NODES, active_profile().planning_nodes)
+
+        def _reject_graph_overflow(projected: int) -> None:
+            n_designs = len(inventory["designs"])
+            n_instances = len(inventory["instances"])
+            diagnostic = (
+                f"unfinished children:root: {n_designs} designs and {n_instances} instances "
+                f"require at least {projected} planning nodes (node limit {limit}); "
+                "simplify the component tree to major visible structural parts without invented hardware"
+            )
+            context.variables["_axis_failure"] = (None, {
+                "source": "graph_limit",
+                "scope_id": "root",
+                "instances": [],
+                "diagnostic": diagnostic,
+                "expected": f"at most {limit} total planning nodes",
+                "measured": {
+                    "designs": n_designs,
+                    "instances": n_instances,
+                    "projected_nodes": projected,
+                    "node_limit": limit,
+                },
+            })
+            raise GenerativeError(diagnostic)
+
+        min_connection_nodes = 2 * max(len(inventory["instances"]) - 1, 0) + 1
         if node == "inventory":
             for fact in context.get_artifact(_id(session, "intent"))["requirements"]:
                 if not _targets(fact, inventory, context) and any(
@@ -1580,6 +1646,19 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
                     for k in ("color", "material", "pattern", "feature", "fabric", "dimensions")
                 ):
                     add("binding", fact["id"], ids("intent") + ids("inventory"))
+            # Check the lower-bound full planning graph cost (per-design base nodes +
+            # spanning-tree contact/relations + plan) before spending calls on bindings.
+            per_design_base = 4 if len(inventory["designs"]) > 1 else 3
+            min_full_nodes = (
+                len(plan.steps)
+                + len(added)
+                + 2  # envelope + connections
+                + len(inventory["groups"])
+                + len(inventory["designs"]) * per_design_base
+                + min_connection_nodes
+            )
+            if min_full_nodes > limit:
+                _reject_graph_overflow(min_full_nodes)
         if not added and done("binding"):
             add("envelope", parents=ids("intent") + ids("check_intent") + ids("construction"))
             add("connections", parents=ids("inventory") + ids("construction"))
@@ -1620,6 +1699,9 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
                 if any(_has_meaningful(r, "feature") for r in facts):
                     add("detail_method", key, [*parents, _id(session, "details", key),
                                                _id(session, "shape_class", key)])
+            projected_nodes = len(plan.steps) + len(added) + min_connection_nodes
+            if projected_nodes > limit:
+                _reject_graph_overflow(projected_nodes)
     elif node == "connections":
         inventory = context.get_artifact(_id(session, "inventory"))
         designs = {i["id"]: i["part"] for i in inventory["instances"]}
