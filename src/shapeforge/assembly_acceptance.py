@@ -120,7 +120,14 @@ def verify_assembly_acceptance(report: Mapping[str, Any]) -> dict[str, Any]:
         part_traces = _mapping(report.get(section))
         for part_id in part_ids:
             trace = part_traces.get(part_id)
+            shared = _mapping(trace).get("shared_with") if section == "materials" else None
+            if isinstance(shared, str) and shared in part_ids and shared != part_id:
+                trace = part_traces.get(shared)
             source = _mapping(trace).get("reused_from_round")
+            if source == "checkpoint":
+                if _mapping(trace).get("error") or _mapping(trace).get("attempts") != 0:
+                    trace_errors.append(f"{label} {part_id}: invalid reused artifact")
+                continue
             if source is not None:
                 if type(source) is not int or not 1 <= source < len(rounds):
                     trace_errors.append(f"{label} {part_id}: invalid reuse source")

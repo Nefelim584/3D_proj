@@ -233,10 +233,53 @@ def _diagnostic(report: dict[str, Any]) -> dict[str, Any]:
     return failure if report.get("error") else {}
 
 
+def _scenario_evidence(report: dict[str, Any]) -> dict[str, Any]:
+    """Extract FIX-15 per-scenario features, violations, and repair return reasons."""
+    plan = report.get("plan") or {}
+    conformance = report.get("conformance") or {}
+    acceptance = report.get("acceptance") or {}
+    repair = report.get("repair") or {}
+    scene = report.get("scene") or {}
+    violations: list[dict[str, Any]] = []
+    for check in conformance.get("checks", ()):
+        if check.get("status") == "failed":
+            violations.append({"source": "conformance", "id": check.get("id"), "detail": check.get("detail")})
+    for check in acceptance.get("checks", ()):
+        if not check.get("ok"):
+            violations.append({"source": "acceptance", "id": check.get("id"), "detail": check.get("detail")})
+    return_reasons = [
+        {
+            "round": item.get("round"),
+            "source": route.get("source"),
+            "target": route.get("target"),
+            "action": route.get("action"),
+            "failure_kind": route.get("failure_kind"),
+            "reason": route.get("reason"),
+        }
+        for item in repair.get("rounds", ())
+        if (route := item.get("route") or {}).get("action") not in (None, "complete")
+    ]
+    observed_features = {
+        "parts": [part.get("id") for part in plan.get("parts", ())],
+        "instances": [inst.get("id") for inst in plan.get("instances", ())],
+        "measured_size_m": conformance.get("measured_size_m"),
+        "passed_checks": [
+            check.get("id") for check in conformance.get("checks", ()) if check.get("status") == "ok"
+        ],
+        **({"scene_reading": scene["reading"]} if scene.get("reading") else {}),
+    }
+    return {
+        "observed_features": observed_features,
+        "violations": violations,
+        "return_reasons": return_reasons,
+    }
+
+
 def _run_metrics(report: dict[str, Any], directory: Path) -> dict[str, Any]:
     manifest = read_json_object(directory / MANIFEST_NAME, max_bytes=MAX_SCENE_BYTES)
     sizes = {item["path"]: item["bytes"] for item in manifest["files"]}
     repair = report.get("repair", {})
+    nodes = report.get("nodes") or []
     exported = report.get("export", {}).get("exported_glb", {})
     triangles = exported.get("triangles")
     if triangles is None and report.get("composition"):
@@ -245,6 +288,8 @@ def _run_metrics(report: dict[str, Any], directory: Path) -> dict[str, Any]:
         triangles = sum(counts[instance["part"]] for instance in instances)
     return {
         **report.get("metrics", {}), "replans": repair.get("replans"), "retry_calls": repair.get("retry_calls"),
+        "decisions": sum(int(node.get("decisions", 0)) for node in nodes),
+        "reused_nodes": sum(1 for node in nodes if node.get("cached")),
         "artifact_bytes": sum(sizes.values()), "file_bytes": sizes,
         "triangles": triangles, "texels": exported.get("texels"),
     }
@@ -293,7 +338,9 @@ def _pipeline(
         "report": str(reports[0].relative_to(directory.parent)), "configuration": report.get("configuration"),
         "metrics": {**_run_metrics(report, reports[0].parent),
                     "elapsed_s": elapsed, "process_tree_peak_rss_bytes": peak},
-        "dimensions": _dimensions(report["conformance"]), **_diagnostic(report),
+        "dimensions": _dimensions(report["conformance"]),
+        **_scenario_evidence(report),
+        **_diagnostic(report),
         **({"replay": str(Path(report["outputs"]["replay"]).relative_to(directory.parent))}
            if report["outputs"].get("replay") else {}),
     }

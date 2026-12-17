@@ -941,7 +941,10 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
         if scope != conflict.get("scope_id") and not any(request[end]["instance"] in affected for end in ("a", "b")):
             return None
     elif source == "relations":
-        if node == "relations":
+        if node == "interface":
+            if scope not in designs:
+                return None
+        elif node == "relations":
             joint_instances = {piece["instance"] for piece in request.get("joint", ())}
             if scope != conflict.get("scope_id") and not (joint_instances & affected):
                 return None
