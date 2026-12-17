@@ -592,8 +592,10 @@ _DECISIONS = {
         'only relations the construction states, not decoration.', _Relations, 2048),
     "contact": _Decision(
         'Where do these two pieces meet? Return JSON with keys a and b, each having normal (outward local '
-        'face: "+x","-x","+y","-y","+z","-z") and uv ([u,v] in 0..1). Local outward faces in assembled XYZ, '
-        '+Z up. UV fractions use yz for x, xz for y, xy for z. Space copies by their footprints and index.',
+        'face: "+x","-x","+y","-y","+z","-z") and uv ([u,v] in 0..1). When allowed_normals is given for a '
+        'or b, choose normal strictly from that side\'s allowed_normals; never pick another face. Local '
+        'outward faces in assembled XYZ, +Z up. UV fractions use yz for x, xz for y, xy for z. Space '
+        'copies by their footprints and index.',
         _Contact, 512),
     "binding": _Decision(
         'Which designs does this one explicit requirement concern? Return JSON with key designs (list of '
@@ -941,12 +943,32 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         ]}
     if node == "contact":
         link = get("connections")["links"][params["index"]]
+        parts = {
+            end: next(i["part"] for i in inventory["instances"] if i["id"] == instance)
+            for end, instance in link.items()
+        }
         endpoints = {}
         for end, instance in link.items():
-            part = next(i["part"] for i in inventory["instances"] if i["id"] == instance)
+            part = parts[end]
+            other_part = parts["b" if end == "a" else "a"]
             copies = [i["id"] for i in inventory["instances"] if i["part"] == part]
-            endpoints[end] = {"instance": instance, "role": designs[part]["role"], "copy": copies.index(instance) + 1,
-                              "count": len(copies), **get("dimensions", part)}
+            entry: dict[str, Any] = {
+                "instance": instance,
+                "design": part,
+                "role": designs[part]["role"],
+                "copy": copies.index(instance) + 1,
+                "count": len(copies),
+                **get("dimensions", part),
+            }
+            if part != other_part:
+                allowed = (
+                    context.artifacts.get(_id(context.session_id, "interface", part)) or {}
+                ).get("interfaces", [])
+                if allowed:
+                    entry["allowed_normals"] = sorted({
+                        item["normal"] for item in allowed if item["node"] == other_part
+                    })
+            endpoints[end] = entry
         return endpoints
     if node == "relations":
         link = get("connections")["links"][params["index"]]
@@ -1032,6 +1054,19 @@ def _validate(node: str, value: dict[str, Any], request: dict[str, Any]) -> None
             # there is no recess to sit in, and the envelope it must preserve is open.
             if item["kind"] == "pad" and not wanted[name]["depends_on"]:
                 raise ValueError(f"{name}: a pad needs a recessed parent in depends_on")
+        return
+    if node == "contact":
+        for end in ("a", "b"):
+            allowed = request[end].get("allowed_normals")
+            if allowed:
+                normal = value[end]["normal"]
+                if normal not in allowed:
+                    other_end = "b" if end == "a" else "a"
+                    neighbour = request[other_end].get("design", request[other_end]["instance"])
+                    raise ValueError(
+                        f"{request[end]['instance']}: the contact normal {normal} is not one of the faces "
+                        f"its interface with {neighbour} allows ({', '.join(allowed)})"
+                    )
         return
     if node == "interface":
         known = {item["id"] for item in request["neighbours"]}
@@ -1183,6 +1218,9 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
     elif node == "dimensions":
         if scope not in designs:
             return None
+    elif node == "interface":
+        if source != "visual_review" or scope not in designs:
+            return None
     elif node == "contact":
         if not any(request[end]["instance"] in affected for end in ("a", "b")):
             return None
@@ -1215,6 +1253,31 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
         previous=previous,
         conflict=conflict_summary,
     )
+
+
+def _decision_schema(node: str, request: dict[str, Any]) -> dict[str, Any]:
+    """Return the response JSON schema, narrowing contact normals to accepted interfaces."""
+    spec = _DECISIONS[node]
+    if node != "contact" or not any(request.get(end, {}).get("allowed_normals") for end in ("a", "b")):
+        return with_refusal(spec.reply.model_json_schema())
+    base_face = _Face.model_json_schema()
+    properties: dict[str, Any] = {}
+    for end in ("a", "b"):
+        face_props: dict[str, Any] = dict(base_face["properties"])
+        if allowed := request[end].get("allowed_normals"):
+            face_props["normal"] = {"type": "string", "enum": list(allowed)}
+        properties[end] = {
+            "type": "object",
+            "properties": face_props,
+            "required": list(base_face["required"]),
+            "additionalProperties": False,
+        }
+    return with_refusal({
+        "type": "object",
+        "properties": properties,
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    })
 
 
 def decision_input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
@@ -1266,6 +1329,32 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
     trace = context.metadata["assembly_planning"]
     step_id = _id(context.session_id, node, scope)
     record = context.metadata["decision_traces"][step_id]
+    if node == "contact":
+        for end in ("a", "b"):
+            endpoint = request[end]
+            if "allowed_normals" in endpoint and not endpoint["allowed_normals"]:
+                other_end = "b" if end == "a" else "a"
+                design = endpoint["design"]
+                neighbour = request[other_end]["design"]
+                allowed = (
+                    context.artifacts.get(_id(context.session_id, "interface", design)) or {}
+                ).get("interfaces", [])
+                diagnostic = (
+                    f"{endpoint['instance']}: no interface with {neighbour} was decided, "
+                    "so this joint has no allowed face"
+                )
+                record["validation_errors"].append(diagnostic)
+                trace["validation_errors"].append(diagnostic)
+                context.variables["_axis_failure"] = (None, {
+                    "source": "interface",
+                    "scope_id": design,
+                    "instances": [endpoint["instance"], request[other_end]["instance"]],
+                    "diagnostic": diagnostic,
+                    "expected": {"neighbour": neighbour},
+                    "measured": {"interfaces": allowed},
+                    "tolerance": None,
+                })
+                raise GenerativeError(diagnostic)
     cache = context.variables.get("_assembly_cache")
     if cache and "repair" not in request:
         previous = cache["traces"]["decision_traces"].get(step_id)
@@ -1274,7 +1363,7 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
             record["cache_reason"] = f"unchanged input digest (reused from round {cache['round']})"
             reused = cache["decisions"][step_id]
             return reused
-    schema = with_refusal(spec.reply.model_json_schema())
+    schema = _decision_schema(node, request)
     question = f"A1 {node}: {spec.question} Return only JSON or {{\"refusal\":\"reason\"}}."
     for attempt in range(2):
         retry = bool(attempt or "repair" in request)

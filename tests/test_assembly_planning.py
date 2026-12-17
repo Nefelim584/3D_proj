@@ -1454,3 +1454,144 @@ def test_check_intent_rejecting_counted_parts_in_relief_repairs_and_skips_detail
     saved_intent = result.artifacts[f"{result.session_id}_a1_intent_root"]
     assert saved_intent["requirements"][1] == {"id": "r2", "target": "drawer", "source": "explicit", "count": 3}
     assert all("relief" not in r for r in saved_intent["requirements"])
+
+
+# ─── FIX-22: A1 contact receives allowed_normals slice & narrowed schema ────
+
+
+def test_contact_receives_allowed_normals_and_narrows_response_schema_enum(tmp_path):
+    """FIX-22 (c2e39001): A1 contact gets allowed_normals from A1 interface and narrows schema enum."""
+    contact_requests: list[tuple[dict, dict | None]] = []
+
+    class CapturingContact(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 contact:"):
+                payload = json.loads(messages[1]["content"])
+                contact_requests.append((payload, response_format))
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": payload["a"]["allowed_normals"][0], "uv": [0.5, 0.5]},
+                    "b": {"normal": payload["b"]["allowed_normals"][0], "uv": [0.5, 0.5]},
+                })}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = CapturingContact(
+        _REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+        {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]},
+    )
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert contact_requests
+
+    payload, response_format = contact_requests[0]
+    assert payload["a"]["allowed_normals"] == ["-z"]
+    assert payload["b"]["allowed_normals"] == ["+z"]
+    assert response_format is not None
+    contact_variant = response_format["json_schema"]["schema"]["anyOf"][0]
+    assert contact_variant["properties"]["a"]["properties"]["normal"]["enum"] == ["-z"]
+    assert contact_variant["properties"]["b"]["properties"]["normal"]["enum"] == ["+z"]
+
+
+def test_contact_rejects_disallowed_normal_on_node_retry_without_replanning(tmp_path):
+    """FIX-22 (c2e39001): invalid contact normal fails inside A1 contact and recovers via node retry."""
+    contact_calls = 0
+
+    class RecoveringContact(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            nonlocal contact_calls
+            if messages[0]["content"].startswith("A1 contact:"):
+                contact_calls += 1
+                payload = json.loads(messages[1]["content"])
+                if contact_calls == 1:
+                    # First attempt ignores allowed_normals (+z) and outputs disallowed +y.
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "a": {"normal": "-z", "uv": [0.5, 0.5]},
+                        "b": {"normal": "+y", "uv": [0.5, 0.5]},
+                    })}}]}
+                if contact_calls == 2:
+                    # Second attempt on link_0 obeys allowed_normals after _validate("contact") feedback.
+                    assert "repair" in payload
+                    assert "is not one of the faces its interface" in payload["repair"]["violation"]
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": payload["a"]["allowed_normals"][0], "uv": [0.5, 0.5]},
+                    "b": {"normal": payload["b"]["allowed_normals"][0], "uv": [0.5, 0.5]},
+                })}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = RecoveringContact(
+        _REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+        {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]},
+    )
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+    # Recovered inside the A1 contact node retry with 0 pipeline replans.
+    assert result.metadata["assembly_repair"]["replans"] == 0
+    assert result.metadata["assembly_planning"]["retries"] >= 1
+
+
+def test_contact_missing_neighbour_interface_routes_to_interface_without_calling_contact(tmp_path):
+    """FIX-22: when A1 interface omitted a neighbour, A1 contact spends 0 LLM calls and routes to interface."""
+    contact_calls_before_fix = 0
+    interface_repaired = False
+
+    class MissingThenFixedInterface(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            nonlocal contact_calls_before_fix, interface_repaired
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 interface:") and payload["design"]["id"] == "plate":
+                size = payload["design"]["size_m"]
+                area = min(0.01, round(size[0] * size[1], 6))
+                if "repair" not in payload:
+                    # Omit one neighbour on round 0 (same shape as OneSided).
+                    return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                        {"node": "nonexistent_placeholder" if len(payload["neighbours"]) == 1
+                         else payload["neighbours"][0]["id"],
+                         "kind": "free_contact", "normal": "-z", "area_m2": area},
+                    ]})}}]}
+                interface_repaired = True
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": other["id"], "kind": "free_contact", "normal": "-z", "area_m2": area}
+                    for other in payload["neighbours"]
+                ]})}}]}
+            if system.startswith("A1 contact:") and not interface_repaired:
+                contact_calls_before_fix += 1
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    # Use a 3-design scene (plate + two distinct neighbours) so OneSided omits neighbour #2 cleanly.
+    intent = {
+        "object": "stand",
+        "requirements": [{"id": "r1", "target": "stand", "source": "explicit", "material": "wood"}],
+    }
+    construction = {"construction": "A plate resting on a left post and a right post."}
+    children = {
+        "children": [
+            {"name": "plate", "role": "top plate", "kind": "part", "count": 1},
+            {"name": "left_post", "role": "left post", "kind": "part", "count": 1},
+            {"name": "right_post", "role": "right post", "kind": "part", "count": 1},
+        ],
+    }
+    links = {
+        "root": "plate",
+        "links": [
+            {"a": "plate", "b": "left_post"},
+            {"a": "plate", "b": "right_post"},
+        ],
+        "axis_relations": [],
+    }
+    provider = MissingThenFixedInterface(
+        intent, construction, children, {"designs": ["plate", "left_post", "right_post"]}, _SIZE, links,
+        {"size_m": [1.0, 0.2, 0.1]}, {"size_m": [0.1, 0.2, 0.9]}, {"size_m": [0.1, 0.2, 0.9]},
+    )
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert interface_repaired
+    # link_0 (plate <-> left_post) had an interface; link_1 (plate <-> right_post) did not and must not call LLM.
+    assert contact_calls_before_fix == 1
+    assert result.metadata["assembly_repair"]["rounds"][0]["route"]["source"] == "interface"
+    assert result.metadata["assembly_repair"]["rounds"][0]["route"]["target"] == "interface"
