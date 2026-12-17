@@ -811,3 +811,78 @@ def test_check_intent_can_flag_object_field_while_still_rejecting_unknown_ids():
     _validate("check_intent", {"passed": False, "violated": ["object"], "discrepancy": "too vague"}, request)
     with pytest.raises(ValueError, match="unknown ids"):
         _validate("check_intent", {"passed": False, "violated": ["r99"], "discrepancy": "invented"}, request)
+
+
+# ─── FIX-17: A1 envelope receives construction, omits empty dimensions, stops on refusal ──
+
+
+def test_envelope_receives_construction_omits_empty_dimensions_and_depends_on_accepted_upstream(tmp_path):
+    """FIX-17 acceptance (run-eiesb6a3): no empty dimensions=[], construction included, upstream deps set."""
+    provider = Decisions(
+        _REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+        {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9),
+    )
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+
+    envelope_calls = [
+        (messages[0]["content"], json.loads(messages[1]["content"]))
+        for messages, _ in provider.calls
+        if messages[0]["content"].startswith("A1 envelope:")
+    ]
+    assert len(envelope_calls) == 1
+    system, request = envelope_calls[0]
+    assert "estimate realistic typical real-world dimensions" in system
+    assert request == {"object": "stand", "construction": _DESCRIPTION["construction"]}
+    assert "dimensions" not in request
+
+    steps = {step["id"]: step for step in result.metadata["steps"]}
+    session = result.session_id
+    envelope_deps = set(steps[f"{session}_a1_envelope_root"]["depends_on"])
+    assert {
+        f"{session}_a1_intent_root",
+        f"{session}_a1_check_intent_root",
+        f"{session}_a1_construction_root",
+    } <= envelope_deps
+
+
+def test_envelope_includes_explicit_dimensions_when_stated(tmp_path):
+    intent_with_dims = {
+        "object": "stand",
+        "requirements": [
+            {"id": "r1", "target": "plate", "source": "explicit", "dimensions": "1.0 x 0.2 x 0.1 m"},
+        ],
+    }
+    provider = Decisions(
+        intent_with_dims, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+        {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9),
+    )
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+    envelope_req = next(
+        json.loads(messages[1]["content"])
+        for messages, _ in provider.calls
+        if messages[0]["content"].startswith("A1 envelope:")
+    )
+    assert envelope_req["object"] == "stand"
+    assert envelope_req["construction"] == _DESCRIPTION["construction"]
+    assert envelope_req["dimensions"] == [{"target": "plate", "dimensions": "1.0 x 0.2 x 0.1 m"}]
+
+
+def test_envelope_refusal_does_not_repeat_identical_request(tmp_path):
+    """FIX-17 regression (run-eiesb6a3): refusal on A1 envelope stops immediately without retrying."""
+    refusal = {
+        "refusal": (
+            "The input JSON does not contain a 'dimensions' array with numerical values "
+            "required to calculate the size in metres."
+        ),
+    }
+    provider = Decisions(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, refusal)
+    result = _run(tmp_path, provider)
+    assert result.metadata["failed_step"] == "A1 envelope: root"
+    assert "A1 envelope refused" in result.metadata["error"]
+    # Must NOT send a second identical request to A1 envelope after refusal.
+    envelope_calls = [m for m, _ in provider.calls if m[0]["content"].startswith("A1 envelope:")]
+    assert len(envelope_calls) == 1
+    assert result.metadata["assembly_planning"]["retries"] == 0
+    assert result.metadata["assembly_repair"]["failure_kind"] == "insufficient_evidence"

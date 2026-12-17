@@ -432,14 +432,16 @@ class _Decision:
 
 _DECISIONS = {
     "intent": _Decision(
-        'What exactly was requested? Return JSON with keys: object (concise English name of the requested '
-        'item), requirements (list of items with id like "r1", target in singular English snake_case, '
-        'source "explicit" or "inferred", plus only the stated fact keys: count, material, color, pattern, '
-        'shape, dimensions, feature, fabric, constraint), forbidden (list of objects with target and excludes '
-        'for explicit negations), and conflicts (list of objects with requirement_ids and question only when '
-        'two explicit facts contradict each other). Mark source "explicit" only when the words state it; use '
-        '"inferred" for what the named object implies. Never copy placeholder labels, never guess to resolve '
-        'a conflict, and do not design anything.', _Intent, 12288),
+        'What exactly was requested? Return JSON matching the format '
+        '{"object":"<item>","requirements":[{"id":"r1","target":"<noun>","count":2,"source":"explicit"}],'
+        '"forbidden":[],"conflicts":[]}, replacing angle-bracket values with the actual English item and '
+        'singular snake_case part nouns from the request. Record only facts the text states: count, '
+        'material, color, pattern, shape, dimensions, feature (secondary relief), fabric (drape or '
+        'cushion), constraint. Mark source "explicit" only when the words state it; use "inferred" for '
+        'what the named object implies. Put a negation in forbidden as {"target":"<noun>","excludes":"<noun>"}. '
+        'Two explicit facts that cannot both hold go to conflicts as '
+        '{"requirement_ids":["r1","r2"],"question":"<clarification>"}, never resolved by guessing. '
+        'Do not design anything.', _Intent, 12288),
     "construction": _Decision(
         'How does the object work? Return JSON with key construction containing a concise functional '
         'description of how the object is built and works, naming both its primary structure/housing and '
@@ -455,8 +457,14 @@ _DECISIONS = {
         'subassembly. Use kind "group" only for a separable subassembly. A solid object is one part. Never '
         'bundle independent objects, never divide a surface pattern into objects, and never use generic '
         'placeholder text.', _Children, 8192),
-    "envelope": _Decision('What is the overall envelope in metres? Return {"size_m":[width,depth,height]}.',
-                          _Size, 256),
+    "envelope": _Decision(
+        'What is the overall bounding envelope [width, depth, height] of this object in metres? '
+        'Return JSON {"size_m":[width,depth,height]}. If explicit dimensions are given, satisfy them; '
+        'if no dimensions are supplied, estimate realistic typical real-world dimensions in metres '
+        'for the described object and construction. Use refusal only when explicit requirements are '
+        'physically impossible or mutually contradictory, never because dimensions were omitted.',
+        _Size, 256,
+    ),
     "dimensions": _Decision(
         'What are the dimensions of ONE copy of this design in its assembled orientation? '
         'Return {"size_m":[width,depth,height]} in metres, X width, Y depth, +Z up.', _Size, 256),
@@ -796,9 +804,16 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         return {"construction": child["role"]}
     if node == "envelope":
         intent = get("intent")
-        request = {"object": intent["object"], "dimensions": [
-            {"target": r["target"], "dimensions": r["dimensions"]} for r in intent["requirements"] if "dimensions" in r
-        ]}
+        request: dict[str, Any] = {
+            "object": intent["object"],
+            "construction": get("construction")["construction"],
+        }
+        explicit_dimensions = [
+            {"target": r["target"], "dimensions": r["dimensions"]}
+            for r in intent["requirements"] if "dimensions" in r
+        ]
+        if explicit_dimensions:
+            request["dimensions"] = explicit_dimensions
         # When the envelope itself is being revised, the extents already accepted for
         # each design bound the answer: the object cannot be smaller than its parts.
         cache = context.variables.get("_assembly_cache")
@@ -1156,12 +1171,13 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
         try:
             payload = await _ask(client, f"A1 {node}", question, request, spec.max_bytes, schema=schema)
         except _AssemblyRefusal as exc:
-            # A refusal can be a repairable format choice, but never a third attempt:
-            # hand back the reason once, then let the node fail with it.
+            # A refusal on envelope has no new input to supply on retry, so fail
+            # immediately without repeating the identical request. Other decisions
+            # may hand back the reason once, never a third attempt.
             detail = str(exc)
             record["validation_errors"].append(detail)
             trace["validation_errors"].append(detail)
-            if attempt:
+            if attempt or node == "envelope":
                 raise
             request = {**request, "repair": {**request.get("repair", {}), "scope_id": scope, "violation": detail,
                                             "allowed_fields": list(spec.reply.model_fields)}}
@@ -1500,7 +1516,7 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
                 ):
                     add("binding", fact["id"], ids("intent") + ids("inventory"))
         if not added and done("binding"):
-            add("envelope", parents=ids("intent"))
+            add("envelope", parents=ids("intent") + ids("check_intent") + ids("construction"))
             add("connections", parents=ids("inventory") + ids("construction"))
             # One proportion decision per group, asked before the leaves of that
             # group are sized: the parent's extent is what makes a share metric.
