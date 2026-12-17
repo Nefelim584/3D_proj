@@ -886,3 +886,206 @@ def test_envelope_refusal_does_not_repeat_identical_request(tmp_path):
     assert len(envelope_calls) == 1
     assert result.metadata["assembly_planning"]["retries"] == 0
     assert result.metadata["assembly_repair"]["failure_kind"] == "insufficient_evidence"
+
+
+# ─── FIX-18: absent sentinels and counted sub-parts in A1 intent ────────────
+
+
+def test_requirement_strips_absent_sentinels_and_rejects_factless_requirement():
+    """FIX-18 (run-88h5p5he): 'none'/'n/a'/'-' in optional fields normalize away; empty facts fail."""
+    from pydantic import ValidationError
+
+    from shapeforge.assembly_planning import _Intent
+
+    parsed = _Intent.model_validate({
+        "object": "commode",
+        "requirements": [
+            {
+                "id": "r1",
+                "target": "commode",
+                "source": "explicit",
+                "count": 1,
+                "material": "wood",
+                "color": "-",
+                "pattern": "N/A",
+                "shape": "no",
+                "dimensions": "absent",
+                "feature": "null",
+                "fabric": "none",
+                "constraint": "none",
+            },
+            {
+                "id": "r2",
+                "target": "drawer",
+                "source": "explicit",
+                "feature": "non-slip recessed pull",
+            },
+        ],
+    }).model_dump(mode="json", exclude_none=True)
+
+    assert parsed["requirements"][0] == {
+        "id": "r1",
+        "target": "commode",
+        "source": "explicit",
+        "count": 1,
+        "material": "wood",
+    }
+    assert parsed["requirements"][1]["feature"] == "non-slip recessed pull"
+
+    with pytest.raises(ValidationError, match="explicit fact"):
+        _Intent.model_validate({
+            "object": "commode",
+            "requirements": [
+                {"id": "r1", "target": "commode", "source": "explicit", "fabric": "none", "constraint": "n/a"},
+            ],
+        })
+
+
+def test_intent_absent_fabric_and_counted_parts_skip_soft_and_details(tmp_path):
+    """FIX-18 regression (run-88h5p5he): fabric='none' and counted drawers do not spawn soft/details."""
+    intent = {
+        "object": "commode",
+        "requirements": [
+            {
+                "id": "r1",
+                "target": "commode",
+                "source": "explicit",
+                "count": 1,
+                "material": "wood",
+                "fabric": "none",
+                "constraint": "none",
+            },
+            {"id": "r2", "target": "drawer", "source": "explicit", "count": 3},
+        ],
+    }
+    construction = {"construction": "Wooden commode with a cabinet body and three drawers."}
+    children = {
+        "children": [
+            {"name": "cabinet", "role": "wooden housing frame", "kind": "part", "count": 1},
+            {"name": "drawer", "role": "sliding wooden drawer", "kind": "part", "count": 3},
+        ],
+    }
+
+    class CommodeProvider(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 binding:"):
+                return {"choices": [{"message": {"content": json.dumps({"designs": ["cabinet", "drawer"]})}}]}
+            if system.startswith("A1 proportions:"):
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "cabinet", "share": [1.0, 1.0, 1.0]},
+                    {"name": "drawer", "share": [0.9, 0.9, 0.25]},
+                ]})}}]}
+            if system.startswith("A1 interface:"):
+                normal = "-y" if payload["design"]["id"] == "cabinet" else "+y"
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.05}
+                    for other in payload["neighbours"]
+                ]})}}]}
+            if system.startswith("A1 connections:"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "root": "cabinet",
+                    "links": [{"a": "cabinet", "b": f"drawer_{i}"} for i in (1, 2, 3)],
+                    "axis_relations": [],
+                })}}]}
+            if system.startswith("A1 contact:"):
+                z = 0.2 + 0.25 * (payload["b"]["copy"] - 1)
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": "-y", "uv": [0.5, z]},
+                    "b": {"normal": "+y", "uv": [0.5, 0.5]},
+                })}}]}
+            if system.startswith("A1 relations:"):
+                a_id, b_id = payload["joint"][0]["instance"], payload["joint"][1]["instance"]
+                return {"choices": [{"message": {"content": json.dumps({"relations": [
+                    {"kind": "parallel", "a": a_id, "b": b_id},
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = CommodeProvider(intent, construction, children, {"size_m": [0.9, 0.5, 0.85]})
+    orch = Orchestrator(llm_client=provider, session_store=SessionStore(tmp_path / "sessions"))
+    result = asyncio.run(orch.run("Деревянный комод с 3 щиками", branch=PipelineBranch.ASSEMBLY,
+                                  context={"assembly_stage": "compose", "stop_after": "plan"}))
+    assert "error" not in result.metadata, result.metadata.get("error")
+
+    saved_intent = result.artifacts[f"{result.session_id}_a1_intent_root"]
+    assert "fabric" not in saved_intent["requirements"][0]
+    assert "constraint" not in saved_intent["requirements"][0]
+
+    step_nodes = [step["key"] for step in result.metadata["steps"]]
+    assert not any(key.endswith("/soft") for key in step_nodes)
+    assert not any(key.endswith("/details") for key in step_nodes)
+    assert not any(key.endswith("/detail_method") for key in step_nodes)
+    assert "plan/r2/binding" not in step_nodes
+
+
+def test_expand_planning_and_input_ignore_raw_sentinel_fields():
+    """FIX-18 defense-in-depth: raw sentinel strings in cached/replayed intent never spawn soft/details."""
+    from shapeforge.assembly_planning import _id, _input, expand_planning, planning_step
+    from shapeforge.types import ExecutionContext, ExecutionPlan, StepStatus
+
+    session = "rawsent"
+    plan = ExecutionPlan(
+        session_id=session,
+        user_prompt="wooden commode",
+        branch=PipelineBranch.ASSEMBLY,
+        steps=[
+            planning_step(session, "intent"),
+            planning_step(session, "check_intent"),
+            planning_step(session, "construction"),
+            planning_step(session, "check_construction"),
+            planning_step(session, "children", depth=0),
+            planning_step(session, "check_children"),
+            planning_step(session, "inventory"),
+        ],
+    )
+    for step in plan.steps:
+        step.status = StepStatus.COMPLETED
+    context = ExecutionContext(session_id=session, user_prompt="wooden commode", branch=PipelineBranch.ASSEMBLY)
+    context.artifacts[_id(session, "intent")] = {
+        "object": "commode",
+        "requirements": [
+            {
+                "id": "r1",
+                "target": "cabinet",
+                "source": "explicit",
+                "material": "wood",
+                "fabric": "none",
+                "feature": "N/A",
+                "dimensions": "-",
+                "constraint": "none",
+            },
+            {"id": "r2", "target": "drawer", "source": "explicit", "feature": "recessed pull groove"},
+        ],
+    }
+    context.artifacts[_id(session, "construction")] = {"construction": "Wooden commode with cabinet and drawers."}
+    context.artifacts[_id(session, "inventory")] = {
+        "designs": [
+            {"id": "cabinet", "role": "wooden housing", "count": 1, "group": ""},
+            {"id": "drawer", "role": "sliding drawer", "count": 3, "group": ""},
+        ],
+        "instances": [
+            {"id": "cabinet", "part": "cabinet"},
+            {"id": "drawer_1", "part": "drawer"},
+            {"id": "drawer_2", "part": "drawer"},
+            {"id": "drawer_3", "part": "drawer"},
+        ],
+        "groups": [{"id": "", "parent": "", "role": ""}],
+    }
+    context.artifacts[_id(session, "dimensions", "cabinet")] = {"size_m": [0.9, 0.5, 0.85]}
+
+    expand_planning(plan, plan.steps[-1], context)
+    keys = {step.key for step in plan.steps}
+    # Only drawer (real feature) gets details + detail_method; cabinet gets neither; nobody gets soft.
+    assert "plan/drawer/details" in keys
+    assert "plan/drawer/detail_method" in keys
+    assert "plan/cabinet/details" not in keys
+    assert "plan/cabinet/detail_method" not in keys
+    assert not any(key and key.endswith("/soft") for key in keys)
+
+    env_req = _input({"node": "envelope", "scope_id": "root"}, context)
+    assert "dimensions" not in env_req
+    shape_req = _input({"node": "shape_class", "scope_id": "cabinet"}, context)
+    assert shape_req["features"] == []

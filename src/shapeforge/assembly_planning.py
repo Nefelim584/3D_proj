@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .assembly import (
     MAX_INSTANCES,
@@ -91,6 +91,58 @@ _PLACEHOLDER_VALUES = frozenset({
 })
 
 
+_ABSENT_SENTINELS = frozenset({
+    "",
+    "-",
+    "—",
+    "–",
+    "none",
+    "null",
+    "nil",
+    "n a",
+    "na",
+    "no",
+    "not applicable",
+    "not specified",
+    "unspecified",
+    "absent",
+    "nothing",
+    "unknown",
+    "empty",
+})
+
+_OPTIONAL_REQUIREMENT_FIELDS = (
+    "material",
+    "color",
+    "pattern",
+    "shape",
+    "dimensions",
+    "feature",
+    "fabric",
+    "constraint",
+)
+
+
+def _is_absent_sentinel(value: Any) -> bool:
+    """Return True when an optional requirement value is empty or a negative filler like 'none'/'n/a'."""
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped:
+        return True
+    normalized = " ".join(
+        stripped.casefold().replace("/", " ").replace("_", " ").replace("-", " ").split()
+    )
+    return not normalized or normalized in _ABSENT_SENTINELS
+
+
+def _has_meaningful(fact: dict[str, Any], field: str) -> bool:
+    """True when a requirement carries a real, non-sentinel value for ``field``."""
+    return field in fact and not _is_absent_sentinel(fact[field])
+
+
 def _is_placeholder(value: str) -> bool:
     """Detect template/meta placeholder strings copied verbatim from schema instructions."""
     stripped = value.strip()
@@ -126,11 +178,18 @@ class _Requirement(_Reply):
     fabric: Purpose | None = None
     constraint: Purpose | None = None
 
+    @field_validator(*_OPTIONAL_REQUIREMENT_FIELDS, mode="before")
+    @classmethod
+    def _strip_absent_sentinel(cls, value: Any) -> Any:
+        if isinstance(value, str) and _is_absent_sentinel(value):
+            return None
+        return value
+
     @model_validator(mode="after")
     def _has_fact(self) -> _Requirement:
         if _is_placeholder(self.target):
             raise ValueError(f"target {self.target!r} is a placeholder; name a concrete object or component")
-        if not self.model_dump(exclude_none=True, exclude={"target", "id"}):
+        if not self.model_dump(exclude_none=True, exclude={"target", "id", "source"}):
             raise ValueError("a requirement needs an explicit fact")
         return self
 
@@ -433,13 +492,17 @@ class _Decision:
 _DECISIONS = {
     "intent": _Decision(
         'What exactly was requested? Return JSON matching the format '
-        '{"object":"<item>","requirements":[{"id":"r1","target":"<noun>","count":2,"source":"explicit"}],'
+        '{"object":"<item>","requirements":[{"id":"r1","target":"<item>","material":"<material>",'
+        '"source":"explicit"},{"id":"r2","target":"<part>","count":2,"source":"explicit"}],'
         '"forbidden":[],"conflicts":[]}, replacing angle-bracket values with the actual English item and '
         'singular snake_case part nouns from the request. Record only facts the text states: count, '
-        'material, color, pattern, shape, dimensions, feature (secondary relief), fabric (drape or '
-        'cushion), constraint. Mark source "explicit" only when the words state it; use "inferred" for '
-        'what the named object implies. Put a negation in forbidden as {"target":"<noun>","excludes":"<noun>"}. '
-        'Two explicit facts that cannot both hold go to conflicts as '
+        'material, color, pattern, shape, dimensions, feature (secondary surface relief such as grooves, '
+        'ribs, bevels, or carving), fabric (drape or cushion), constraint. Omit any optional field not '
+        'stated in the request rather than writing empty or negative filler. Record each distinct '
+        'component or counted sub-part as its own requirement with target and count, never inside feature. '
+        'Mark source "explicit" only when the words state it; use "inferred" for what the named object '
+        'implies. Put a negation in forbidden as {"target":"<noun>","excludes":"<noun>"}. Two explicit '
+        'facts that cannot both hold go to conflicts as '
         '{"requirement_ids":["r1","r2"],"question":"<clarification>"}, never resolved by guessing. '
         'Do not design anything.', _Intent, 12288),
     "construction": _Decision(
@@ -810,7 +873,7 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         }
         explicit_dimensions = [
             {"target": r["target"], "dimensions": r["dimensions"]}
-            for r in intent["requirements"] if "dimensions" in r
+            for r in intent["requirements"] if _has_meaningful(r, "dimensions")
         ]
         if explicit_dimensions:
             request["dimensions"] = explicit_dimensions
@@ -888,7 +951,7 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
                 "interfaces", [])
             return {"design": {**role, **get("dimensions", scope)}, "contacts": contacts,
                     "features": [r[k] for r in _facts(context, scope)
-                                 for k in ("shape", "constraint", "feature") if k in r]}
+                                 for k in ("shape", "constraint", "feature") if _has_meaningful(r, k)]}
         # The method reads only the class and the operations the engine can run. No
         # extent or other number enters: the approach is not a parameter choice.
         return {"design": role, "shape_class": get("shape_class", scope),
@@ -898,7 +961,7 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         # widest part, and a repair may legitimately grow the object. The blockout
         # then proves the posed layout still fits what the plan declares.
         return {"design": designs[scope], "envelope_m": get("envelope")["size_m"],
-                "dimensions": [r["dimensions"] for r in facts if "dimensions" in r]}
+                "dimensions": [r["dimensions"] for r in facts if _has_meaningful(r, "dimensions")]}
     if node == "detail_method":
         # Only the accepted needs are named, so the method cannot invent or drop a
         # feature; the design's class and real extents say what the mesh can hold.
@@ -909,7 +972,8 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
                              for item in needs],
                 "available": sorted(_DETAIL_KINDS)}
     key = "feature" if node == "details" else "fabric"
-    return {"design": designs[scope], key: [r[key] for r in facts if key in r], **get("dimensions", scope)}
+    return {"design": designs[scope], key: [r[key] for r in facts if _has_meaningful(r, key)],
+            **get("dimensions", scope)}
 
 
 def _validate(node: str, value: dict[str, Any], request: dict[str, Any]) -> None:
@@ -1512,7 +1576,8 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
         if node == "inventory":
             for fact in context.get_artifact(_id(session, "intent"))["requirements"]:
                 if not _targets(fact, inventory, context) and any(
-                    k in fact for k in ("color", "material", "pattern", "feature", "fabric", "dimensions")
+                    _has_meaningful(fact, k)
+                    for k in ("color", "material", "pattern", "feature", "fabric", "dimensions")
                 ):
                     add("binding", fact["id"], ids("intent") + ids("inventory"))
         if not added and done("binding"):
@@ -1548,11 +1613,11 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
                 add("shape_class", key, class_parents)
                 add("shape_method", key, [*class_parents, _id(session, "shape_class", key)])
                 for field, decision in (("feature", "details"), ("fabric", "soft")):
-                    if any(field in r for r in facts):
+                    if any(_has_meaningful(r, field) for r in facts):
                         add(decision, key, [*parents, _id(session, "dimensions", key)])
                 # FIX-13: how each requested feature is built is a second question,
                 # asked once the accepted needs and the accepted shape class exist.
-                if any("feature" in r for r in facts):
+                if any(_has_meaningful(r, "feature") for r in facts):
                     add("detail_method", key, [*parents, _id(session, "details", key),
                                                _id(session, "shape_class", key)])
     elif node == "connections":
