@@ -714,3 +714,78 @@ def test_make_a4_defaults_to_no_controls_and_leaks_none_to_other_targets(
         assert empty.get(name, "") == ""
     for name in ("REQUIREMENTS", "STRICT_ACCEPTANCE", "SEED", "OUTPUT"):
         assert name not in empty
+
+
+def test_make_a4_traced_enables_content_by_default_and_allows_opt_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run_dir(name: str) -> Path:
+        target = tmp_path / name
+        target.mkdir()
+        return target
+
+    monkeypatch.delenv("SHAPEFORGE_TRACE_CONTENT", raising=False)
+    env, argv_path = _make(run_dir("default"), monkeypatch, "a4-traced")
+    argv = json.loads(argv_path.read_text(encoding="utf-8"))
+    assert env["SHAPEFORGE_TRACE_CONTENT"] == "1"
+    assert "--extra" in argv and "tracing" in argv
+    assert "--env-file" in argv and "out/langfuse/client.env" in argv
+
+    # Explicit opt-out via Make argument overrides the default.
+    opt_out_arg, _ = _make(run_dir("opt_out_arg"), monkeypatch, "a4-traced", "SHAPEFORGE_TRACE_CONTENT=0")
+    assert opt_out_arg["SHAPEFORGE_TRACE_CONTENT"] == "0"
+
+    # Explicit opt-out via environment variable overrides the default.
+    monkeypatch.setenv("SHAPEFORGE_TRACE_CONTENT", "0")
+    opt_out_env, _ = _make(run_dir("opt_out_env"), monkeypatch, "a4-traced")
+    assert opt_out_env["SHAPEFORGE_TRACE_CONTENT"] == "0"
+
+    # Plain `make a4` stays untraced without Langfuse credentials or tracing extra.
+    monkeypatch.delenv("SHAPEFORGE_TRACE_CONTENT", raising=False)
+    plain_env, plain_argv_path = _make(run_dir("plain"), monkeypatch, "a4")
+    plain_argv = json.loads(plain_argv_path.read_text(encoding="utf-8"))
+    assert "SHAPEFORGE_TRACE_CONTENT" not in plain_env
+    assert "tracing" not in plain_argv
+    assert "out/langfuse/client.env" not in plain_argv
+
+
+def test_assembly_launcher_sets_and_validates_think_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LLAMA_ARG_THINK_BUDGET", raising=False)
+    monkeypatch.delenv("THINK_BUDGET", raising=False)
+    captures: dict[str, Any] = {}
+    _fake_llama(monkeypatch, captures)
+    _install_run(monkeypatch)
+    monkeypatch.setattr(launcher, "read_prompt", lambda mode: "hammer")
+    monkeypatch.setattr(launcher, "print_output", lambda mode, output: None)
+
+    assert launcher.main(["a4", "--output", str(tmp_path / "default")]) == 0
+    assert captures["server_env"]["LLAMA_ARG_THINK_BUDGET"] == "1024"
+
+    monkeypatch.setenv("THINK_BUDGET", "512")
+    assert launcher.main(["a4", "--output", str(tmp_path / "override")]) == 0
+    assert captures["server_env"]["LLAMA_ARG_THINK_BUDGET"] == "512"
+
+    monkeypatch.setenv("LLAMA_ARG_THINK_BUDGET", "2048")
+    assert launcher.main(["a4", "--output", str(tmp_path / "explicit")]) == 0
+    assert captures["server_env"]["LLAMA_ARG_THINK_BUDGET"] == "2048"
+
+    # Non-assembly generative mode does not force an assembly think budget.
+    monkeypatch.chdir(tmp_path)
+    assert launcher.main(["generative"]) == 0
+    assert "LLAMA_ARG_THINK_BUDGET" not in captures["server_env"]
+
+
+@pytest.mark.parametrize("bad", ["abc", "-2", "15001"])
+def test_invalid_think_budget_stops_before_prompt_and_model(
+    monkeypatch: pytest.MonkeyPatch,
+    bad: str,
+) -> None:
+    monkeypatch.setenv("LLAMA_ARG_THINK_BUDGET", bad)
+    monkeypatch.setattr(launcher, "read_prompt", lambda mode: pytest.fail("prompt must not be read"))
+    _no_model(monkeypatch)
+    with pytest.raises(SystemExit, match="LLAMA_ARG_THINK_BUDGET"):
+        launcher.main(["a4"])

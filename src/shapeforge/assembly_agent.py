@@ -50,7 +50,7 @@ from .geometry_recipe import (
     validate_fragment,
 )
 from .instance_geometry import points, triangle_count
-from .llm_clients import LLMClient
+from .llm_clients import LLMClient, llm_seed_offset
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .part_materials import parse_part_material, part_material_schema
 from .part_operations import (
@@ -275,7 +275,7 @@ _LAYOUT_REVIEW_SCHEMA = with_refusal(_LayoutReview.model_json_schema())
 async def _ask(
     client: LLMClient | None, name: str, prompt: str, request: dict[str, Any], max_bytes: int,
     *, correction: list[dict[str, Any]] | None = None, image: str | None = None,
-    schema: dict[str, Any] | None = None,
+    schema: dict[str, Any] | None = None, seed_offset: int = 0,
 ) -> dict[str, Any]:
     if client is None:
         raise GenerativeError("assembly requires an LLM provider")
@@ -290,7 +290,11 @@ async def _ask(
     if schema is not None and getattr(client, "supports_json_schema", False):
         response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
     retry = bool(correction or "repair" in request or "review_feedback" in request)
-    with client.decision(max_bytes, retry=retry) if isinstance(client, MeasuredAssemblyClient) else nullcontext():
+    effective_seed_offset = seed_offset if seed_offset > 0 else (1 if retry else 0)
+    decision_scope = (
+        client.decision(max_bytes, retry=retry) if isinstance(client, MeasuredAssemblyClient) else nullcontext()
+    )
+    with decision_scope, llm_seed_offset(effective_seed_offset):
         response = await trace_completion(client, name, [
             {"role": "system", "content": prompt},
             {"role": "user", "content": user_content},

@@ -1595,3 +1595,825 @@ def test_contact_missing_neighbour_interface_routes_to_interface_without_calling
     assert contact_calls_before_fix == 1
     assert result.metadata["assembly_repair"]["rounds"][0]["route"]["source"] == "interface"
     assert result.metadata["assembly_repair"]["rounds"][0]["route"]["target"] == "interface"
+
+
+# ─── FIX-23: critic finding-first schema & finish-free check_construction ─────
+
+
+def test_critic_schema_orders_finding_before_passed_narrows_ids_and_widens_limits(tmp_path):
+    """FIX-23 (run-ia2r9vu5): critics place finding first in both branches, narrow violated enum, limit > 600."""
+    from shapeforge.assembly_planning import _DECISIONS, _Verdict
+
+    hammer_intent = {
+        "object": "hammer",
+        "requirements": [
+            {"id": "r1", "target": "handle", "source": "explicit", "material": "wood", "color": "red"},
+            {"id": "r2", "target": "striking head", "source": "explicit", "color": "blue", "shape": "rectangular"},
+        ],
+        "forbidden": [{"target": "head", "excludes": "claw"}],
+    }
+    construction = {"construction": "Solid handle fixed into a rectangular striking head without a claw."}
+    children = {
+        "children": [
+            {"name": "handle", "role": "elongated wooden grip shaft", "kind": "part", "count": 1},
+            {"name": "head", "role": "rectangular striking head without claw", "kind": "part", "count": 1},
+        ],
+    }
+    critic_calls: dict[str, tuple[dict, dict]] = {}
+
+    class HammerProvider(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            for node in ("check_intent", "check_construction", "check_children"):
+                if system.startswith(f"A1 {node}:"):
+                    assert response_format is not None
+                    critic_calls[node] = (payload, response_format)
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "finding": f"{node}: all structural roles match without omissions.",
+                        "passed": True,
+                        "violated": [],
+                    })}}]}
+            if system.startswith("A1 binding:"):
+                return {"choices": [{"message": {"content": json.dumps({"designs": ["handle", "head"]})}}]}
+            if system.startswith("A1 envelope:"):
+                return {"choices": [{"message": {"content": json.dumps({"size_m": [0.12, 0.04, 0.35]})}}]}
+            if system.startswith("A1 proportions:"):
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "handle", "share": [0.3, 0.8, 0.85]},
+                    {"name": "head", "share": [1.0, 1.0, 0.2]},
+                ]})}}]}
+            if system.startswith("A1 interface:"):
+                normal = "+z" if payload["design"]["id"] == "handle" else "-z"
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": other["id"], "kind": "fastening", "normal": normal, "area_m2": 0.0005}
+                    for other in payload["neighbours"]
+                ]})}}]}
+            if system.startswith("A1 connections:"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "root": "handle",
+                    "links": [{"a": "handle", "b": "head"}],
+                    "axis_relations": [],
+                })}}]}
+            if system.startswith("A1 contact:"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": "+z", "uv": [0.5, 0.5]},
+                    "b": {"normal": "-z", "uv": [0.5, 0.5]},
+                })}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = HammerProvider(hammer_intent, construction, children)
+    orch = Orchestrator(llm_client=provider, session_store=SessionStore(tmp_path / "sessions"))
+    result = asyncio.run(orch.run(
+        "Молоток с красной деревянной ручкой и синим бойком",
+        branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "stop_after": "plan"},
+    ))
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert set(critic_calls) == {"check_intent", "check_construction", "check_children"}
+
+    expected_enums = {
+        "check_intent": ["object", "r1", "r2"],
+        "check_construction": ["construction", "r1", "r2"],
+        # Space-containing target "striking head" is not an Identifier and must not enter GBNF enum.
+        "check_children": ["construction", "handle", "head", "r1", "r2", "structure"],
+    }
+    for node, expected_enum in expected_enums.items():
+        _, response_format = critic_calls[node]
+        variants = response_format["json_schema"]["schema"]["anyOf"]
+        assert len(variants) == 3
+        passing, failing, refusal = variants
+        assert list(passing["properties"]) == ["finding", "passed", "violated"]
+        assert passing["required"] == ["finding", "passed", "violated"]
+        assert passing["properties"]["passed"] == {"const": True}
+        assert passing["properties"]["violated"] == {"const": []}
+        assert "discrepancy" not in passing["properties"]
+        assert passing["properties"]["finding"]["maxLength"] > 600
+
+        assert list(failing["properties"]) == ["finding", "passed", "violated", "discrepancy"]
+        assert failing["required"] == ["finding", "passed", "violated", "discrepancy"]
+        assert failing["properties"]["passed"] == {"const": False}
+        assert failing["properties"]["violated"]["minItems"] == 1
+        assert failing["properties"]["violated"]["items"] == {"type": "string", "enum": expected_enum}
+        assert failing["properties"]["finding"]["maxLength"] > 600
+        assert failing["properties"]["discrepancy"]["maxLength"] > 600
+        assert "refusal" in refusal["properties"]
+
+        # finding is excluded from persisted critic checks / artifacts.
+        saved = result.metadata["assembly_planning"]["checks"][f"{node}:root"]
+        assert saved == {"passed": True, "violated": []}
+        assert "finding" not in saved
+
+    # Long discrepancy (> 600 chars) validates without truncation error.
+    long_reason = "x" * 900
+    dumped = _Verdict.model_validate({
+        "finding": "y" * 700,
+        "passed": False,
+        "violated": ["r2"],
+        "discrepancy": long_reason,
+    }).model_dump(mode="json", exclude_none=True)
+    assert dumped == {"passed": False, "violated": ["r2"], "discrepancy": long_reason}
+
+    # Construction prompt no longer forces container terminology onto non-enclosure tools.
+    assert "primary structure/housing" not in _DECISIONS["construction"].question
+    assert "colors, materials" in _DECISIONS["check_construction"].question
+
+
+def test_check_construction_strips_finishes_keeps_structure_and_allows_construction_id():
+    """FIX-23 (run-ia2r9vu5): check_construction sees structural intent slice only and accepts 'construction' id."""
+    from shapeforge.assembly_planning import _id, _input, _validate
+    from shapeforge.types import ExecutionContext
+
+    session = "hammer23"
+    context = ExecutionContext(
+        session_id=session,
+        user_prompt="Молоток с красной деревянной ручкой и синим бойком",
+        branch=PipelineBranch.ASSEMBLY,
+    )
+    full_intent = {
+        "object": "hammer",
+        "requirements": [
+            {
+                "id": "r1",
+                "target": "handle",
+                "source": "explicit",
+                "material": "wood",
+                "color": "red",
+                "pattern": "grain",
+                "relief": "grooved grip",
+                "fabric": "none",
+                "dimensions": "30 cm",
+                "constraint": "ergonomic grip",
+            },
+            {
+                "id": "r2",
+                "target": "head",
+                "source": "explicit",
+                "color": "blue",
+                "count": 1,
+                "shape": "rectangular striking block",
+                "constraint": "N/A",
+            },
+        ],
+        "forbidden": [{"target": "head", "excludes": "claw"}],
+        "conflicts": [],
+    }
+    context.artifacts[_id(session, "intent")] = full_intent
+    context.artifacts[_id(session, "construction")] = {
+        "construction": "Ergonomic handle joined to a rectangular striking head without a claw.",
+    }
+
+    # Construction keeps full accepted intent; check_construction gets structural slice only.
+    assert _input({"node": "construction", "scope_id": "root"}, context) == full_intent
+    check_req = _input({"node": "check_construction", "scope_id": "root"}, context)
+    assert check_req == {
+        "intent": {
+            "object": "hammer",
+            "requirements": [
+                {"id": "r1", "target": "handle", "source": "explicit", "constraint": "ergonomic grip"},
+                {"id": "r2", "target": "head", "source": "explicit", "count": 1, "shape": "rectangular striking block"},
+            ],
+            "forbidden": [{"target": "head", "excludes": "claw"}],
+        },
+        "construction": "Ergonomic handle joined to a rectangular striking head without a claw.",
+    }
+
+    # Even with empty requirements, check_construction can fail citing "construction" while still blocking unknown ids.
+    empty_req = {"intent": {"object": "hammer", "requirements": [], "forbidden": []}, "construction": "a sphere"}
+    _validate(
+        "check_construction",
+        {"passed": False, "violated": ["construction"], "discrepancy": "a sphere cannot function as a hammer"},
+        empty_req,
+    )
+    with pytest.raises(ValueError, match="unknown ids"):
+        _validate(
+            "check_construction",
+            {"passed": False, "violated": ["r99"], "discrepancy": "invented"},
+            empty_req,
+        )
+
+
+# ─── FIX-24: discriminated A1 relations schema & overlap/plane validation ───
+
+
+def test_relations_schema_discriminates_by_kind_and_narrows_joint_instances(tmp_path):
+    """FIX-24 (run-we7cil9v): A1 relations enforces overlap/plane per kind and narrows a/b to joint instances."""
+    relations_calls: list[tuple[dict, dict | None]] = []
+
+    class CapturingRelations(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 relations:"):
+                payload = json.loads(messages[1]["content"])
+                relations_calls.append((payload, response_format))
+                first, second = payload["joint"]
+                return {"choices": [{"message": {"content": json.dumps({"relations": [
+                    {"kind": "supported_by", "a": first["instance"], "b": second["instance"], "overlap": 0.5},
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = CapturingRelations(
+        _REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+        {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9),
+    )
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert relations_calls
+
+    payload, response_format = relations_calls[0]
+    assert response_format is not None
+    expected_ids = sorted(piece["instance"] for piece in payload["joint"])
+    variants = response_format["json_schema"]["schema"]["anyOf"]
+    assert len(variants) == 2
+    rel_variant, refusal = variants
+    assert "refusal" in refusal["properties"]
+
+    item_branches = rel_variant["properties"]["relations"]["items"]["anyOf"]
+    assert len(item_branches) == 4
+    supported_by, mirrored_about, ordered, pure = item_branches
+
+    assert supported_by["properties"]["kind"] == {"const": "supported_by"}
+    assert supported_by["required"] == ["kind", "a", "b", "overlap"]
+    assert supported_by["properties"]["overlap"] == {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0}
+    assert "gap_m" in supported_by["properties"]
+    assert "plane" not in supported_by["properties"]
+    assert "required" not in supported_by["properties"]
+
+    assert mirrored_about["properties"]["kind"] == {"const": "mirrored_about"}
+    assert mirrored_about["required"] == ["kind", "a", "b", "plane"]
+    assert mirrored_about["properties"]["plane"] == {
+        "type": "string",
+        "enum": ["+x", "-x", "+y", "-y", "+z", "-z"],
+    }
+    assert "overlap" not in mirrored_about["properties"]
+    assert "gap_m" not in mirrored_about["properties"]
+
+    assert ordered["properties"]["kind"] == {"type": "string", "enum": ["above", "behind"]}
+    assert ordered["required"] == ["kind", "a", "b"]
+    assert "gap_m" in ordered["properties"]
+    assert "overlap" not in ordered["properties"]
+    assert "plane" not in ordered["properties"]
+
+    assert pure["properties"]["kind"] == {
+        "type": "string",
+        "enum": ["inside", "aligned_with", "parallel", "perpendicular"],
+    }
+    assert pure["required"] == ["kind", "a", "b"]
+    assert set(pure["properties"]) == {"kind", "a", "b"}
+
+    for branch in item_branches:
+        assert branch["properties"]["a"] == {"type": "string", "enum": expected_ids}
+        assert branch["properties"]["b"] == {"type": "string", "enum": expected_ids}
+        assert branch["additionalProperties"] is False
+
+
+def test_relation_validation_enforces_overlap_and_plane_and_prompt_documents_overlap():
+    """FIX-24: _Relation names overlap/plane explicitly on failure and prompt states supported_by overlap."""
+    from pydantic import ValidationError
+
+    from shapeforge.assembly_planning import _DECISIONS, _Relation
+
+    with pytest.raises(ValidationError, match=r'needs the minimum supported overlap.*"overlap" in \(0, 1\]'):
+        _Relation(kind="supported_by", a="head", b="handle")
+    assert _Relation(kind="supported_by", a="head", b="handle", overlap=0.5).overlap == 0.5
+
+    with pytest.raises(ValidationError, match=r'mirrored_about needs a reflection plane as "plane"'):
+        _Relation(kind="mirrored_about", a="left", b="right")
+    assert _Relation(kind="mirrored_about", a="left", b="right", plane="+x").plane == "+x"
+
+    question = _DECISIONS["relations"].question
+    assert 'requires "overlap" in (0, 1]' in question
+
+
+# ─── FIX-27: A1 proportions GBNF bounds & validation vs refusal separation ──
+
+
+def test_proportions_schema_bounds_shares_and_narrows_non_fixed_children(tmp_path):
+    """FIX-27 (run-u8gz77p7): A1 proportions bounds share to (0, 1] and narrows name to non-fixed children."""
+    from pydantic import ValidationError
+
+    from shapeforge.assembly import _ID_PATTERN, MAX_INSTANCES
+    from shapeforge.assembly_planning import _decision_schema, _Proportion
+
+    request = {
+        "group": {"id": "root", "role": "chair", "size_m": (0.5, 0.5, 0.9)},
+        "children": [
+            {"name": "seat", "role": "seat panel", "kind": "part"},
+            {"name": "leg", "role": "support legs", "kind": "part"},
+            {"name": "backrest", "role": "slatted backrest", "kind": "group"},
+        ],
+        "fixed": {"seat": [0.45, 0.45, 0.04]},
+    }
+    schema = _decision_schema("proportions", request)
+    variants = schema["anyOf"]
+    assert len(variants) == 2
+    prop_variant, refusal = variants
+    assert "refusal" in refusal["properties"]
+    assert prop_variant["additionalProperties"] is False
+    assert prop_variant["required"] == ["proportions"]
+
+    proportions_array = prop_variant["properties"]["proportions"]
+    assert proportions_array["type"] == "array"
+    assert proportions_array["minItems"] == 2
+    assert proportions_array["maxItems"] == 2
+
+    item_spec = proportions_array["items"]
+    assert item_spec["additionalProperties"] is False
+    assert item_spec["required"] == ["name", "share"]
+    assert item_spec["properties"]["name"] == {"type": "string", "enum": ["backrest", "leg"]}
+    assert item_spec["properties"]["share"] == {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
+    }
+
+    # Empty / all-fixed fallback keeps the identifier pattern and full array bounds.
+    fallback = _decision_schema("proportions", {"children": [{"name": "seat"}], "fixed": {"seat": [0.4, 0.4, 0.04]}})
+    fallback_array = fallback["anyOf"][0]["properties"]["proportions"]
+    assert fallback_array["minItems"] == 1
+    assert fallback_array["maxItems"] == MAX_INSTANCES
+    assert fallback_array["items"]["properties"]["name"] == {"type": "string", "pattern": _ID_PATTERN}
+
+    # _Proportion itself enforces (0, 1] strictly and emits the bounds in its own JSON schema.
+    assert _Proportion.model_validate({"name": "leg", "share": [1, 0.25, 0.5]}).share == (1.0, 0.25, 0.5)
+    for bad_share in ([0.0, 0.5, 0.5], [-0.1, 0.5, 0.5], [1.2, 0.5, 0.5], [True, 0.5, 0.5]):
+        with pytest.raises(ValidationError):
+            _Proportion.model_validate({"name": "leg", "share": bad_share})
+    model_share_items = _Proportion.model_json_schema()["properties"]["share"]["prefixItems"]
+    assert all(item["exclusiveMinimum"] == 0.0 and item["maximum"] == 1.0 for item in model_share_items)
+
+    # Live A1 proportions calls send the specialized response_format to the model.
+    proportion_formats: list[tuple[dict, dict | None]] = []
+
+    class CapturingProportions(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 proportions:"):
+                proportion_formats.append((json.loads(messages[1]["content"]), response_format))
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = CapturingProportions(
+        _REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+        {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9),
+    )
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert proportion_formats
+    root_req, root_rf = proportion_formats[0]
+    assert root_rf is not None
+    expected_names = sorted(c["name"] for c in root_req["children"] if c["name"] not in root_req["fixed"])
+    root_item = root_rf["json_schema"]["schema"]["anyOf"][0]["properties"]["proportions"]["items"]
+    assert root_item["properties"]["name"] == {"type": "string", "enum": expected_names}
+    assert root_item["properties"]["share"]["items"] == {
+        "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0,
+    }
+
+
+def test_proportions_validation_failure_is_format_error_distinct_from_refusal(tmp_path):
+    """FIX-27 (run-u8gz77p7): invalid proportions retry exhaustion reports format_error, not refused/conflict."""
+    class OutOfRangeShare(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 proportions:"):
+                request = json.loads(messages[1]["content"])
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": child["name"], "share": [1.5, 0.5, 0.5]} for child in request["children"]
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    bad_result = _run(
+        tmp_path / "invalid_share",
+        OutOfRangeShare(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS),
+    )
+    assert bad_result.metadata["failed_step"] == "A1 proportions: root"
+    assert bad_result.metadata["error"].startswith("invalid proportions:root:")
+    bad_repair = bad_result.metadata["assembly_repair"]
+    assert bad_repair["failure_kind"] == "format_error"
+    assert bad_repair["stop_reason"] == "invalid"
+    failed_node = next(
+        node for node in bad_repair["rounds"][0]["nodes"] if node["name"] == "A1 proportions: root"
+    )
+    assert failed_node.get("outcome") is None
+
+    # Unknown child name is also rejected locally and classified as format_error.
+    class UnknownChildShare(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 proportions:"):
+                request = json.loads(messages[1]["content"])
+                entries = [{"name": child["name"], "share": [0.5, 0.5, 0.5]} for child in request["children"]]
+                entries.append({"name": "invented_part", "share": [0.2, 0.2, 0.2]})
+                return {"choices": [{"message": {"content": json.dumps({"proportions": entries})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    unknown_result = _run(
+        tmp_path / "unknown_child",
+        UnknownChildShare(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS),
+    )
+    assert unknown_result.metadata["failed_step"] == "A1 proportions: root"
+    assert "unknown children" in unknown_result.metadata["error"]
+    assert unknown_result.metadata["assembly_repair"]["failure_kind"] == "format_error"
+    assert unknown_result.metadata["assembly_repair"]["stop_reason"] == "invalid"
+
+    # A genuine model refusal (_AssemblyRefusal) still reports refused / requirement_conflict.
+    refusal_result = _run(
+        tmp_path / "true_refusal",
+        Decisions(_REPLY_INTENT, {"refusal": "cannot"}, {"refusal": "still cannot"}),
+    )
+    assert refusal_result.metadata["failed_step"] == "A1 construction: root"
+    refusal_repair = refusal_result.metadata["assembly_repair"]
+    assert refusal_repair["failure_kind"] == "requirement_conflict"
+    assert refusal_repair["stop_reason"] == "refused"
+    refused_node = next(
+        node for node in refusal_repair["rounds"][0]["nodes"] if node["name"] == "A1 construction: root"
+    )
+    assert refused_node["outcome"] == "refused"
+
+
+# ─── FIX-28: requirement.id placeholder guard, composite roles & completeness ─
+
+
+def test_requirement_id_placeholder_rejected_before_intent_revision(tmp_path):
+    """FIX-28 (run-u8gz77p7): template requirement.id like 'id' is rejected before writing intent."""
+    from pydantic import ValidationError
+
+    from shapeforge.assembly_planning import _DECISIONS, _Intent, _Requirement
+
+    # Exact failing record from run-u8gz77p7 and related meta-placeholder ids.
+    for bad_id in ("id", "requirement_id", "req_id", "requirement", "placeholder", "name"):
+        with pytest.raises(ValidationError, match=r"id .* is a placeholder; use sequential ids like 'r1', 'r2'"):
+            _Requirement.model_validate({"id": bad_id, "target": "chair", "material": "wood"})
+
+    # Valid sequential ids continue to validate cleanly.
+    valid = _Intent.model_validate({
+        "object": "chair",
+        "requirements": [
+            {"id": "r1", "target": "chair", "source": "explicit", "material": "wood"},
+            {"id": "r2", "target": "backrest", "source": "explicit", "shape": "formed from 6 thin vertical sticks"},
+            {
+                "id": "r3",
+                "target": "backrest_stick",
+                "source": "explicit",
+                "count": 6,
+                "shape": "thin",
+                "constraint": "form the backrest",
+            },
+        ],
+    })
+    assert [req.id for req in valid.requirements] == ["r1", "r2", "r3"]
+
+    # Persistent placeholder id fails A1 intent without persisting an artifact and stays format_error.
+    bad_intent = {
+        "object": "chair",
+        "requirements": [{"id": "id", "target": "chair", "source": "explicit", "material": "wood"}],
+    }
+    failed = _run(tmp_path / "persistent_bad_id", Decisions(bad_intent, bad_intent))
+    assert failed.metadata["failed_step"] == "A1 intent: root"
+    assert "placeholder" in failed.metadata["error"]
+    assert failed.artifacts == {}
+    assert failed.metadata["assembly_repair"]["failure_kind"] == "format_error"
+    assert failed.metadata["assembly_repair"]["stop_reason"] == "invalid"
+
+    # Retry with corrected sequential id succeeds on the second attempt.
+    fixed_intent = {
+        "object": "stand",
+        "requirements": [{"id": "r1", "target": "plate", "source": "explicit", "color": _SENTINEL}],
+    }
+    bad_stand_intent = {
+        "object": "stand",
+        "requirements": [{"id": "id", "target": "plate", "source": "explicit", "color": _SENTINEL}],
+    }
+    recovered = _run(
+        tmp_path / "recovered_bad_id",
+        Decisions(
+            bad_stand_intent, fixed_intent, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+            {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9),
+        ),
+    )
+    assert "error" not in recovered.metadata, recovered.metadata.get("error")
+    saved_intent = recovered.get_artifact(f"{recovered.session_id}_a1_intent_root")
+    assert saved_intent["requirements"][0]["id"] == "r1"
+
+    assert '"r1", "r2"' in _DECISIONS["intent"].question
+
+
+def test_chair_backrest_composite_role_and_incomplete_construction_repair_flow(tmp_path):
+    """FIX-28 (run-u8gz77p7): lost backrest in intent and seatless chair construction are caught and repaired."""
+    from shapeforge.assembly_planning import _DECISIONS
+
+    prompt = "Деревянный стул со спинкой из 6 тонких палок"
+    lost_backrest_intent = {
+        "object": "chair",
+        "requirements": [
+            {"id": "r1", "target": "chair", "source": "explicit", "material": "wood"},
+            {"id": "r2", "target": "stick", "source": "explicit", "count": 6, "shape": "thin"},
+        ],
+    }
+    complete_intent = {
+        "object": "chair",
+        "requirements": [
+            {"id": "r1", "target": "chair", "source": "explicit", "material": "wood"},
+            {"id": "r2", "target": "backrest", "source": "explicit", "shape": "made of 6 thin vertical sticks"},
+            {
+                "id": "r3",
+                "target": "backrest_stick",
+                "source": "explicit",
+                "count": 6,
+                "shape": "thin",
+                "constraint": "form the backrest",
+            },
+        ],
+    }
+    incomplete_construction = {
+        "construction": "Four wooden legs joined by six thin horizontal cross struts.",
+    }
+    complete_construction = {
+        "construction": (
+            "A chair with a flat seat panel supported by four legs and an upright backrest "
+            "rising from the rear of the seat, formed by six thin vertical backrest sticks."
+        ),
+    }
+    chair_root = {
+        "children": [
+            {"name": "seat", "role": "horizontal seating panel", "kind": "part", "count": 1},
+            {"name": "leg", "role": "vertical support leg under the seat", "kind": "part", "count": 4},
+            {"name": "backrest", "role": "upright slatted backrest assembly", "kind": "group", "count": 1},
+        ],
+    }
+    backrest_group = {
+        "children": [
+            {"name": "stick", "role": "thin vertical backrest stick", "kind": "part", "count": 6},
+        ],
+    }
+    chair_size = {"size_m": [0.45, 0.45, 0.90]}
+    chair_links = {
+        "root": "seat",
+        "links": [
+            *[{"a": "seat", "b": f"leg_{i}"} for i in range(1, 5)],
+            *[{"a": f"backrest_stick_{i}", "b": "seat"} for i in range(1, 7)],
+        ],
+    }
+
+    check_construction_inputs: list[dict] = []
+    intent_repaired = False
+    construction_repaired = False
+
+    class ChairRepairModel(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            nonlocal intent_repaired, construction_repaired
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            self.calls.append((messages, response_format))
+            if system.startswith("A1 intent:"):
+                if "repair" in payload:
+                    intent_repaired = True
+                reply = complete_intent if intent_repaired else lost_backrest_intent
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            if system.startswith("A1 check_intent:"):
+                targets = {item["target"] for item in payload["intent"]["requirements"]}
+                if "backrest" not in targets:
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "finding": "Prompt asks for a backrest of 6 thin sticks, but intent dropped the backrest.",
+                        "passed": False,
+                        "violated": ["object", "r2"],
+                        "discrepancy": "Named composite part 'backrest' and belonging of the 6 sticks to it are lost.",
+                    })}}]}
+                return {"choices": [{"message": {"content": json.dumps({
+                    "finding": "Chair, backrest, and 6 thin backrest sticks are all preserved.",
+                    "passed": True,
+                    "violated": [],
+                })}}]}
+            if system.startswith("A1 construction:"):
+                if "repair" in payload:
+                    construction_repaired = True
+                reply = complete_construction if construction_repaired else incomplete_construction
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            if system.startswith("A1 check_construction:"):
+                check_construction_inputs.append(payload)
+                text = payload["construction"].casefold()
+                if "seat" not in text or "backrest" not in text:
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "finding": "Chair construction has only legs and struts, missing both seat and backrest.",
+                        "passed": False,
+                        "violated": ["construction", "r2", "r3"],
+                        "discrepancy": "A functional chair requires a seat and the requested 6-stick backrest.",
+                    })}}]}
+                return {"choices": [{"message": {"content": json.dumps({
+                    "finding": "Chair has a seat, four legs, and a 6-stick backrest.",
+                    "passed": True,
+                    "violated": [],
+                })}}]}
+            if system.startswith("A1 children:"):
+                reply = (
+                    backrest_group
+                    if payload["construction"] == "upright slatted backrest assembly"
+                    else chair_root
+                )
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            if system.startswith("A1 envelope:"):
+                return {"choices": [{"message": {"content": json.dumps(chair_size)}}]}
+            if system.startswith("A1 connections:"):
+                return {"choices": [{"message": {"content": json.dumps(chair_links)}}]}
+            if system.startswith("A1 binding:"):
+                return {"choices": [{"message": {"content": json.dumps(
+                    {"designs": ["seat", "leg", "backrest_stick"]},
+                )}}]}
+            if system.startswith("A1 details:"):
+                return {"choices": [{"message": {"content": json.dumps({"detail": []})}}]}
+            if system.startswith("A1 interface:"):
+                design = payload["design"]
+                size = design["size_m"]
+                area = min(0.01, round(size[0] * size[1], 6))
+                interfaces = []
+                for other in payload["neighbours"]:
+                    if design["id"] == "seat":
+                        normal = "-z" if other["id"] == "leg" else "+z"
+                    elif design["id"] == "leg":
+                        normal = "+z"
+                    else:
+                        normal = "-z"
+                    interfaces.append({"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": area})
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": interfaces})}}]}
+            if system.startswith("A1 contact:"):
+                if payload["b"]["design"] == "leg":
+                    reply = {"a": {"normal": "-z", "uv": [0.5, 0.5]}, "b": {"normal": "+z", "uv": [0.5, 0.5]}}
+                else:
+                    reply = {"a": {"normal": "-z", "uv": [0.5, 0.5]}, "b": {"normal": "+z", "uv": [0.5, 0.5]}}
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    orch = Orchestrator(llm_client=ChairRepairModel(), session_store=SessionStore(tmp_path / "sessions"))
+    result = asyncio.run(orch.run(
+        prompt, branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose", "stop_after": "plan"},
+    ))
+    assert "error" not in result.metadata, result.metadata.get("error")
+
+    repair = result.metadata["assembly_repair"]
+    assert repair["replans"] == 2
+    assert [r["route"]["source"] for r in repair["rounds"][:2]] == ["check_intent", "check_construction"]
+    assert repair["rounds"][0]["route"]["target"] == "intent"
+    assert repair["rounds"][1]["route"]["target"] == "construction"
+    assert intent_repaired and construction_repaired
+
+    # check_construction received the structural slice with backrest + 6-stick ownership and no wood finish.
+    assert check_construction_inputs
+    req_by_id = {item["id"]: item for item in check_construction_inputs[0]["intent"]["requirements"]}
+    assert req_by_id["r2"]["target"] == "backrest"
+    assert req_by_id["r3"] == {
+        "id": "r3",
+        "target": "backrest_stick",
+        "source": "explicit",
+        "count": 6,
+        "shape": "thin",
+        "constraint": "form the backrest",
+    }
+    assert "material" not in req_by_id["r1"]
+
+    # Accepted plan keeps seat, 4 legs, and 6 backrest sticks.
+    plan = _plan(result)
+    part_counts = {}
+    for inst in plan["instances"]:
+        part_counts[inst["part"]] = part_counts.get(inst["part"], 0) + 1
+    assert part_counts == {"seat": 1, "leg": 4, "backrest_stick": 6}
+
+    # Prompts explicitly cover composite-part preservation and functional completeness.
+    assert "composite part" in _DECISIONS["intent"].question
+    assert "composite part" in _DECISIONS["check_intent"].question
+    assert "functional completeness" in _DECISIONS["check_construction"].question
+
+
+def test_interface_input_precomputes_safe_face_areas_and_formats_tiny_faces_precisely():
+    """A1 interface receives face_areas_m2 rounded down so copying it verbatim always validates."""
+    from shapeforge.assembly_planning import _DECISIONS, _face_areas_m2, _id, _input, _validate
+    from shapeforge.types import ExecutionContext
+
+    # Non-terminating product: reported face area must be <= exact product.
+    areas = _face_areas_m2([0.123456, 0.234567, 0.08])
+    assert areas["+z"] == areas["-z"] <= 0.123456 * 0.234567
+    assert areas["+y"] == areas["-y"] <= 0.123456 * 0.08
+    assert areas["+x"] == areas["-x"] <= 0.234567 * 0.08
+
+    context = ExecutionContext(session_id="facearea", user_prompt="chair", branch=PipelineBranch.ASSEMBLY)
+    context.artifacts[_id("facearea", "intent")] = {"object": "chair", "requirements": []}
+    context.artifacts[_id("facearea", "inventory")] = {
+        "designs": [
+            {"id": "seat", "role": "horizontal seat", "count": 1, "group": ""},
+            {"id": "backrest", "role": "upright backrest", "count": 1, "group": ""},
+            {"id": "leg", "role": "vertical leg", "count": 4, "group": ""},
+        ],
+        "instances": [],
+        "groups": [{"id": "", "parent": "", "role": ""}],
+    }
+    context.artifacts[_id("facearea", "dimensions", "seat")] = {"size_m": [0.45, 0.312, 0.08]}
+
+    request = _input({"node": "interface", "scope_id": "seat"}, context)
+    assert request["face_areas_m2"] == {
+        "+x": 0.02496,
+        "-x": 0.02496,
+        "+y": 0.036,
+        "-y": 0.036,
+        "+z": 0.1404,
+        "-z": 0.1404,
+    }
+    # Copying face_areas_m2[normal] verbatim passes _validate without float overflow.
+    _validate("interface", {
+        "interfaces": [
+            {
+                "node": "leg", "kind": "fastening", "normal": "-z", "freedom": [],
+                "area_m2": request["face_areas_m2"]["-z"],
+            },
+            {
+                "node": "backrest", "kind": "fastening", "normal": "+y", "freedom": [],
+                "area_m2": request["face_areas_m2"]["+y"],
+            },
+        ],
+    }, request)
+
+    # Tiny face (2.88e-6 m²) reports non-zero limit rather than rounding to 0.0000 m².
+    tiny_request = {
+        "design": {"id": "pin", "size_m": [0.0024, 0.0012, 0.063]},
+        "neighbours": [{"id": "body", "role": "body"}],
+    }
+    with pytest.raises(ValueError, match=r"2\.88e-06 m² face"):
+        _validate("interface", {
+            "interfaces": [{"node": "body", "kind": "fastening", "normal": "+z", "freedom": [], "area_m2": 0.001}],
+        }, tiny_request)
+
+    # Interface repair for a missing neighbour enforces that neighbour locally before replanning.
+    repair_req = {**request, "repair": {"expected": {"neighbour": "backrest"}}}
+    with pytest.raises(ValueError, match="backrest"):
+        _validate("interface", {
+            "interfaces": [
+                {"node": "leg", "kind": "fastening", "normal": "-z", "freedom": [], "area_m2": 0.05},
+            ],
+        }, repair_req)
+
+    assert "face_areas_m2[normal]" in _DECISIONS["interface"].question
+
+
+def test_validation_retry_shifts_seed_and_avoids_full_rejected_parroting(tmp_path):
+    """Validation retries shift the LLM seed deterministically and avoid echoing full rejected payloads."""
+    from shapeforge.llm_clients import _SEED_OFFSET
+
+    interface_attempts: list[tuple[int, dict]] = []
+    proportions_attempts: list[tuple[int, dict]] = []
+
+    class RetrySpy(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            seed_offset = _SEED_OFFSET.get()
+            if system.startswith("A1 proportions:") and payload["group"]["id"] == "root":
+                proportions_attempts.append((seed_offset, payload))
+                if len(proportions_attempts) == 1:
+                    # First attempt: frame valid, plate has invalid share <= 0.
+                    return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                        {"name": "frame", "share": [0.5, 0.5, 0.8]},
+                        {"name": "plate", "share": [0.5, 0.5, -0.05]},
+                    ]})}}]}
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "frame", "share": [0.5, 0.5, 0.8]},
+                    {"name": "plate", "share": [0.5, 0.5, 0.2]},
+                ]})}}]}
+            if system.startswith("A1 interface:") and payload["design"]["id"] == "plate":
+                interface_attempts.append((seed_offset, payload))
+                assert "face_areas_m2" in payload
+                if len(interface_attempts) == 1:
+                    # Exceed the -z face area to trigger custom _validate retry.
+                    return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                        {"node": "frame_post", "kind": "free_contact", "normal": "-z", "area_m2": 9.9},
+                    ]})}}]}
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": "frame_post", "kind": "free_contact", "normal": "-z",
+                     "area_m2": payload["face_areas_m2"]["-z"]},
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = RetrySpy(
+        _REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+        {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]}, _contact(.1), _contact(.9),
+    )
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+
+    # Proportions Pydantic retry shifted seed (0 -> 1) and included ONLY the failing element, not frame.
+    assert [offset for offset, _ in proportions_attempts] == [0, 1]
+    prop_repair = proportions_attempts[1][1]["repair"]
+    assert prop_repair["rejected"] == {"proportions": [{"name": "plate", "share": [0.5, 0.5, -0.05]}]}
+
+    # Interface custom _validate retry shifted seed (0 -> 1) and omitted the full verbatim rejected payload.
+    assert [offset for offset, _ in interface_attempts] == [0, 1]
+    iface_repair = interface_attempts[1][1]["repair"]
+    assert "9.9 m²" in iface_repair["violation"]
+    assert "rejected" not in iface_repair

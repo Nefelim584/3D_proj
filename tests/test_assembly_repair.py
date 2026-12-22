@@ -313,6 +313,61 @@ def test_failure_kinds_stay_distinct() -> None:
     assert classify_failure(error="unfinished children:part_13: design limit 12") is FailureKind.BUDGET_EXHAUSTED
     assert classify_failure(error="unfinished children:part_49: instance limit 48") is FailureKind.BUDGET_EXHAUSTED
     assert classify_failure(source="graph_limit", error="too many nodes") is FailureKind.BUDGET_EXHAUSTED
+    assert (
+        classify_failure(
+            source="check_intent",
+            error="A1 check_intent reached the model's output token limit",
+            outcome="refused",
+        )
+        is FailureKind.BUDGET_EXHAUSTED
+    )
+    # FIX-27 (run-u8gz77p7): local validation retry exhaustion is a format error,
+    # never a model refusal / requirement conflict or an unplaceable layout.
+    assert (
+        classify_failure(
+            source="A1 proportions: root",
+            error=(
+                "invalid proportions:root: proportions.1: "
+                "Value error, a share is a fraction of the parent's extent, above 0 and at most 1"
+            ),
+        )
+        is FailureKind.FORMAT_ERROR
+    )
+    assert (
+        classify_failure(
+            source="A1 proportions: root",
+            error=(
+                "invalid proportions:root: proportions.1: "
+                "Value error, a share is a fraction of the parent's extent, above 0 and at most 1"
+            ),
+            outcome="refused",
+        )
+        is FailureKind.FORMAT_ERROR
+    )
+    assert (
+        classify_failure(
+            source="A1 proportions: root",
+            error="invalid proportions:root: proportions.1.share.0: Input should be less than or equal to 1",
+            outcome="refused",
+        )
+        is FailureKind.FORMAT_ERROR
+    )
+    assert (
+        classify_failure(
+            source="relations",
+            error="invalid relations:link_0: supported_by needs the minimum supported overlap fraction",
+            outcome="refused",
+        )
+        is FailureKind.FORMAT_ERROR
+    )
+    assert (
+        classify_failure(
+            source="A1 construction: root",
+            error="A1 construction refused: contradictory dimensions",
+            outcome="refused",
+        )
+        is FailureKind.REQUIREMENT_CONFLICT
+    )
     assert route_owner("graph_limit") == "children"
     assert route_owner("check_intent") == "intent"
     assert route_owner("check_construction") == "construction"

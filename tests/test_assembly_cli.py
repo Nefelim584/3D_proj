@@ -243,11 +243,16 @@ def test_assembly_cli_builds_llamacpp_client_with_bounded_options(
     assert captured["reset_context"] is True
     assert captured["completion_options"] == {
         "response_format": {"type": "json_object"},
-        "temperature": 0.0,
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 1.5,
+        "dry_multiplier": 0.8,
         "max_tokens": 15_000,
         "seed": 42,
         "cache_prompt": False,
-        "chat_template_kwargs": {"enable_thinking": False},
+        "chat_template_kwargs": {"enable_thinking": True},
     }
 
 

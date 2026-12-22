@@ -740,6 +740,7 @@ async def _run_generative(
             report["langfuse_trace_id"] = span.trace_id
             span.update(output={
                 "status": report["status"], "session_id": report["session_id"],
+                **({key: report[key] for key in ("failed_step", "error") if report.get(key)}),
                 "report": report["outputs"]["report"],
             })
             if report["status"] != "ok":
@@ -849,12 +850,19 @@ def cmd_rebuild(args: argparse.Namespace) -> int:
 
 ASSEMBLY_COMPLETION_OPTIONS: dict[str, Any] = {
     "response_format": {"type": "json_object"},
-    "temperature": 0.0,
+    # Thinking mode degrades into verbatim loops under greedy (temperature=0.0)
+    # decoding; fixed seed preserves reproducibility on the same llama.cpp build.
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 1.5,
+    "dry_multiplier": 0.8,
     "max_tokens": LOCAL_LLAMA_REPLY_TOKENS,
     "seed": 42,
     # Every call is independent: never reuse a previous prompt's KV cache.
     "cache_prompt": False,
-    "chat_template_kwargs": {"enable_thinking": False},
+    "chat_template_kwargs": {"enable_thinking": True},
 }
 # A full 15,000-token reply takes about 8 minutes at 31 tokens/s. The default
 # 120 s timeout covered the old 3,600-token cap only by a few seconds.
@@ -1147,6 +1155,7 @@ async def _run_assembly(
             span.update(output={
                 "status": report["status"],
                 "session_id": report["session_id"],
+                **({key: report[key] for key in ("failed_step", "error") if report.get(key)}),
                 **report["outputs"],
                 **({key: report[key]["status"] for key in ("assembly", "export", "conformance")}
                    if stage == "compose" else {}),

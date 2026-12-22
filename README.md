@@ -281,15 +281,14 @@ standard headboard in either mode. Describe a silhouette to ask for custom
 geometry. Invalid custom geometry does not fall back to the standard part.
 
 For local tracing, start the self-hosted Langfuse project with `make langfuse-up`
-(Docker Compose required), then run `make t3d-traced`. Open [the local UI](http://127.0.0.1:3000)
-using the initial login saved in `out/langfuse/.env`. The report stores `langfuse_trace_id`.
-Traces default to metadata, not prompts, model replies, or images. For local
-content debugging, restrict project access and configure 1–7 days of retention
-in Langfuse first. Then run, for example,
-`SHAPEFORGE_TRACE_CONTENT=1 SHAPEFORGE_TRACE_RETENTION_DAYS=7 make t3d-traced`.
-The retention variable attests to the server's policy; the CLI does not set or
-verify that policy. If the deployment cannot enforce retention, leave content
-tracing off. Plain `make t3d` does not load the tracing credentials.
+(Docker Compose required), then run `make a4-traced` or `make t3d-traced`. Open
+[the local UI](http://127.0.0.1:3000) using the initial login saved in `out/langfuse/.env`.
+The report stores `langfuse_trace_id`. Tracing is restricted to loopback endpoints
+(`localhost` / `127.0.0.1` / `::1`) and records full `input` and `output` (prompts,
+model messages, replies, schemas, and token usage) by default while redacting
+credentials. Set `SHAPEFORGE_TRACE_CONTENT=0` (for example,
+`SHAPEFORGE_TRACE_CONTENT=0 make a4-traced`) to restrict traces to allowlisted
+metadata only. Plain `make a4` and `make t3d` do not load the tracing credentials.
 
 ### Plan an object from parts (A1)
 

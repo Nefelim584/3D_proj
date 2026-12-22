@@ -23,6 +23,7 @@ from typing import Any
 
 from shapeforge.assembly import AssemblyPlan
 from shapeforge.assembly_agent import (
+    _AssemblyRefusal,
     _conflict_signature,
     _geometry_input,
     compose_assembly,
@@ -75,6 +76,7 @@ from shapeforge.generative import (
     GenerativePlanner,
     GenerativeRenderer,
     SceneLayout,
+    _ModelRefusal,
     detail_headboards,
     select_scene_materials,
 )
@@ -2149,6 +2151,8 @@ class Orchestrator:
                         "stop_reason": (
                             Stop.BUDGET.value
                             if failure_kind == FailureKind.BUDGET_EXHAUSTED.value
+                            else Stop.INVALID.value
+                            if failure_kind == FailureKind.FORMAT_ERROR.value
                             else (failed_outcome or "failed")
                         ),
                         "failure_kind": failure_kind,
@@ -2770,10 +2774,19 @@ class Orchestrator:
             if isinstance(e, BudgetExceeded):
                 context.metadata["budget_exceeded"] = e.detail()
                 step.outcome = Outcome.BLOCKED.value
-            elif step.agent == "generative" and isinstance(e, (GenerativeError, LLMError)):
+            elif (
+                step.agent == "generative"
+                and isinstance(e, GenerativeError)
+                and "output token limit" in str(e).casefold()
+            ):
+                logger.info("Step %s reached output token limit: %s", step.name, e)
+                step.outcome = Outcome.BLOCKED.value
+            elif step.agent == "generative" and isinstance(e, (_AssemblyRefusal, _ModelRefusal)):
                 logger.info("Step %s refused: %s", step.name, e)
                 # A model refusal is a verdict, not a crash: keep it distinct.
                 step.outcome = Outcome.REFUSED.value
+            elif step.agent == "generative" and isinstance(e, (GenerativeError, LLMError)):
+                logger.info("Step %s failed: %s", step.name, e)
             elif isinstance(e, asyncio.CancelledError):
                 step.outcome = Outcome.CANCELLED.value
             else:

@@ -7,6 +7,9 @@ import json
 import logging
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -19,6 +22,7 @@ logger = logging.getLogger(__name__)
 # call spends roughly half of it on the request and half on the reply.
 LOCAL_LLAMA_CONTEXT_TOKENS = 30_000
 LOCAL_LLAMA_REPLY_TOKENS = 15_000
+LOCAL_LLAMA_THINK_BUDGET_TOKENS = 1024
 
 # Completion envelopes stay far below this ceiling. Refuse anything larger while
 # it is still on the wire instead of buffering and parsing it.
@@ -27,6 +31,21 @@ _MAX_ERASE_BYTES = 4096
 _SLOT_ERASE_TIMEOUT_SECONDS = 5.0
 # Ask for an unencoded body so a compressed payload cannot expand past the cap.
 _IDENTITY_ENCODING = {"accept-encoding": "identity"}
+_SEED_MODULUS = 2**31 - 1
+_SEED_OFFSET: ContextVar[int] = ContextVar("_llm_seed_offset", default=0)
+
+
+@contextmanager
+def llm_seed_offset(offset: int) -> Iterator[None]:
+    """Deterministically shift the completion seed for retries within this async task."""
+    if offset <= 0:
+        yield
+        return
+    token = _SEED_OFFSET.set(_SEED_OFFSET.get() + offset)
+    try:
+        yield
+    finally:
+        _SEED_OFFSET.reset(token)
 
 
 class LLMError(RuntimeError):
@@ -140,6 +159,10 @@ class OpenAICompatibleClient(LLMClient):
             "model": self.model,
             "messages": messages,
         }
+        seed_offset = _SEED_OFFSET.get()
+        base_seed = payload.get("seed")
+        if seed_offset > 0 and type(base_seed) is int and base_seed >= 0:
+            payload["seed"] = (base_seed + seed_offset) % _SEED_MODULUS
         if response_format is not None:
             # Per-call grammar; other calls keep the configured JSON mode.
             payload["response_format"] = response_format

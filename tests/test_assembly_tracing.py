@@ -22,9 +22,10 @@ from tests.planning_replies import planning_reply
 
 
 class FakeSpan:
-    def __init__(self, name: str, inputs: Any, client: Any) -> None:
+    def __init__(self, name: str, inputs: Any, client: Any, **kwargs: Any) -> None:
         self.name = name
         self.inputs = inputs
+        self.kwargs = kwargs
         self.output: Any = None
         self.details: dict[str, Any] = {}
         self.client = client
@@ -45,7 +46,7 @@ class FakeClient:
         self.sdk_exceptions: list[Any] = []
 
     def start_as_current_observation(self, name: str, input: Any, **kwargs: Any):
-        span = FakeSpan(name, input, self)
+        span = FakeSpan(name, input, self, **kwargs)
         self.spans.append(span)
         return _Context(span)
 
@@ -165,7 +166,7 @@ def test_planner_span_contains_result_and_attempt_evidence(fake_tracing: FakeCli
 def test_every_a1_decision_keeps_its_own_label() -> None:
     """A new A1 node must not collapse into a generic pipeline label in the report."""
     for name in ("A1 proportions", "A1 interface", "A1 relations", "A1 dimensions", "A1 contact",
-                 "A1 shape_class", "A1 shape_method"):
+                 "A1 shape_class", "A1 shape_method", "A1 detail_method"):
         assert tracing._label(name) == name
         # The scoped form is what the span actually carries: "A1 dimensions: base".
         assert tracing._label(f"{name}: base") == name
@@ -281,18 +282,40 @@ def test_visual_review_traces_preview_and_bounded_return_to_planner(
         assert model.calls.count("geometry:base") == 1
 
 
-@pytest.mark.parametrize(("retention", "raw"), [("", False), ("30", False), ("7", True)])
-def test_local_opt_in_preserves_content_but_never_credentials(monkeypatch, retention, raw):
+@pytest.mark.parametrize(
+    ("content_flag", "retention", "raw"),
+    [
+        (None, None, True),
+        ("1", "", True),
+        ("1", "7", True),
+        ("0", None, False),
+        ("false", "7", False),
+        ("off", None, False),
+        ("1", "30", False),
+        ("bogus", None, False),
+    ],
+)
+def test_local_loopback_traces_content_by_default_with_opt_out_and_redaction(
+    monkeypatch: pytest.MonkeyPatch, content_flag: str | None, retention: str | None, raw: bool,
+) -> None:
     client = FakeClient()
     monkeypatch.setitem(sys.modules, "langfuse", SimpleNamespace(Langfuse=lambda **_kwargs: client))
     monkeypatch.setattr(tracing, "getproxies", dict)
     monkeypatch.setenv("LANGFUSE_BASE_URL", "http://127.0.0.1:3000")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test-sensitive")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test-sensitive")
-    monkeypatch.setenv("SHAPEFORGE_TRACE_CONTENT", "1")
-    monkeypatch.setenv("SHAPEFORGE_TRACE_RETENTION_DAYS", retention)
+    if content_flag is None:
+        monkeypatch.delenv("SHAPEFORGE_TRACE_CONTENT", raising=False)
+    else:
+        monkeypatch.setenv("SHAPEFORGE_TRACE_CONTENT", content_flag)
+    if retention is None:
+        monkeypatch.delenv("SHAPEFORGE_TRACE_RETENTION_DAYS", raising=False)
+    else:
+        monkeypatch.setenv("SHAPEFORGE_TRACE_RETENTION_DAYS", retention)
     with pytest.raises(RuntimeError, match="private exception"):
         with tracing.trace_pipeline("private prompt", secrets=("explicit-secret",)) as span:
+            assert span is not None
+            assert span.include_content is raw
             span.update(
                 output={"status": "failed", "render": "/tmp/private/assembly_render.png",
                         "layout_preview": "data:image/png;base64,cGl4ZWxz",
@@ -305,6 +328,7 @@ def test_local_opt_in_preserves_content_but_never_credentials(monkeypatch, reten
         assert stored.inputs == {"prompt": "private prompt"}
         assert stored.output["layout_preview"] == "data:image/png;base64,cGl4ZWxz"
         assert stored.output["Authorization"] == "[REDACTED]"
+        assert "[REDACTED]" in stored.output["diagnostic"]
     else:
         assert stored.inputs == {}
         assert stored.output == {"status": "failed", "render": "assembly_render.png"}
@@ -314,3 +338,71 @@ def test_local_opt_in_preserves_content_but_never_credentials(monkeypatch, reten
     snapshot = json.dumps(stored.details)
     for secret in ("explicit-secret", "header-token", "sk-test-sensitive", "login:pw", "private exception"):
         assert secret not in snapshot
+
+
+def test_trace_pipeline_still_blocks_non_loopback_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[Any] = []
+    monkeypatch.setitem(sys.modules, "langfuse", SimpleNamespace(Langfuse=lambda **kwargs: created.append(kwargs)))
+    monkeypatch.setattr(tracing, "getproxies", dict)
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "https://cloud.langfuse.com")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
+    monkeypatch.delenv("SHAPEFORGE_TRACE_CONTENT", raising=False)
+    with tracing.trace_pipeline("chair") as span:
+        assert span is None
+    assert created == []
+
+
+def test_default_loopback_trace_records_scoped_steps_and_full_model_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = FakeClient()
+    monkeypatch.setitem(sys.modules, "langfuse", SimpleNamespace(Langfuse=lambda **_kwargs: client))
+    monkeypatch.setattr(tracing, "getproxies", dict)
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "http://127.0.0.1:3000")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-local")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-local")
+    monkeypatch.delenv("SHAPEFORGE_TRACE_CONTENT", raising=False)
+    monkeypatch.delenv("SHAPEFORGE_TRACE_RETENTION_DAYS", raising=False)
+
+    class EchoClient(LLMClient):
+        model = "qwen3.5-4b-local"
+
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            return {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "Check shares against parent extent.",
+                        "content": '{"proportions": [{"name": "leg", "share": [0.1, 0.1, 0.5]}]}',
+                    },
+                }],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165},
+            }
+
+    messages = [
+        {"role": "system", "content": "A1 proportions: return shares."},
+        {"role": "user", "content": '{"group": {"id": "root"}}'},
+    ]
+    schema = {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}
+
+    with tracing.trace_pipeline("wooden chair") as root:
+        assert root is not None
+        with tracing.observation("A1 proportions: root", {"node": "proportions", "scope_id": "root"}) as step:
+            assert step is not None
+            asyncio.run(tracing.trace_completion(EchoClient(), "A1 proportions", messages, response_format=schema))
+            step.update(output={"result": {"proportions": []}, "trace": {"validation_errors": ["bad share"]}})
+
+    assert [s.name for s in client.spans] == ["Text → 3D", "A1 proportions: root", "A1 proportions"]
+    step_span = client.spans[1]
+    assert step_span.inputs == {"node": "proportions", "scope_id": "root"}
+    assert step_span.output["trace"]["validation_errors"] == ["bad share"]
+    gen_span = client.spans[2]
+    assert gen_span.kwargs["as_type"] == "generation"
+    assert gen_span.kwargs["model"] == "qwen3.5-4b-local"
+    assert gen_span.inputs == messages
+    assert gen_span.details["metadata"] == {"response_format": schema}
+    assert gen_span.output["choices"][0]["message"]["reasoning_content"] == "Check shares against parent extent."
+    assert gen_span.output["choices"][0]["message"]["content"].startswith('{"proportions"')
+    assert gen_span.details["usage_details"] == {
+        "prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165,
+    }

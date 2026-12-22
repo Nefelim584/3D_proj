@@ -345,3 +345,68 @@
 - [x] Добавить регрессионные тесты по отказу `c2e39001` (`the contact normal +z is not one of the faces its interface with part_1 allows (-x)`): передача `allowed_normals` в `_input("contact")`, сужение `enum` в `response_format`, отсев неверной нормали в `_validate("contact")` и проверка живым прогоном `make a4` на запросах «Деревянный комод с 3 ящиками» и «Деревянный комод с 3 щиками».
 
 **Приёмка:** `A1 contact` не перерешает выбор грани вслепую — получает `allowed_normals` из `A1 interface`, ограничен ими в JSON-схеме и `_validate("contact")`, а отказ `the contact normal ... is not one of the faces its interface ... allows` с повтором репланов на `compile_plan()` больше не возникает.
+
+### FIX-23. Вынести сверку перед вердиктом в GBNF-схеме критиков и убрать отделку из входа `A1 check_construction`
+
+**Зависит от:** FIX-02, FIX-04, FIX-14, FIX-16, FIX-21. Точки входа: `assembly_planning.py`, связанные тесты.
+
+- [x] Перестроить `_Verdict` и JSON-схему критиков (`check_intent`, `check_construction`, `check_children`) в `_critic()` по принципу «сначала краткая сверка, затем булев вердикт»: добавить первым полем `finding` (`default=None, exclude=True`, чтобы сохранить совместимость существующих моков и формата `planning.checks`) и расширить символьный лимит текстовых полей свыше `600` (например, до `1200` символов для `discrepancy` и достаточного запаса для `finding`, чтобы GBNF-грамматика `maxLength` не обрывала текст на полуслове). В `response_format` критика формировать `anyOf` из двух веток с общим обязательным первым полем `finding`: ветка `"passed": true` с пустым `"violated": []` без `discrepancy` и ветка `"passed": false` с непустым `"violated"` (`enum` из допустимых `known` ID) и обязательным `discrepancy` (обёрнутые в `with_refusal`).
+- [x] Сузить вход `_input("check_construction")` до функционально-структурного среза `intent` (не меняя `_input("construction")`): передавать `object`, `forbidden` и проекцию `requirements` с сохранением `id`, `target`, `source` и только структурных полей (`count`, `shape`, `constraint`), исключая поля отделки и последующих стадий (`color`, `material`, `pattern`, `relief`, `fabric`, `dimensions`). Уточнить вопрос `A1 check_construction` (цвета, материалы, текстуры и численные габариты относятся к последующим стадиям и не являются нарушением в `construction`) и разрешить `"construction"` в `known` для `_validate("check_construction")`, чтобы критик мог отклонить функционально несостоятельную конструкцию даже при пустом `requirements`.
+- [x] Убрать корпусный штамп `"primary structure/housing"` из вопроса `A1 construction`, заменив его на предметно-нейтральную формулировку (основное несущее тело либо каркас/корпус только там, где объект является контейнером/оболочкой, и функциональные рабочие части), чтобы локальная модель не вставляла `"primary housing"` в описание цельных предметов и ручного инструмента.
+- [x] Добавить регрессионные тесты по отказу `run-ia2r9vu5` (`eac24cae`, запрос «Молоток с красной деревянной ручкой и синим бойком»): структура `response_format` критика (`finding` перед `passed`, ветвление `true`/`false`, `enum` допустимых ID в `violated`, лимит `discrepancy` > `600`), фильтрация отделки из `_input("check_construction")` с сохранением `id`/`target`, допуск `"construction"` в `_validate("check_construction")` и проверка живым прогоном `make a4` на запросе «Молоток с красной деревянной ручкой и синим бойком».
+
+**Приёмка:** критики A1 при отключённом `<think>` сначала фиксируют краткую сверку `finding` и только затем выбирают `passed`, строки вердикта не обрезаются на `600` символах, `A1 check_construction` оценивает только функциональную конструкцию и состав ролей без ложных отказов по цвету/материалу, а `A1 construction` не навязывает `"primary housing"` некорпусным объектам.
+
+### FIX-24. Дискриминировать JSON-схему `A1 relations` по `kind` и синхронизировать требования `overlap`/`plane`
+
+**Зависит от:** FIX-04, FIX-07, FIX-22. Точки входа: `assembly_planning.py`, связанные тесты.
+
+- [x] Специализировать `_decision_schema("relations", request)` в `assembly_planning.py`: заменить плоскую схему `_Relations.model_json_schema()` на дискриминированный `anyOf` по 4 группам `kind` с сужением `a` и `b` до `enum` двух инстансов из `request["joint"]` (обёрнуто в `with_refusal`): `supported_by` требует число `"overlap"` в `(0, 1]` (без `null`, `gap_m` опционально), `mirrored_about` требует `"plane"` (`+x/-x/+y/-y/+z/-z`, без `null`), `above`/`behind` допускают опциональный `gap_m`, а `inside`/`aligned_with`/`parallel`/`perpendicular` содержат только `kind`, `a`, `b`.
+- [x] Синхронизировать валидатор `_Relation._witnessed()`: сохранить в ошибке `supported_by` фразу `"needs the minimum supported overlap"` и явно указать поле `"overlap"` и диапазон `(0, 1]`, а также добавить симметричную раннюю проверку обязательного `plane` для `mirrored_about`, чтобы некорректное зеркальное отношение не доходило до блок-аута.
+- [x] Уточнить промпт `_DECISIONS["relations"]`: явно указать, что `supported_by(a, b)` требует `"overlap"` в `(0, 1]` (минимальная доля опорного пятна `a` на `b`), сохранив закреплённую формулировку направления `a`/`b`.
+- [x] Добавить регрессионные тесты по отказу `run-we7cil9v` (`4f66cdc1`, `invalid relations:link_0: supported_by needs the minimum supported overlap fraction`): структура 4-ветвевого `response_format` для `A1 relations`, сужение `a`/`b` до инстансов стыка, валидация `supported_by` (`overlap`) и `mirrored_about` (`plane`), и проверка живым прогоном `make a4` на запросе «Молоток с красной деревянной ручкой и синим бойком».
+
+**Приёмка:** при выборе `supported_by` или `mirrored_about` GBNF-грамматика `A1 relations` гарантирует присутствие валидного `"overlap"` или `"plane"`, а `a`/`b` ограничены инстансами стыка; отказ `supported_by needs the minimum supported overlap fraction` в `A1 relations` больше не воспроизводится.
+
+### FIX-25. Сэмплинг thinking-режима, потолок рассуждений `LLAMA_ARG_THINK_BUDGET` и классификация `output token limit`
+
+**Зависит от:** FIX-14, FIX-23. Точки входа: `llm_clients.py`, `cli.py`, `scripts/t3d.py`, `assembly_repair.py`, `orchestrator.py`, связанные тесты.
+
+- [x] Заменить жадное декодирование (`temperature: 0.0`) в `ASSEMBLY_COMPLETION_OPTIONS` (`cli.py`) на параметры сэмплинга для thinking-режима `Qwen3.5` с сохранением `seed: 42`: `temperature: 0.6`, `top_p: 0.95`, `top_k: 20`, `min_p: 0.0`, `presence_penalty: 1.5`, `dry_multiplier: 0.8`, `chat_template_kwargs: {"enable_thinking": True}`, чтобы исключить детерминированные бесконечные циклы внутри `<think>`.
+- [x] Зафиксировать константу `LOCAL_LLAMA_THINK_BUDGET_TOKENS = 1024` в `llm_clients.py` и передавать `LLAMA_ARG_THINK_BUDGET` из `scripts/t3d.py` при запуске локального `llama-server` для сборочных режимов (`a1`–`a4`), с валидируемым переопределением через `LLAMA_ARG_THINK_BUDGET` / `THINK_BUDGET`, чтобы сервер принудительно закрывал `</think>` и переходил к GBNF-JSON вместо исчерпания `max_tokens` и выхода за бюджет `seconds: 1800`.
+- [x] Отделить обрыв по `finish_reason == "length"` (`output token limit`) от отказа модели и конфликта требований: в `classify_failure()` (`assembly_repair.py`) классифицировать `"output token limit"` как `FailureKind.BUDGET_EXHAUSTED`, а в `orchestrator.py` выставлять шагу `Outcome.BLOCKED` вместо `Outcome.REFUSED` (давая `stop_reason: "budget"` вместо `"refused"`/`"requirement_conflict"`).
+- [x] Обновить и добавить регрессионные тесты по отказу `run-xq_q2tk6` (`33a14d1c`, `A1 check_intent reached the model's output token limit`): состав `ASSEMBLY_COMPLETION_OPTIONS`, передача и валидация `LLAMA_ARG_THINK_BUDGET` в `scripts/t3d.py`, классификация `output token limit` в `classify_failure()` и оркестраторе, и проверить живым прогоном `make a4-traced` на запросе «Молоток с красной деревянной ручкой и синим бойком».
+
+**Приёмка:** при включённом `enable_thinking: True` сэмплер с `presence_penalty`/`dry_multiplier` и потолок `LLAMA_ARG_THINK_BUDGET=1024` предотвращают бесконечные циклы в `<think>` и удерживают вызовы в рамках бюджета, `A1 check_intent` не обрывается на 15 000 токенах, а при исчерпании `max_tokens` отчёт фиксирует `outcome: "blocked"`, `stop_reason: "budget"`, `failure_kind: "budget_exhausted"`.
+
+### FIX-26. Включить полный трейсинг `input`/`output` в `make a4-traced` без дополнительных флагов
+
+**Зависит от:** FIX-00. Точки входа: `Makefile`, `scripts/langfuse.sh`, `src/shapeforge/tracing.py`, `README.md`, `tests/test_assembly_tracing.py`.
+
+- [x] Настроить `make a4-traced` (и генерацию `out/langfuse/client.env` в `scripts/langfuse.sh` / экспорт в `Makefile` и логику `_content_enabled()` в `src/shapeforge/tracing.py`) так, чтобы запуск `make a4-traced` без дополнительных переменных окружения по умолчанию писал полные `input` и `output` в локальный loopback Langfuse вместо пустых `{}`.
+- [x] Сохранить обязательную защиту от утечек: оставить запрет на не-loopback `LANGFUSE_BASE_URL`, обязательную редакцию секретов/ключей/токенов через `redact_content()` и `mask`, а также возможность явно отключить запись контента (`SHAPEFORGE_TRACE_CONTENT=0`).
+- [x] Проверить и при необходимости дополнить поля наблюдений в `observation()` и `trace_completion()` (`src/shapeforge/tracing.py`), чтобы в локальном Langfuse для каждого шага A1–A4 и вызова модели были видны: точное имя шага со scope (`A1 proportions: root` и др.), фактические `messages` (`input`), полный ответ модели включая контент/рассуждения (`output`), модель, ошибки валидации и `usage_details`.
+- [x] Обновить тесты (`tests/test_assembly_tracing.py`) и документацию (`README.md`) под новое поведение по умолчанию и подтвердить живым прогоном `make a4-traced` (без лишних флагов), что `input`/`output` заполнены в локальном Langfuse, а секреты отредактированы.
+
+**Приёмка:** обычный запуск `make a4-traced` без дополнительных env-флагов записывает в локальный Langfuse полные `input` и `output` каждого вызова модели и шага пайплайна (без пустых `{}`), секреты и ключи по-прежнему заменяются на `[REDACTED]`, а `make a4` остаётся без Langfuse.
+
+### FIX-27. Ограничить доли в GBNF-схеме `A1 proportions` и отделить ошибки валидации от `refused`/`requirement_conflict`
+
+**Зависит от:** FIX-05, FIX-14, FIX-22, FIX-24, FIX-25. Точки входа: `assembly_planning.py`, `assembly_repair.py`, `orchestrator.py`, связанные тесты.
+
+- [x] Специализировать `_decision_schema("proportions", request)` в `assembly_planning.py` (и/или поля `_Proportion`): задать для каждого элемента `share` явные JSON Schema-границы `exclusiveMinimum: 0.0`, `maximum: 1.0`, а поле `name` сузить до `enum` не-fixed детей из `request["children"]`, чтобы GBNF-декодер не мог генерировать доли `<= 0` или `> 1` и посторонние имена.
+- [x] Отделить локальное исчерпание ретраев валидации (`invalid <node>:<scope>: ...`) от настоящего отказа модели (`_AssemblyRefusal`) в `orchestrator.py` и `classify_failure()` (`assembly_repair.py`): не выставлять `Outcome.REFUSED` / `FailureKind.REQUIREMENT_CONFLICT` для ошибок формата/валидации (`Value error`, `invalid proportions` и аналогов).
+- [x] Добавить регрессионные тесты по отказу `run-u8gz77p7` (`7e730530`, `invalid proportions:root: proportions.1: Value error, a share is a fraction of the parent's extent, above 0 and at most 1`): схема `_decision_schema("proportions", request)` с `exclusiveMinimum`/`maximum` и `enum` имён детей, а также классификация ошибки валидации как `format_error` (не `refused`/`requirement_conflict`).
+
+**Приёмка:** GBNF-схема `A1 proportions` структурно запрещает доли вне `(0, 1]` и неизвестные имена детей, а ошибки валидации ответа модели классифицируются как `format_error`, а не `refused`/`requirement_conflict`.
+
+### FIX-28. Усилить `A1 intent`, `A1 check_intent` и `A1 check_construction` против потери составных ролей и заглушек в `requirement.id`
+
+**Зависит от:** FIX-01, FIX-02, FIX-04, FIX-16, FIX-21, FIX-23, FIX-26. Точки входа: `assembly_planning.py`, связанные тесты.
+
+- [x] Расширить проверку заглушек в `_Requirement` (`assembly_planning.py`) на поле `id`, чтобы шаблонный идентификатор `"id"` (как в `run-u8gz77p7`: `{"id": "id", "target": "chair", "material": "wood"}`) отклонялся до записи ревизии, а в промпте `A1 intent` явно требовать идентификаторы вида `r1`, `r2`, ...
+- [x] Уточнить промпты `A1 intent` и `A1 check_intent`: при описании составной части с повторяющимися элементами (например, «спинка из 6 тонких палок») сохранять саму часть (спинку) и принадлежность счётных элементов к ней, а в `check_intent` считать нарушением потерю названной части объекта или её принадлежности.
+- [x] Уточнить промпт `A1 check_construction`: проверять функциональную полноту базовой конструкции объекта (например, стул должен иметь сиденье и все явно запрошенные части вроде спинки), не одобряя конструкцию, сведённую только к набору ножек и распорок.
+- [x] Добавить регрессионные тесты по случаю `run-u8gz77p7` («Деревянный стул со спинкой из 6 тонких палок»): отсев `"id": "id"` в `_Requirement`, выявление потерянной спинки в `check_intent` и неполной конструкции без сиденья/спинки в `check_construction`, и проверить живым прогоном `make a4-traced`.
+
+**Приёмка:** в `A1 intent` заглушка `"id": "id"` отклоняется, для «Деревянный стул со спинкой из 6 тонких палок» сохраняются стул, спинка и 6 тонких палок спинки, а `A1 construction`/`A1 check_construction` формируют и проверяют функционально состоятельный стул с сиденьем, ножками и спинкой.

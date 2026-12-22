@@ -34,6 +34,10 @@ a3:
 a3-traced:
 	@exec uv run --locked --python 3.12 --extra tracing --env-file out/langfuse/client.env python scripts/t3d.py a3
 
+# Local loopback tracing targets record full redacted input/output by default.
+# Override with SHAPEFORGE_TRACE_CONTENT=0 for metadata-only traces.
+t3d-traced a1-traced a2-traced a3-traced a4-traced: export SHAPEFORGE_TRACE_CONTENT := $(or $(value SHAPEFORGE_TRACE_CONTENT),1)
+
 # Literal values only: make never pastes these into a shell recipe, so quotes,
 # spaces and `$(...)` reach the launcher unchanged and cannot run a command.
 a4: export T3D_BRIEF := $(value BRIEF)

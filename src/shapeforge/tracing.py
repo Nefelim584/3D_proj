@@ -1,4 +1,4 @@
-"""Local Langfuse tracing with allowlisted metadata and explicit content opt-in."""
+"""Local Langfuse tracing with full loopback content by default and mandatory redaction."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ _FIXED_LABELS = frozenset({
     "Assembly Visual Layout Review", "Assembly composition export", "Assembly geometry export",
     "Assembly materials export", "Geometry Detail", "A4 Layout Intent",
     "A1 intent", "A1 construction", "A1 children", "A1 envelope", "A1 dimensions", "A1 connections",
-    "A1 contact", "A1 binding", "A1 details", "A1 soft", "A1 inventory",
+    "A1 contact", "A1 binding", "A1 details", "A1 detail_method", "A1 soft", "A1 inventory",
     "A1 proportions", "A1 interface", "A1 relations", "A1 shape_class", "A1 shape_method",
     "A1 check_intent", "A1 check_construction", "A1 check_children",
     "A4 Visual Layout Review", "A4 Composition",
@@ -171,13 +171,26 @@ class Observation:
             self._backend.update(**safe)
 
 
+_TRUTHY_FLAGS = frozenset({"1", "true", "yes", "on"})
+_FALSY_FLAGS = frozenset({"0", "false", "no", "off"})
+
+
 def _content_enabled() -> bool:
-    if os.getenv("SHAPEFORGE_TRACE_CONTENT") != "1":
-        return False
-    # Deployment attestation: the SDK does not configure or verify server retention.
-    days = os.getenv("SHAPEFORGE_TRACE_RETENTION_DAYS", "")
-    if days not in {"1", "2", "3", "4", "5", "6", "7"}:
-        logger.warning("Raw traces disabled: configure restricted project access and attest retention of 1–7 days")
+    """Enable redacted input/output content by default on loopback Langfuse.
+
+    Set ``SHAPEFORGE_TRACE_CONTENT=0`` to restrict traces to allowlisted metadata.
+    If ``SHAPEFORGE_TRACE_RETENTION_DAYS`` is explicitly supplied, keep enforcing 1–7 days.
+    """
+    raw = os.getenv("SHAPEFORGE_TRACE_CONTENT")
+    if raw is not None and (flag := raw.strip().lower()):
+        if flag in _FALSY_FLAGS:
+            return False
+        if flag not in _TRUTHY_FLAGS:
+            logger.warning("Raw traces disabled: SHAPEFORGE_TRACE_CONTENT must be 1 or 0 (got %r)", raw)
+            return False
+    days = os.getenv("SHAPEFORGE_TRACE_RETENTION_DAYS", "").strip()
+    if days and days not in {"1", "2", "3", "4", "5", "6", "7"}:
+        logger.warning("Raw traces disabled: SHAPEFORGE_TRACE_RETENTION_DAYS must be 1–7")
         return False
     return True
 
@@ -264,6 +277,8 @@ async def trace_completion(
     *, response_format: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     with observation(name, messages, model=getattr(client, "model", None), generation=True) as span:
+        if span is not None and span.include_content and response_format is not None:
+            span.update(metadata={"response_format": response_format})
         if response_format is None:
             response = await client.chat_with_functions(messages, [], None)
         else:
@@ -273,7 +288,7 @@ async def trace_completion(
         if span is not None:
             usage = response.get("usage", {}) if isinstance(response, dict) else {}
             counts = (
-                {key: value for key, value in usage.items() if isinstance(value, int)}
+                {key: value for key, value in usage.items() if type(value) is int and value >= 0}
                 if isinstance(usage, dict) else {}
             )
             span.update(output=response, usage_details=counts or None)

@@ -23,7 +23,11 @@ from shapeforge.assembly_brief import build_design_brief, read_project
 from shapeforge.assembly_inputs import read_requirements
 from shapeforge.assembly_limits import MAX_PROMPT_BYTES
 from shapeforge.assembly_quality import bind_roles
-from shapeforge.llm_clients import LOCAL_LLAMA_CONTEXT_TOKENS
+from shapeforge.llm_clients import (
+    LOCAL_LLAMA_CONTEXT_TOKENS,
+    LOCAL_LLAMA_REPLY_TOKENS,
+    LOCAL_LLAMA_THINK_BUDGET_TOKENS,
+)
 from shapeforge.wire_json import decode_json_object, read_json_object
 
 ASSEMBLY_COMMANDS = {
@@ -384,6 +388,22 @@ def print_output(mode: str, output: Path) -> None:
     print(f"Директория рендера: {Path(report['outputs']['render']).resolve().parent}")
 
 
+def _think_budget(raw: str | None) -> str:
+    if raw is None or not raw.strip():
+        return str(LOCAL_LLAMA_THINK_BUDGET_TOKENS)
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise SystemExit(
+            f"LLAMA_ARG_THINK_BUDGET должен быть целым числом (-1 или 0..{LOCAL_LLAMA_REPLY_TOKENS})."
+        ) from None
+    if value < -1 or value > LOCAL_LLAMA_REPLY_TOKENS:
+        raise SystemExit(
+            f"LLAMA_ARG_THINK_BUDGET вне диапазона (-1 или 0..{LOCAL_LLAMA_REPLY_TOKENS}): {value}."
+        )
+    return str(value)
+
+
 def seed_value(value: str) -> int:
     try:
         seed = int(value)
@@ -523,6 +543,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         pass
     mode, options = parse_launcher_args(sys.argv[1:] if argv is None else argv)
+    think_budget = (
+        _think_budget(os.environ.get("LLAMA_ARG_THINK_BUDGET") or os.environ.get("THINK_BUDGET"))
+        if mode in ASSEMBLY_COMMANDS
+        else None
+    )
     requirements = None
     project = None
     if mode == "a4":
@@ -577,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
         api_key = secrets.token_urlsafe(32)
         env["LLAMA_API_KEY"] = api_key
         env["LLAMA_ARG_CACHE_RAM"] = "0"
+        assert think_budget is not None
+        env["LLAMA_ARG_THINK_BUDGET"] = think_budget
     with log.open("wb") as stream:
         try:
             server = subprocess.Popen(

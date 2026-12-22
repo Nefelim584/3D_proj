@@ -137,3 +137,7 @@ def test_truncated_assembly_is_not_used_to_dispatch_parts(monkeypatch, tmp_path)
     assert result.metadata["failed_step"] == "A1 intent: root"
     assert "output token limit" in result.metadata["error"]
     assert len(model.requests) == 1 and not result.artifacts
+    repair = result.metadata["assembly_repair"]
+    assert repair["rounds"][0]["nodes"][0]["outcome"] == "blocked"
+    assert repair["stop_reason"] == "budget"
+    assert repair["failure_kind"] == "budget_exhausted"

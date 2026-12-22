@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .assembly import (
+    _ID_PATTERN,
     MAX_INSTANCES,
     MAX_JOINTS,
     MAX_PARTS,
@@ -65,6 +68,9 @@ _PLACEHOLDER_VALUES = frozenset({
     "design id",
     "instance",
     "id",
+    "requirement",
+    "requirement id",
+    "req id",
     "name",
     "part or whole",
     "whole",
@@ -163,7 +169,7 @@ class _Reply(BaseModel):
 
 
 class _Requirement(_Reply):
-    id: Identifier
+    id: Identifier = Field(description="Sequential requirement id such as 'r1', 'r2'; never a placeholder like 'id'.")
     target: Name
     #: ``explicit`` is the user's own words; ``inferred`` follows from the role and
     #: may never override it. The engine never promotes an inference to explicit.
@@ -199,6 +205,8 @@ class _Requirement(_Reply):
 
     @model_validator(mode="after")
     def _has_fact(self) -> _Requirement:
+        if _is_placeholder(self.id):
+            raise ValueError(f"id {self.id!r} is a placeholder; use sequential ids like 'r1', 'r2'")
         if _is_placeholder(self.target):
             raise ValueError(f"target {self.target!r} is a placeholder; name a concrete object or component")
         if not self.model_dump(exclude_none=True, exclude={"target", "id", "source"}):
@@ -286,17 +294,14 @@ class _Size(_Reply):
     size_m: Size3
 
 
+_ShareFraction = Annotated[float, Field(strict=True, gt=0.0, le=1.0, allow_inf_nan=False)]
+
+
 class _Proportion(_Reply):
     """One direct child's share of its parent's extent — a fraction, never metres."""
 
     name: Identifier
-    share: tuple[float, float, float]
-
-    @model_validator(mode="after")
-    def _fractions(self) -> _Proportion:
-        if not all(0.0 < value <= 1.0 for value in self.share):
-            raise ValueError("a share is a fraction of the parent's extent, above 0 and at most 1")
-        return self
+    share: tuple[_ShareFraction, _ShareFraction, _ShareFraction]
 
 
 class _Proportions(_Reply):
@@ -354,7 +359,11 @@ class _Relation(_Reply):
             # Only bearing needs a witness share. ``above`` is an order along Z and
             # ``inside`` is containment: demanding an overlap for them would reject
             # a truthful answer the engine can check without one.
-            raise ValueError(f"{self.kind} needs the minimum supported overlap fraction")
+            raise ValueError(
+                f'{self.kind} needs the minimum supported overlap fraction as "overlap" in (0, 1]'
+            )
+        if self.required and self.kind == "mirrored_about" and self.plane is None:
+            raise ValueError('mirrored_about needs a reflection plane as "plane" (+x/-x/+y/-y/+z/-z)')
         return self
 
 
@@ -428,10 +437,19 @@ class _Binding(_Reply):
     designs: list[Identifier] = Field(min_length=1, max_length=MAX_PARTS)
 
 
+_IDENTIFIER_RE = re.compile(_ID_PATTERN)
+_CRITIC_FINDING_MAX_LENGTH = 800
+_CRITIC_DISCREPANCY_MAX_LENGTH = 1200
+_CONSTRUCTION_STRUCTURAL_FIELDS = ("count", "shape", "constraint")
+
+
 class _Verdict(_Reply):
+    # Finding comes before passed so grammar-constrained models compare facts
+    # before committing to a boolean verdict when thinking is disabled.
+    finding: str | None = Field(default=None, max_length=_CRITIC_FINDING_MAX_LENGTH, exclude=True)
     passed: bool
     violated: list[Identifier] = Field(default_factory=list, max_length=16)
-    discrepancy: str | None = Field(default=None, max_length=600)
+    discrepancy: str | None = Field(default=None, max_length=_CRITIC_DISCREPANCY_MAX_LENGTH)
 
     @model_validator(mode="after")
     def _explains_a_failure(self) -> _Verdict:
@@ -505,143 +523,274 @@ class _Decision:
 
 _DECISIONS = {
     "intent": _Decision(
-        'What exactly was requested? Return JSON with object (English noun), requirements (list), '
-        'forbidden (list), and conflicts (list). Put each distinct component or counted sub-part in its '
-        'OWN requirement with singular snake_case target and integer count — NEVER put parts or counts '
-        'into relief or constraint. Example for "metal table with 4 legs": '
+        'Extract only what the user explicitly requested into JSON: object (English noun), '
+        'requirements (list), forbidden (list), conflicts (list).\n'
+        'Rules:\n'
+        '- Assign sequential ids "r1", "r2", "r3", ... (never copy "id").\n'
+        '- Put each distinct component or counted sub-part in its own requirement with singular '
+        'snake_case target and integer count; never put parts or counts into relief or constraint.\n'
+        '- Every requirement MUST carry at least one fact field (count, material, color, pattern, '
+        'shape, dimensions, relief, fabric, or constraint); NEVER emit a bare requirement with only '
+        'id/target/source. Omit a whole-object requirement if no attribute applies to the whole object.\n'
+        '- For a composite part made of repeated elements (e.g. "backrest of 6 thin sticks"), '
+        'keep BOTH the named composite part (target "backrest", count 1) AND its counted elements '
+        'linked to it (target "backrest_stick", count 6, shape "thin", constraint linking them to '
+        'the backrest).\n'
+        '- Attach each material, color, pattern, shape (e.g. thin, thick, curved, round, flat, '
+        'asymmetric), dimensions, relief (surface grooves/ribs/bevels/carving only), or fabric '
+        'ONLY to the exact part it modifies — preserve explicit shape adjectives and never leak '
+        'one part\'s color or material onto the whole object or sibling parts.\n'
+        '- Omit every optional field not stated; never write empty or negative filler. '
+        'Use source "explicit" only for stated words, "inferred" only for what the object implies.\n'
+        '- Put negations in forbidden as {"target":"...","excludes":"..."}. Put contradictory '
+        'explicit facts in conflicts as {"requirement_ids":["r1","r2"],"question":"..."}.\n'
+        '- Do not design anything.\n'
+        'Example for "metal table with 4 legs": '
         '{"object":"table","requirements":['
         '{"id":"r1","target":"table","source":"explicit","material":"metal"},'
         '{"id":"r2","target":"leg","source":"explicit","count":4}],'
-        '"forbidden":[],"conflicts":[]}. '
-        'Record only facts the text states: count, material, color, pattern, shape, dimensions, '
-        'relief (surface relief only: grooves, ribs, bevels, carving), fabric (cloth/upholstery only), '
-        'constraint. Omit every optional field not stated in the request; never write empty or negative '
-        'filler. Mark source "explicit" only when the words state it; use "inferred" for what the named '
-        'object implies. Put a negation in forbidden as {"target":"...","excludes":"..."}. Two explicit '
-        'facts that cannot both hold go to conflicts as '
-        '{"requirement_ids":["r1","r2"],"question":"..."}, never resolved by guessing. '
-        'Do not design anything.', _Intent, 12288),
+        '"forbidden":[],"conflicts":[]}.', _Intent, 12288),
     "construction": _Decision(
-        'How does the object work? Return JSON with key construction containing a concise functional '
-        'description of how the object is built and works, naming both its primary structure/housing and '
-        'its functional elements. Preserve roles, counts, forbidden exclusions and shape differences, not '
-        'finishes, dimensions or coordinates. A forbidden feature stays absent: never add it as an optional '
-        'or assumed element.', _Construction, 4096),
+        'Explain how this object is built and arranged in 3D. Return JSON {"construction":"..."} '
+        'in 2-4 concise sentences.\n'
+        'Rules:\n'
+        '- Include every essential structural part required for the object\'s basic function '
+        '(e.g. seat and supports for a chair) together with all explicitly requested parts, '
+        'composite roles, shape differences (such as thin, curved, asymmetric), and sub-element '
+        'counts.\n'
+        '- State the 3D orientation and exact physical attachment of each part (what is vertical '
+        'or horizontal, and which main central body each secondary part connects to — e.g. legs '
+        'supporting the underside of a seat, upright backrest elements rising from the rear top '
+        'edge of the seat, head mounted on top of a handle).\n'
+        '- Use ONE consistent name per physical part — never refer to the same part with two '
+        'synonyms (such as "handle" and "shaft"), do not call a single repeated set of identical '
+        'parts an "assembly", and do not invent extra connectors or sub-parts.\n'
+        '- Keep forbidden exclusions absent; never add them as optional elements.\n'
+        '- NEVER mention colors, materials, finishes, patterns, dimensions, or coordinates.', _Construction, 4096),
     "children": _Decision(
-        'What are the immediate visible structural components of this construction? Return JSON with key '
-        'children: a list of items, each with name (unique local English snake_case identifier), role '
-        '(concrete physical shape and function of that component), kind ("part" or "group"), count '
-        '(positive integer), and optional copies (distinct placement names). Include the primary structural '
-        'body/frame/housing and only the major visible functional components described in construction; omit '
-        'only the parent container itself when decomposing a subassembly. Do not invent hidden internal '
-        'hardware, fasteners, tracks, stops, hinges, or duplicate roles (for example splitting one support '
-        'into separate leg and foot pieces unless construction states both). Use kind "group" only for a '
-        'separable subassembly. A solid object is one part. Never bundle independent objects, never divide a '
-        'surface pattern into objects, and never use generic placeholder text.', _Children, 8192),
+        'List the immediate visible structural components of this construction. Return JSON '
+        '{"children":[...]} where EVERY item includes name, role, kind, count, and copies.\n'
+        'Format example (do not copy its words): {"name":"lid","role":"flat removable top cover",'
+        '"kind":"part","count":1,"copies":[]}.\n'
+        'Rules:\n'
+        '- ALWAYS include a descriptive English snake_case "name" on EVERY item (never omit "name") '
+        'and write each "role" specifically from construction. Leave "copies": [] unless count > 1 '
+        'with distinct placement names.\n'
+        '- Include the primary structural body and every visible component stated in construction; '
+        'omit only the parent container itself when decomposing a subassembly.\n'
+        '- If construction refers to the same part using two words (e.g. "handle" and "shaft"), '
+        'emit ONE part, never duplicate roles.\n'
+        '- Use kind "part" with count N for repeated identical copies of ONE component type '
+        '(e.g. 4 legs or 6 thin sticks) — NEVER wrap one repeated part type in a wrapper group.\n'
+        '- Use kind "group" ONLY for a separable subassembly containing 2+ distinct part types '
+        'named in construction. Every group\'s role MUST be self-contained and explicitly list '
+        'all sub-parts, counts, shapes, and arrangement inside it, because that group will be '
+        'decomposed from its role alone.\n'
+        '- Never invent unmentioned parts (no padding, cushions, outer shells, extra frames, '
+        'hidden hardware, fasteners, tracks, stops, hinges, or extra connectors).\n'
+        '- A solid single-piece object is one part. Never use generic placeholder text.', _Children, 8192),
     "envelope": _Decision(
-        'What is the overall bounding envelope [width, depth, height] of this object in metres? '
-        'Return JSON {"size_m":[width,depth,height]}. If explicit dimensions are given, satisfy them; '
-        'if no dimensions are supplied, estimate realistic typical real-world dimensions in metres '
-        'for the described object and construction. Use refusal only when explicit requirements are '
-        'physically impossible or mutually contradictory, never because dimensions were omitted.',
+        'Estimate the overall bounding box of this object in metres in its natural upright '
+        'orientation (X = width left-right, Y = depth front-back with -Y front and +Y back, '
+        'Z = height with +Z up). Return JSON {"size_m":[width_x,depth_y,height_z]}.\n'
+        'Rules:\n'
+        '- Satisfy any explicit dimensions in input.\n'
+        '- When no dimensions are supplied, estimate realistic typical real-world dimensions in '
+        'metres for the described object and construction.\n'
+        '- Use refusal ONLY when explicit dimensions are physically impossible or contradictory, '
+        'never because dimensions were omitted.',
         _Size, 256,
     ),
     "dimensions": _Decision(
-        'What are the dimensions of ONE copy of this design in its assembled orientation? '
-        'Return {"size_m":[width,depth,height]} in metres, X width, Y depth, +Z up.', _Size, 256),
+        'Give the bounding-box dimensions of ONE copy of this design in metres in its assembled '
+        'orientation (X = width, Y = depth, Z = height, +Z up). Return {"size_m":[x,y,z]} '
+        'consistent with envelope_m and any explicit dimensions.', _Size, 256),
     "interface": _Decision(
-        'Where may this design meet the pieces connected to it, in its own local axes? Return JSON with key '
-        'interfaces: a list of objects with node (exact neighbour design id from input), kind ("fastening", '
-        '"bearing", "free_contact", or "no_contact"), normal (outward local face: "+x","-x","+y","-y","+z",'
-        '"-z"), freedom (list of local directions the piece may slide or lift in; empty for a soft piece '
-        'bearing on another), and area_m2 (positive contact area in square metres). Local XYZ has +Z up. '
-        'Do not choose a neighbour position or change the design size.', _Interfaces, 4096),
+        'Declare which local face(s) of THIS design physically meet its neighbouring designs. '
+        'Return JSON with key interfaces: list of {node, kind, normal, freedom, area_m2}.\n'
+        'Local axes (+Z up, -Y front, +Y back, +X right, -X left):\n'
+        '- normal is the OUTWARD face of THIS design pointing toward node:\n'
+        '  * "+z" = TOP face of THIS design (use when node sits ABOVE this design)\n'
+        '  * "-z" = BOTTOM face of THIS design (use when node sits BELOW this design)\n'
+        '  * "+x"/"-x" = right/left side face; "+y"/"-y" = back/front side face\n'
+        '  Polarity check: if THIS design is the upper piece sitting on top of node, THIS design\'s '
+        'contact face is "-z"; if THIS design is the lower piece supporting node on top, its contact face is "+z".\n'
+        '- kind: "fastening" (rigidly joined), "bearing" (rests under load), "free_contact", or "no_contact".\n'
+        '- freedom: list of local slide/lift directions ([] for rigid fastening or soft bearing).\n'
+        '- area_m2 MUST be strictly > 0 and <= face_areas_m2[normal] from the input '
+        '(use the precomputed face_areas_m2 value for the chosen normal as the hard upper bound; '
+        'pick e.g. 0.5 * face_areas_m2[normal] and NEVER exceed face_areas_m2[normal]).\n'
+        '- If "repair" reports a face-area violation ("needs X m² on a Y m² face"), you MUST '
+        'lower each offending area_m2 strictly below Y (e.g. 0.5 * Y); NEVER repeat rejected values.\n'
+        '- If "repair" reports "no interface with <node> was decided", you MUST include an entry '
+        'for that exact <node> with a valid outward normal and area_m2 <= face_areas_m2[normal].\n'
+        '- Include an entry for every neighbour in neighbours that touches or may touch this '
+        'design (when unsure, include it rather than omitting it). Do not move neighbours or change design size.',
+        _Interfaces, 4096),
     "shape_class": _Decision(
-        'Which kind of body is this design, given its role, extents, contact areas and shape features? '
-        'Return JSON with keys kind and reason (brief form-based justification). Choose kind from rigid '
-        '(flat or machined body), soft_volume (upholstery or cloth-filled form), flexible_surface (drape or '
-        'sheet), revolved (turned or cylindrical body), curved (swept or bent solid), or organic (sculpted '
-        'irregular form). The class is about the form, not the triangle count.', _ShapeClass, 1024),
+        'Classify the geometric form of this design from its role, extents, contacts, and shape '
+        'features. Return JSON {"kind":"...","reason":"brief form justification"}.\n'
+        'Choose kind: "rigid" (flat slabs, boards, blocks, rectangular heads/frames), '
+        '"revolved" (cylindrical or turned rods, sticks, handles, round legs), '
+        '"curved" (swept or bent bars/rails), "soft_volume" (cushions/upholstery), '
+        '"flexible_surface" (drapes/sheets), or "organic" (sculpted irregular form).', _ShapeClass, 1024),
     "shape_method": _Decision(
-        'Which available build method fits this class of body? Return JSON with keys method and reason '
-        '(brief justification). Choose method from extrude, revolve, loft, sweep, bend, sculpt or mesh. '
-        'Do not give dimensions or numeric operation parameters here; pick only the approach that can '
-        'produce this form.', _ShapeMethod, 1024),
+        'Pick one build method from available matching shape_class. Return JSON '
+        '{"method":"...","reason":"brief justification"}.\n'
+        'Typical mapping: rigid -> extrude (or loft); revolved -> revolve; curved -> sweep or bend; '
+        'soft_volume/organic -> loft or sculpt; flexible_surface -> mesh or loft. '
+        'Choose only from available; do not give numeric parameters.', _ShapeMethod, 1024),
     "proportions": _Decision(
-        'How do these direct children divide their parent\'s extents? Return JSON with key proportions: a '
-        'list of objects with name (exact child name from input) and share ([width_frac, depth_frac, '
-        'height_frac], each >0 and <=1). Each share is the child\'s size as a fraction of the parent\'s '
-        'width, depth and height: pieces that sit side by side along an axis split it, nested pieces use '
-        'their own fraction. Children whose size is already fixed are given and need no share. '
-        'Do not give metres, poses or new parts.', _Proportions, 8192),
+        'Size each non-fixed direct child as a fraction of its parent group.size_m = [X_width, '
+        'Y_depth, Z_height] (+Z up). Return JSON with key proportions: list of '
+        '{"name":"exact_child_name","share":[sx,sy,sz]}.\n'
+        'Rules:\n'
+        '- EVERY number in share MUST be strictly POSITIVE (> 0.01 and <= 1.0; NEVER negative, '
+        'NEVER 0, NEVER > 1).\n'
+        '- The resulting size of ONE single copy is [sx*X, sy*Y, sz*Z] in metres.\n'
+        '- Match each part\'s physical orientation:\n'
+        '  * Tall slender vertical parts (handle, pole, leg, thin stick): large positive height sz '
+        '(below 1.0 when stacked with another tier), small positive cross-section sx and sy '
+        '(around 0.20 to 0.35 for a single handle/post; 0.05 to 0.12 for thin legs/sticks).\n'
+        '  * Wide flat horizontal parts (seat, tabletop, striking head, base plate): large sx and '
+        'sy (around 0.70 to 1.0), small positive height sz (around 0.06 to 0.20).\n'
+        '  * Vertically stacked tiers along Z each take their own positive share of total height '
+        '(e.g. 0.85 and 0.15 for 2 tiers; 0.45, 0.06, and 0.49 for 3 tiers). Never give one tier '
+        '1.0 and make another tier 0 or negative.\n'
+        '  * Parts stacked above/below each other do NOT split X or Y; parts side-by-side along X '
+        'or Y split that axis.\n'
+        '  * For a repeated part (count > 1), give the share of ONE single copy, NEVER all copies combined.\n'
+        '- If "repair" reports a share violation, replace EVERY invalid number with a valid '
+        'positive fraction in (0.01, 1.0]; NEVER repeat the rejected values.\n'
+        '- Include every child from children not listed in fixed; omit children in fixed.\n'
+        '- Do not give metres, poses, or new parts.', _Proportions, 8192),
     "connections": _Decision(
-        'What is the physical connectivity graph? Return JSON with keys root (exact root instance id from '
-        'input), links (list of objects with a and b set to exact connected instance ids), and '
-        'axis_relations (list, empty when none apply). Connect all instances to one root. Include an '
-        'axis_relations item only where meaningful with keys first, second (exact instance ids), relation '
-        '("parallel" or "perpendicular"), first_contact and second_contact ("end", "side", or "any"). '
-        'No sizes or anchor coordinates.', _Connections, 12288),
+        'Build the physical connectivity graph connecting all instances to one root. Return JSON '
+        'with keys root (exact root instance id), links (list of {"a":"parent_id","b":"child_id"}), '
+        'and axis_relations (list, [] when none apply).\n'
+        'Rules:\n'
+        '- Choose the central or primary load-bearing body as root (e.g. main body, seat, frame, handle).\n'
+        '- Always put the piece closer to root in "a" and the attached piece in "b" (for every '
+        'direct attachment to root, put a = root and b = attached instance).\n'
+        '- Add links ONLY between pieces that physically touch — connect each repeated copy '
+        'directly to the central body it touches (never chain independent legs/sticks together, '
+        'and do not attach upper parts to legs when they mount on the main body/seat).\n'
+        '- Every instance in input must be reachable from root.\n'
+        '- axis_relations: leave as [] unless two elongated rod/bar/handle/head pieces explicitly '
+        'meet at a known 90-degree T-joint (end+side => "perpendicular") or collinear end-to-end '
+        'joint (end+end => "parallel"). NEVER add an axis_relation involving a flat slab/seat/panel '
+        'or claiming two vertical bars are perpendicular; when unsure, return []. No sizes or coordinates.',
+        _Connections, 12288),
     "relations": _Decision(
-        'Which directed spatial relation holds between these two joined pieces? Return JSON with key '
-        'relations: a list of objects with kind, a (subject instance id from input), b (reference instance '
-        'id from input), and overlap/gap_m/plane where applicable. '
-        'a is the subject, b the reference: supported_by(a, b) means a rests on b, inside(a, b) means a '
-        'lies inside b, above(a, b) means a is over b, behind(a, b) means a is behind b. aligned_with '
-        'means one shared line, parallel collinear directions, perpendicular a right angle. mirrored_about '
-        'needs a reflection plane as "plane":"+x". Include gap_m only when the distance matters. Return '
-        'only relations the construction states, not decoration.', _Relations, 2048),
+        'Which directed spatial relations strictly hold between these two joined pieces? Return '
+        'JSON {"relations":[...]} where each item has kind, a (subject instance id), b (reference '
+        'instance id), and overlap/gap_m/plane where applicable.\n'
+        'Rules (a is the subject, b the reference; +Z is up, -Y is front, +Y is back):\n'
+        '- supported_by(a, b) means a rests on b (a is ABOVE b along +Z and touches it) and '
+        'requires "overlap" in (0, 1] (minimum fraction of a\'s footprint resting on b). '
+        'Never invert a and b: the upper supported piece is a, the lower supporting piece is b. '
+        'Because overlap is a MINIMUM threshold, keep it conservative: use a small value like '
+        '0.02 whenever b is narrower than a (such as one leg under a seat or a slender handle '
+        'under a wider head), and at most 0.25 when a sits on a wider b. Omit gap_m (or use 0) '
+        'when pieces touch directly.\n'
+        '- above(a, b): all of a is higher than all of b along +Z.\n'
+        '- behind(a, b): all of a lies strictly past b\'s +Y back face with zero Y overlap '
+        '(do NOT use behind when a sits on top of b\'s rear edge).\n'
+        '- inside(a, b) means a lies inside b.\n'
+        '- aligned_with(a, b): centers of a and b lie on one shared line (do NOT use for corner '
+        'or off-center attachments). parallel: collinear long axes. perpendicular: 90-degree axes. '
+        'mirrored_about: requires "plane" such as "+x".\n'
+        '- If "repair" reports an overlap or relation failure, lower overlap below the measured '
+        'fraction or remove the failing relation; NEVER repeat the rejected values.\n'
+        '- Include gap_m only when a real non-zero gap exists. Return only relations guaranteed by '
+        'construction and geometry, or {"relations":[]} when unsure.', _Relations, 2048),
     "contact": _Decision(
-        'Where do these two pieces meet? Return JSON with keys a and b, each having normal (outward local '
-        'face: "+x","-x","+y","-y","+z","-z") and uv ([u,v] in 0..1). When allowed_normals is given for a '
-        'or b, choose normal strictly from that side\'s allowed_normals; never pick another face. Local '
-        'outward faces in assembled XYZ, +Z up. UV fractions use yz for x, xz for y, xy for z. Space '
-        'copies by their footprints and index.',
+        'Specify exact contact faces and UV points where pieces a and b meet. Return JSON '
+        '{"a":{"normal":"...","uv":[u,v]},"b":{"normal":"...","uv":[u,v]}}.\n'
+        'Rules:\n'
+        '- Local axes: +Z up (top), -Z down (bottom), -Y front, +Y back, +X right, -X left.\n'
+        '- When allowed_normals is given for a or b, choose normal STRICTLY from that side\'s '
+        'allowed_normals; never pick another face.\n'
+        '- Mated outward faces point toward each other (e.g. lower piece "+z" top meets upper '
+        'piece "-z" bottom; upper piece "-z" bottom meets lower piece "+z" top).\n'
+        '- uv = [u, v] MUST satisfy 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0 (NEVER negative, NEVER > 1; '
+        '0.5 = center): [y, z] for +-x, [x, z] for +-y, [x, y] for +-z (on +-z, u=0..1 is left-to-right X, '
+        'v=0 is front -Y, v=1 is back +Y).\n'
+        '- Copy spacing:\n'
+        '  * If b.count > 1 and a.count == 1: set b.uv = [0.5, 0.5] and offset a.uv by b.copy '
+        'inside [0.10, 0.90] (e.g. 4 corners: copy 1=[0.15,0.15], 2=[0.85,0.15], 3=[0.15,0.85], '
+        '4=[0.85,0.85]; row of N: evenly spaced u from 0.10 to 0.90 at one edge v like 0.88).\n'
+        '  * If a.count > 1 and b.count == 1: set a.uv = [0.5, 0.5] and offset b.uv by a.copy '
+        'the same way.\n'
+        '- If "repair" reports a uv bound error, replace out-of-range coordinates with valid values '
+        'in [0.0, 1.0]; NEVER repeat rejected values.',
         _Contact, 512),
     "binding": _Decision(
-        'Which designs does this one explicit requirement concern? Return JSON with key designs (list of '
-        'matching design ids from input). Do not transfer a finish to unrelated parts.', _Binding, 1024),
+        'Which designs does this one explicit requirement apply to? Return JSON {"designs":[...]} '
+        'using exact design ids from input.\n'
+        '- If requirement.target names the whole object, include all designs forming that object.\n'
+        '- If requirement.target names a specific part or sub-part, include ONLY the matching '
+        'design id(s); never transfer a color, material, or shape to unrelated parts.\n'
+        '- Return {"designs":[]} if no design matches.', _Binding, 1024),
     "check_intent": _Decision(
-        'Compare the request with the recorded intent. Return JSON with passed (boolean), violated (list of '
-        'violated requirement ids or "object", empty when passed is true), and discrepancy (required when '
-        'passed is false, naming the concrete loss, placeholder, or invention). Fail if object is missing, '
-        'generic, or placeholder text instead of naming the requested item, if any requirement stated in the '
-        'text is missing or invented, if a negation was turned into a mandatory part, or if a count or list '
-        'of separate components (such as "3 drawers" or "4 legs") was placed into relief or constraint on '
-        'the whole object instead of its own requirement with target and count. A preference is not a '
-        'violation.', _Verdict, 4096),
+        'Compare prompt with intent. Return JSON with finding (1-2 concise factual sentences), '
+        'passed (boolean), violated (list of violated requirement ids or "object", [] when passed), '
+        'and discrepancy (only when passed is false).\n'
+        'Fail if:\n'
+        '- object is missing, generic, or placeholder text;\n'
+        '- any stated component, count, or explicit material/color/shape modifier is missing, '
+        'invented, or leaked onto the wrong part/whole object;\n'
+        '- a composite part with repeated elements lost either the named composite part itself '
+        'or the belonging of its counted elements to that part;\n'
+        '- a negation was turned into a mandatory part;\n'
+        '- a count or separate component list was placed into relief or constraint instead of its '
+        'own requirement with target and count.\n'
+        'A wording preference is not a violation.', _Verdict, 6144),
     "check_construction": _Decision(
-        'Can this construction perform the requested function with these requirements? Return JSON with '
-        'passed (boolean), violated (list of violated requirement ids, empty when passed is true), and '
-        'discrepancy (required when passed is false, explaining why it cannot). Judge function only; do not '
-        'design or add requirements.', _Verdict, 4096),
+        'Check whether construction can perform the requested function with these structural '
+        'requirements. Return JSON with finding (1-2 concise factual sentences), passed (boolean), '
+        'violated (list of violated requirement ids or "construction", [] when passed), and '
+        'discrepancy (only when passed is false).\n'
+        'Fail (citing "construction" and any unmet requirement ids) if:\n'
+        '- functional completeness of the basic object structure is missing (e.g. a chair without '
+        'a seat or supports, reduced only to legs and braces);\n'
+        '- any explicitly requested part, composite role, count, or shape difference is absent '
+        'or disconnected;\n'
+        '- a forbidden exclusion was added.\n'
+        'Judge function, structural roles, counts, shape differences, and forbidden exclusions '
+        'only: colors, materials, patterns, surface relief, fabrics, and numeric dimensions belong '
+        'to later stages and are NEVER violations here. Do not invent requirements.', _Verdict, 6144),
     "check_children": _Decision(
-        'Does this component tree contain all visible physical parts of the construction and no invented or '
-        'duplicate extras? Return JSON with passed (boolean), violated (list of violated component names, '
-        'requirement ids, or "construction", empty when passed is true), and discrepancy (required when '
-        'passed is false, naming what is missing, placeholder, invented, or duplicated). Fail if any '
-        'component uses generic placeholder text instead of a concrete role, if a primary structural '
-        'body/frame/housing described in construction is missing, or if hidden internal hardware, '
-        'unmentioned sub-parts, or duplicate roles not stated in construction were invented. Ignore naming '
-        'style and decoration.', _Verdict, 4096),
+        'Check whether children faithfully decompose construction and explicit requirements. '
+        'Return JSON with finding (1-2 concise factual sentences), passed (boolean), violated '
+        '(list of violated component names, requirement ids, or "construction", [] when passed), '
+        'and discrepancy (only when passed is false).\n'
+        'Fail if:\n'
+        '- any component uses generic placeholder text instead of a concrete role;\n'
+        '- a primary structural body or any explicitly requested part/count from construction is missing;\n'
+        '- a group child\'s role drops the sub-parts, shapes, or counts from construction that belong inside it;\n'
+        '- unmentioned parts, hidden internal hardware, padding/shells, or duplicate roles were invented.\n'
+        'Ignore naming style and surface finishes.', _Verdict, 6144),
     "details": _Decision(
-        'Which secondary relief features are requested on this design? Return detail with id, purpose, face, '
-        'priority, effect and depends_on for each. State what must become visible, not which operation makes '
-        'it. Ground each one in the component role, a stated finish or the function of this face; do not add '
-        'decoration just to fill the budget. If this design needs no secondary surface relief (or the stated '
-        'item is already realized as separate components in the assembly), return {"detail":[]} instead of '
-        'inventing decoration or refusing.',
+        'List secondary surface relief features requested on THIS design only. Return JSON '
+        '{"detail":[...]} with id, purpose, face, priority, effect, depends_on.\n'
+        '- Ground each item in an explicit surface relief requirement (grooves, ribs, bevels, '
+        'carving); never add unrequested decoration.\n'
+        '- If relief is empty or the requested item is already a separate component in the '
+        'assembly, return {"detail":[]} instead of inventing features or refusing.',
         _Details, 4096),
     # FIX-13: the way of building a need is its own decision, so a method the mesh
     # cannot execute is corrected here instead of rewriting what was requested.
     "detail_method": _Decision(
-        'Which build method realises each requested feature on this design? Return method with id, kind and '
-        'reason. groove cuts a channel, ribs leaves parallel raised bands, bevel rounds a perimeter or rim, '
-        'pad seats a raised island in an existing recess, micro is relief supplied by the surface map, color is '
-        'tint only. Use micro or color when the visible effect is texture or shade rather than profile, so a '
-        'fine grain is never cut into the mesh. Pick one kind per id and keep the requested list intact.',
+        'Pick one build method per requested feature id (keep the exact id list intact). Return '
+        'JSON {"method":[{"id":"...","kind":"...","reason":"..."}]}.\n'
+        'Kinds: groove (cut channel), ribs (parallel raised bands), bevel (round rim/perimeter), '
+        'pad (raised island inside an existing recess in depends_on), micro (surface map relief), '
+        'color (tint only). Prefer micro/color for fine texture or shade rather than cutting the mesh.',
         _DetailMethods, 4096),
-    "soft": _Decision('What cloth simulation settings fit this fabric? Give kind, sim_edge_m, render_edge_m and '
-                      'applicable cloth settings in metres.', SoftIntent, 2048),
+    "soft": _Decision(
+        'Choose cloth simulation settings for this fabric in metres: kind, sim_edge_m, '
+        'render_edge_m, and applicable cloth settings.', SoftIntent, 2048),
 }
 
 
@@ -659,6 +808,56 @@ def planning_step(session: str, node: str = "intent", scope: str = "root", *,
         pass_name=Pass.PLAN.value, key=str(StepKey(Pass.PLAN, scope, node)),
         executor=(Executor.CPU if engine else Executor.LLM).value,
     )
+
+
+def _safe_face_area(a: float, b: float) -> float:
+    """Exact-or-lower 4-significant-figure face area in m² so copying it always validates."""
+    exact = float(a) * float(b)
+    if not math.isfinite(exact) or exact <= 0.0:
+        return 0.0
+    scale = 10 ** (3 - math.floor(math.log10(exact)))
+    floored = math.floor(exact * scale + 1e-12) / scale
+    return min(exact, float(f"{floored:.4g}"))
+
+
+def _face_areas_m2(size_m: list[float] | tuple[float, float, float]) -> dict[str, float]:
+    """Precomputed max face area in m² keyed by outward local normal."""
+    sx, sy, sz = (float(value) for value in size_m)
+    ax = _safe_face_area(sy, sz)
+    ay = _safe_face_area(sx, sz)
+    az = _safe_face_area(sx, sy)
+    return {"+x": ax, "-x": ax, "+y": ay, "-y": ay, "+z": az, "-z": az}
+
+
+def _rejected_fragment(
+    payload: dict[str, Any], allowed_fields: set[str], exc: ValueError,
+) -> dict[str, Any] | None:
+    """Return only the offending sub-values for a validation retry without priming full-reply parroting."""
+    if not isinstance(exc, ValidationError):
+        # Custom _validate() violations already name the exact offending values and limits;
+        # echoing the entire previous JSON object primes small models to copy it verbatim.
+        return None
+    bad_indices: dict[str, set[int]] = {}
+    bad_fields: set[str] = set()
+    for error in exc.errors():
+        loc = error.get("loc") or ()
+        if not loc or not isinstance(loc[0], str) or loc[0] not in allowed_fields:
+            continue
+        field = loc[0]
+        if len(loc) >= 2 and isinstance(loc[1], int) and isinstance(payload.get(field), list):
+            bad_indices.setdefault(field, set()).add(loc[1])
+        else:
+            bad_fields.add(field)
+    fragment: dict[str, Any] = {}
+    for field, indices in bad_indices.items():
+        items = payload[field]
+        selected = [items[idx] for idx in sorted(indices) if 0 <= idx < len(items)]
+        if selected:
+            fragment[field] = selected
+    for field in bad_fields:
+        if field not in fragment and field in payload:
+            fragment[field] = payload[field]
+    return fragment or None
 
 
 def _local(child: dict[str, Any], index: int) -> str:
@@ -875,6 +1074,83 @@ def _facts(context: ExecutionContext, design: str) -> list[dict[str, Any]]:
     return [r for r in intent["requirements"] if design in _targets(r, inventory, context)]
 
 
+def _construction_intent_slice(intent: dict[str, Any]) -> dict[str, Any]:
+    """Project accepted intent to functional/structural fields only for A1 check_construction."""
+    requirements = []
+    for item in intent.get("requirements", ()):
+        projected: dict[str, Any] = {
+            "id": item["id"],
+            "target": item["target"],
+            "source": item.get("source", "explicit"),
+        }
+        for field in _CONSTRUCTION_STRUCTURAL_FIELDS:
+            if _has_meaningful(item, field):
+                projected[field] = item[field]
+        requirements.append(projected)
+    return {
+        "object": intent["object"],
+        "requirements": requirements,
+        "forbidden": intent.get("forbidden", []),
+    }
+
+
+def _known_critic_ids(node: str, request: dict[str, Any]) -> set[str]:
+    """Recorded ids a critic may cite in ``violated``, shared by schema and local validation."""
+    if node == "check_children":
+        # A missing piece is named by the requirement it fails to satisfy, and an
+        # invented one by the component name; both are recorded facts, so a critic
+        # cannot add a new mandatory item of its own.
+        known = {child.get("name") or str(index) for index, child in enumerate(request["children"])}
+        known |= {item["id"] for item in request["explicit"]}
+        known |= {item["target"] for item in request["explicit"]}
+        known |= {"construction", "structure"}
+        return known
+    known = {item["id"] for item in request.get("intent", {}).get("requirements", [])}
+    if node == "check_intent":
+        known.add("object")
+    elif node == "check_construction":
+        known.add("construction")
+    return known
+
+
+def _critic_schema(node: str, request: dict[str, Any]) -> dict[str, Any]:
+    """Critic JSON Schema: shared leading ``finding`` before ``passed``, narrowed ``violated`` enum."""
+    finding_spec = {"type": "string", "minLength": 1, "maxLength": _CRITIC_FINDING_MAX_LENGTH}
+    allowed_ids = sorted(item for item in _known_critic_ids(node, request) if _IDENTIFIER_RE.fullmatch(item))
+    violated_item: dict[str, Any] = (
+        {"type": "string", "enum": allowed_ids}
+        if allowed_ids
+        else {"type": "string", "pattern": _ID_PATTERN}
+    )
+    passing = {
+        "type": "object",
+        "properties": {
+            "finding": finding_spec,
+            "passed": {"const": True},
+            "violated": {"const": []},
+        },
+        "required": ["finding", "passed", "violated"],
+        "additionalProperties": False,
+    }
+    failing = {
+        "type": "object",
+        "properties": {
+            "finding": finding_spec,
+            "passed": {"const": False},
+            "violated": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": violated_item,
+            },
+            "discrepancy": {"type": "string", "minLength": 1, "maxLength": _CRITIC_DISCREPANCY_MAX_LENGTH},
+        },
+        "required": ["finding", "passed", "violated", "discrepancy"],
+        "additionalProperties": False,
+    }
+    return with_refusal({"anyOf": [passing, failing]})
+
+
 def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
     """The only projection into each request. No transcript or revision IDs."""
     node, scope = params["node"], params["scope_id"]
@@ -889,7 +1165,10 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
     if node == "check_intent":
         return {"prompt": context.user_prompt.strip(), "intent": get("intent")}
     if node == "check_construction":
-        return {"intent": get("intent"), "construction": get("construction")["construction"]}
+        return {
+            "intent": _construction_intent_slice(get("intent")),
+            "construction": get("construction")["construction"],
+        }
     if node == "check_children":
         intent = get("intent")
         return {"construction": get("construction")["construction"],
@@ -984,8 +1263,12 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
         # so the chosen face cannot depend on where anything else will stand. A
         # neighbour is another design, not the instance that happens to touch it.
         neighbours = sorted(set(designs) - {scope})
-        return {"design": {**designs[scope], **get("dimensions", scope)},
-                "neighbours": [{"id": part, "role": designs[part]["role"]} for part in neighbours]}
+        dims = get("dimensions", scope)
+        return {
+            "design": {**designs[scope], **dims},
+            "face_areas_m2": _face_areas_m2(dims["size_m"]),
+            "neighbours": [{"id": part, "role": designs[part]["role"]} for part in neighbours],
+        }
     if node == "proportions":
         group = "" if scope == "root" else scope
         children = get("children", group or "root")["children"]
@@ -1081,11 +1364,15 @@ def _validate(node: str, value: dict[str, Any], request: dict[str, Any]) -> None
             face = [size[other] for other in range(3) if other != index]
             if interface["area_m2"] > face[0] * face[1] + 1e-12:
                 too_large.append(f"{interface['node']} needs {interface['area_m2']} m² on a "
-                                 f"{face[0] * face[1]:.4f} m² face")
+                                 f"{_safe_face_area(face[0], face[1]):.4g} m² face")
         if too_large:
             raise ValueError("; ".join(too_large))
         if len(value["interfaces"]) > len(known):
             raise ValueError("more interfaces than neighbours")
+        expected = (request.get("repair") or {}).get("expected")
+        if isinstance(expected, dict) and isinstance(needed := expected.get("neighbour"), str) and needed in known:
+            if not any(item["node"] == needed for item in value["interfaces"]):
+                raise ValueError(f"repair requires an interface entry for neighbour {needed!r}")
         return
     if node == "relations":
         known = {piece["instance"] for piece in request["joint"]}
@@ -1096,17 +1383,7 @@ def _validate(node: str, value: dict[str, Any], request: dict[str, Any]) -> None
             raise ValueError("relation list repeats the same directed claim")
         return
     if node in ("check_intent", "check_construction", "check_children"):
-        known = {item["id"] for item in request.get("intent", {}).get("requirements", [])}
-        if node == "check_intent":
-            known.add("object")
-        if node == "check_children":
-            # A missing piece is named by the requirement it fails to satisfy, and an
-            # invented one by the component name; both are recorded facts, so a critic
-            # cannot add a new mandatory item of its own.
-            known = {child.get("name") or str(index) for index, child in enumerate(request["children"])}
-            known |= {item["id"] for item in request["explicit"]}
-            known |= {item["target"] for item in request["explicit"]}
-            known |= {"construction", "structure"}
+        known = _known_critic_ids(node, request)
         if set(value["violated"]) - known:
             raise ValueError(f"verdict names unknown ids {sorted(set(value['violated']) - known)}")
         if not value["passed"] and value["violated"]:
@@ -1255,9 +1532,137 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
     )
 
 
+_SIGNED_AXES = ("+x", "-x", "+y", "-y", "+z", "-z")
+
+
+def _relations_schema(request: dict[str, Any]) -> dict[str, Any]:
+    """Discriminated JSON Schema for A1 relations, requiring overlap/plane per kind."""
+    joint_ids = sorted({
+        piece["instance"]
+        for piece in request.get("joint", ())
+        if isinstance(piece, dict) and isinstance(piece.get("instance"), str)
+    })
+
+    def instance_spec() -> dict[str, Any]:
+        return (
+            {"type": "string", "enum": list(joint_ids)}
+            if joint_ids
+            else {"type": "string", "pattern": _ID_PATTERN}
+        )
+
+    gap_spec = {"type": "number", "minimum": 0.0, "maximum": 10.0}
+    supported_by = {
+        "type": "object",
+        "properties": {
+            "kind": {"const": "supported_by"},
+            "a": instance_spec(),
+            "b": instance_spec(),
+            "overlap": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
+            "gap_m": dict(gap_spec),
+        },
+        "required": ["kind", "a", "b", "overlap"],
+        "additionalProperties": False,
+    }
+    mirrored_about = {
+        "type": "object",
+        "properties": {
+            "kind": {"const": "mirrored_about"},
+            "a": instance_spec(),
+            "b": instance_spec(),
+            "plane": {"type": "string", "enum": list(_SIGNED_AXES)},
+        },
+        "required": ["kind", "a", "b", "plane"],
+        "additionalProperties": False,
+    }
+    ordered_with_gap = {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["above", "behind"]},
+            "a": instance_spec(),
+            "b": instance_spec(),
+            "gap_m": dict(gap_spec),
+        },
+        "required": ["kind", "a", "b"],
+        "additionalProperties": False,
+    }
+    pure_spatial = {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": ["inside", "aligned_with", "parallel", "perpendicular"]},
+            "a": instance_spec(),
+            "b": instance_spec(),
+        },
+        "required": ["kind", "a", "b"],
+        "additionalProperties": False,
+    }
+    return with_refusal({
+        "type": "object",
+        "properties": {
+            "relations": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {"anyOf": [supported_by, mirrored_about, ordered_with_gap, pure_spatial]},
+            },
+        },
+        "required": ["relations"],
+        "additionalProperties": False,
+    })
+
+
+def _proportions_schema(request: dict[str, Any]) -> dict[str, Any]:
+    """JSON Schema for A1 proportions, bounding shares to (0, 1] and names to non-fixed children."""
+    fixed = set(request.get("fixed") or ())
+    pending_names = sorted({
+        child["name"]
+        for child in request.get("children", ())
+        if isinstance(child, dict)
+        and isinstance(child.get("name"), str)
+        and child["name"] not in fixed
+        and _IDENTIFIER_RE.fullmatch(child["name"])
+    })
+    name_spec: dict[str, Any] = (
+        {"type": "string", "enum": pending_names}
+        if pending_names
+        else {"type": "string", "pattern": _ID_PATTERN}
+    )
+    item_spec: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "name": name_spec,
+            "share": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
+            },
+        },
+        "required": ["name", "share"],
+        "additionalProperties": False,
+    }
+    count = min(len(pending_names), MAX_INSTANCES) if pending_names else 0
+    return with_refusal({
+        "type": "object",
+        "properties": {
+            "proportions": {
+                "type": "array",
+                "minItems": count or 1,
+                "maxItems": count or MAX_INSTANCES,
+                "items": item_spec,
+            },
+        },
+        "required": ["proportions"],
+        "additionalProperties": False,
+    })
+
+
 def _decision_schema(node: str, request: dict[str, Any]) -> dict[str, Any]:
-    """Return the response JSON schema, narrowing contact normals to accepted interfaces."""
+    """Return the response JSON schema, narrowing proportions, contact normals and relation fields."""
     spec = _DECISIONS[node]
+    if node == "proportions":
+        return _proportions_schema(request)
+    if node == "relations":
+        return _relations_schema(request)
     if node != "contact" or not any(request.get(end, {}).get("allowed_normals") for end in ("a", "b")):
         return with_refusal(spec.reply.model_json_schema())
     base_face = _Face.model_json_schema()
@@ -1367,9 +1772,12 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
     question = f"A1 {node}: {spec.question} Return only JSON or {{\"refusal\":\"reason\"}}."
     for attempt in range(2):
         retry = bool(attempt or "repair" in request)
+        seed_offset = attempt + (cache["round"] if cache and "repair" in request else 0)
         before = client.model_calls
         try:
-            payload = await _ask(client, f"A1 {node}", question, request, spec.max_bytes, schema=schema)
+            payload = await _ask(
+                client, f"A1 {node}", question, request, spec.max_bytes, schema=schema, seed_offset=seed_offset,
+            )
         except _AssemblyRefusal as exc:
             # A refusal on envelope has no new input to supply on retry, so fail
             # immediately without repeating the identical request. Other decisions
@@ -1396,7 +1804,11 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
                 # and a later parent repair, and no child can drift from its group.
                 shares = {item["name"]: tuple(item["share"]) for item in value["proportions"]}
                 fixed = request["fixed"]
-                unstated = {child["name"] for child in request["children"]} - set(shares) - set(fixed)
+                known = {child["name"] for child in request["children"]}
+                unknown = set(shares) - known
+                if unknown:
+                    raise ValueError(f"unknown children: {', '.join(sorted(unknown))}")
+                unstated = known - set(shares) - set(fixed)
                 if unstated:
                     raise ValueError(f"no share for {', '.join(sorted(unstated))}")
                 extra = set(shares) & set(fixed)
@@ -1427,12 +1839,18 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
             trace["validation_errors"].append(detail)
             if attempt:
                 raise GenerativeError(f"invalid {node}:{scope}: {detail}") from exc
-            fragment = {k: v for k, v in payload.items() if k in spec.reply.model_fields}
-            if isinstance(exc, ValidationError):
-                bad = {e["loc"][0] for e in exc.errors() if e["loc"]}
-                fragment = {k: v for k, v in fragment.items() if k in bad}
-            request = {**request, "repair": {**request.get("repair", {}), "scope_id": scope, "violation": detail,
-                                            "allowed_fields": list(spec.reply.model_fields), "rejected": fragment}}
+            repair_payload: dict[str, Any] = {
+                **request.get("repair", {}),
+                "scope_id": scope,
+                "violation": detail,
+                "allowed_fields": list(spec.reply.model_fields),
+            }
+            fragment = _rejected_fragment(payload, set(spec.reply.model_fields), exc)
+            if fragment is not None:
+                repair_payload["rejected"] = fragment
+            else:
+                repair_payload.pop("rejected", None)
+            request = {**request, "repair": repair_payload}
     raise AssertionError("unreachable")
 
 
@@ -1481,7 +1899,7 @@ async def _critic(client: MeasuredAssemblyClient, params: dict[str, Any], contex
                     _critic_failure(reused)
                     raise GenerativeError(f"{node} rejected the plan: {reused['discrepancy']}")
                 return reused
-    schema = with_refusal(spec.reply.model_json_schema())
+    schema = _critic_schema(node, request)
     question = f"A1 {node}: {spec.question} Return only JSON or {{\"refusal\":\"reason\"}}."
     before = client.model_calls
     try:

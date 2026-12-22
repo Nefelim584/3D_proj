@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -93,6 +94,30 @@ def route_owner(source: str, *, geometry_only: bool = False) -> str:
     return _OWNER_TARGETS.get(source, "dimensions/contact")
 
 
+_INVALID_DECISION_RE = re.compile(r"(?:^|\s)invalid [a-z_]+:[^:\s]+:")
+
+_VALIDATION_ERROR_TOKENS = (
+    "invalid json",
+    "validation",
+    "schema",
+    "extra_forbidden",
+    "extra inputs",
+    "unknown ids",
+    "returned no json",
+    "invalid refusal",
+    "invalid layout intent",
+    "invalid scene reading",
+    "invalid scene verdict",
+    "invalid part brief",
+    "value error",
+    "input should be",
+    "field required",
+    "string should match",
+    "should have at least",
+    "should have at most",
+)
+
+
 def classify_failure(
     *,
     source: str | None = None,
@@ -106,9 +131,17 @@ def classify_failure(
         source in ("budget", "graph_limit")
         or outcome == "blocked"
         or "budget" in text
-        or any(token in text for token in ("node limit", "depth limit", "instance limit", "design limit"))
+        or any(
+            token in text
+            for token in ("node limit", "depth limit", "instance limit", "design limit", "output token limit")
+        )
     ):
         return FailureKind.BUDGET_EXHAUSTED
+    if conflict is None and (
+        _INVALID_DECISION_RE.search(text)
+        or any(token in text for token in _VALIDATION_ERROR_TOKENS)
+    ):
+        return FailureKind.FORMAT_ERROR
     if source in ("check_intent", "check_construction", "check_children"):
         return FailureKind.REQUIREMENT_CONFLICT
     if "unresolved requirement conflict" in text or "conflict" in text and "requirement" in text:
@@ -121,10 +154,7 @@ def classify_failure(
         "composition", "blockout", "envelope", "axes", "relations", "interface", "contact", "geometry", "form",
     ):
         return FailureKind.UNPLACEABLE
-    if any(token in text for token in (
-        "invalid json", "validation", "schema", "extra_forbidden", "extra inputs",
-        "unknown ids", "returned no json", "invalid refusal", "must be", "invalid link",
-    )):
+    if any(token in text for token in ("must be", "invalid link")):
         return FailureKind.FORMAT_ERROR
     if any(token in text for token in (
         "unobservable", "unverified", "does not contain", "missing evidence", "no visual",
