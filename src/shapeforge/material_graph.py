@@ -31,7 +31,7 @@ import math
 import re
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,7 @@ __all__ = [
     "SubstrateLayer",
     "VariationSpec",
     "compile_material_recipe",
+    "compile_micro_detail_material",
     "compile_texture_set_material",
     "layered_material_schema",
     "load_material_sidecar",
@@ -126,7 +127,21 @@ SUBSTRATE_PATTERNS = (
     "voronoi",
 )
 COATING_KINDS = ("primer", "paint", "varnish", "dirt", "wear", "chip")
-MASK_KINDS = ("uniform", "noise", "voronoi", "wave", "curvature", "ao", "image", "height_band")
+MASK_KINDS = (
+    "uniform",
+    "noise",
+    "voronoi",
+    "wave",
+    "curvature",
+    "ao",
+    "accessibility",
+    "edge_distance",
+    "orientation",
+    "region",
+    "contact",
+    "image",
+    "height_band",
+)
 
 # Restricted shader node set from F22 + group boundary interfaces.
 SHADER_NODE_TYPES = frozenset({
@@ -829,6 +844,7 @@ class MaterialGraph:
     variation: VariationSpec = VariationSpec()
     require_visible_pattern: bool = False
     recipe: dict[str, Any] | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def needs_bake_textures(self) -> bool:
@@ -858,6 +874,8 @@ class MaterialGraph:
         }
         if self.recipe is not None:
             out["recipe"] = self.recipe
+        if self.metadata:
+            out["metadata"] = self.metadata
         return out
 
     def digest(self) -> str:
@@ -1380,6 +1398,37 @@ def _build_mask_nodes(
         raw = ("input", "Curvature")
     elif kind == "ao":
         raw = ("input", "AO")
+    elif kind == "accessibility":
+        acc_in = b.add_input("Accessibility", "FLOAT", 1.0, minimum=0.0, maximum=1.0, layer="coords")
+        raw = ("input", acc_in)
+    elif kind == "edge_distance":
+        edge_in = b.add_input("EdgeDistance", "FLOAT", 0.0, minimum=0.0, maximum=1.0, layer="coords")
+        raw = ("input", edge_in)
+    elif kind == "region":
+        reg_in = b.add_input("RegionMask", "FLOAT", 1.0, minimum=0.0, maximum=1.0, layer="coords")
+        raw = ("input", reg_in)
+    elif kind == "contact":
+        con_in = b.add_input("ContactMask", "FLOAT", 0.0, minimum=0.0, maximum=1.0, layer="coords")
+        raw = ("input", con_in)
+    elif kind == "orientation":
+        axis_v = {"x": [1.0, 0.0, 0.0], "y": [0.0, 1.0, 0.0], "z": [0.0, 0.0, 1.0]}[mask.axis or "z"]
+        dot_id = b.add_node(
+            f"{prefix}_orient_dot",
+            "VectorMath",
+            {"operation": "DOT_PRODUCT", "Vector_001": axis_v},
+            layer=mask_layer,
+        )
+        b.link("input", "ObjectNormal", dot_id, "Vector")
+        # Map [-1, 1] dot product to [0, 1].
+        add_id = b.add_node(
+            f"{prefix}_orient_shift", "Math", {"operation": "ADD", "Value_001": 1.0}, layer=mask_layer,
+        )
+        b.link(dot_id, "Value", add_id, "Value")
+        half_id = b.add_node(
+            f"{prefix}_orient_half", "Math", {"operation": "MULTIPLY", "Value_001": 0.5}, layer=mask_layer,
+        )
+        b.link(add_id, "Value", half_id, "Value")
+        raw = (half_id, "Value")
     elif kind == "height_band":
         axis_v = {"x": [1.0, 0.0, 0.0], "y": [0.0, 1.0, 0.0], "z": [0.0, 0.0, 1.0]}[mask.axis or "z"]
         sep_id = b.add_node(
@@ -2507,6 +2556,448 @@ def part_material_to_graph(
     )
 
 
+def _seed_offset_vec(seed: int) -> list[float]:
+    h = hashlib.sha256(f"sf_micro_seed:{seed}".encode()).digest()
+    vals = [((h[i] << 8) | h[i + 1]) / 65535.0 * 37.0 for i in (0, 2, 4)]
+    return [round(v, 5) for v in vals]
+
+
+def compile_micro_detail_material(
+    recipe: MaterialRecipe,
+    micro_layers: Sequence[Any] = (),
+    *,
+    intent: Any | None = None,
+    frequency_map: Any | None = None,
+    target_mode: str = "high_source",
+    surface_diff_normal_image_id: str | None = None,
+    micro_enabled: bool = True,
+    strict_frequency_check: bool = False,
+) -> MaterialGraph:
+    """Compile an F22 MaterialRecipe with F24 procedural micro layers and frequency-band protection.
+
+    * Enforces :class:`SurfaceIntent` so dirt/aging/scratches/wear cannot be
+      assigned without explicit user intent.
+    * Prevents double application: in ``high_source`` mode, any micro layer
+      whose ID is already in geometry/displacement or whose frequency lies
+      below ``frequency_map.mesh_cutoff_hz_m`` is stripped from the dense
+      normal chain (or raises ``DoubleApplicationError`` when strict).
+    * In ``render_target`` mode, wires ``surface_diff_normal_image_id`` (the
+      baked high->low surface difference normal map) before fine micro bumps.
+    * ``micro_enabled=False`` compiles an exact OFF baseline for close-up
+      grazing-light ON/OFF verification without altering the substrate.
+    """
+    from .microdetail import (
+        DoubleApplicationError,
+        FrequencyBandMap,
+        MicroLayerSpec,
+        SurfaceIntent,
+        validate_micro_layers_against_intent,
+    )
+
+    if target_mode not in ("high_source", "render_target"):
+        raise MaterialGraphError("target_mode must be 'high_source' or 'render_target'")
+
+    parsed_layers: list[MicroLayerSpec] = [
+        layer if isinstance(layer, MicroLayerSpec) else MicroLayerSpec.from_dict(layer)
+        for layer in micro_layers
+    ]
+    if intent is None:
+        eff_intent = SurfaceIntent()
+    elif isinstance(intent, SurfaceIntent):
+        eff_intent = intent
+    elif isinstance(intent, Mapping):
+        eff_intent = SurfaceIntent(
+            allow_dirt=bool(intent.get("allow_dirt", False)),
+            allow_aging=bool(intent.get("allow_aging", False)),
+            allow_wear=bool(intent.get("allow_wear", False)),
+            allow_scratches=bool(intent.get("allow_scratches", False)),
+            requested_effects=tuple(str(x) for x in intent.get("requested_effects", ())),
+        )
+    else:
+        raise MaterialGraphError("intent must be SurfaceIntent or mapping")
+
+    # Enforce intent guard for BOTH F24 micro layers AND F22 weathering coatings.
+    validate_micro_layers_against_intent(parsed_layers, eff_intent)
+    for coat in recipe.coatings:
+        if coat.kind in ("dirt", "wear", "chip") and not eff_intent.authorizes(coat.kind):
+            raise MaterialGraphError(
+                f"coating {coat.id!r} (kind={coat.kind!r}) refused without matching surface intent"
+            )
+
+    fmap: FrequencyBandMap | None = None
+    if frequency_map is not None:
+        fmap = (
+            frequency_map
+            if isinstance(frequency_map, FrequencyBandMap)
+            else FrequencyBandMap.from_dict(frequency_map)
+        )
+        fmap.validate_no_double_application()
+
+    # Determine active micro layers after frequency-band anti-double-counting filter.
+    active_layers: list[MicroLayerSpec] = []
+    excluded_layers: dict[str, str] = {}
+    if micro_enabled:
+        for layer in parsed_layers:
+            if target_mode == "high_source" and fmap is not None:
+                assigned = fmap.detail_assignments.get(layer.id)
+                layer_freq = float(layer.frequency_hz_m or (1.0 / layer.scale_m))
+                if assigned in ("geometry", "displacement"):
+                    reason = f"already represented by {assigned} in high_source"
+                    if strict_frequency_check:
+                        raise DoubleApplicationError(f"micro layer {layer.id!r}: {reason}")
+                    excluded_layers[layer.id] = reason
+                    continue
+                if fmap.mesh_cutoff_hz_m > 0.0 and layer_freq < fmap.mesh_cutoff_hz_m - 1e-6:
+                    reason = (
+                        f"frequency {layer_freq:.2f} cyc/m is below high_source mesh cutoff "
+                        f"{fmap.mesh_cutoff_hz_m:.2f} cyc/m"
+                    )
+                    if strict_frequency_check:
+                        raise DoubleApplicationError(f"micro layer {layer.id!r}: {reason}")
+                    excluded_layers[layer.id] = reason
+                    continue
+            active_layers.append(layer)
+
+    # Start from standard F22 compiled base graph if no micro layers and no baked surface diff.
+    if not active_layers and (target_mode != "render_target" or not surface_diff_normal_image_id):
+        base = compile_material_recipe(recipe)
+        meta = dict(base.metadata)
+        meta.update({
+            "target_mode": target_mode,
+            "micro_enabled": micro_enabled,
+            "applied_micro_layers": [],
+            "excluded_micro_layers": excluded_layers,
+            "frequency_map": fmap.to_dict() if fmap is not None else None,
+        })
+        return replace(base, metadata=meta)
+
+    # Build extended graph preserving F22 substrate & coatings, then chain micro layers + optional surface diff.
+    base_graph = compile_material_recipe(recipe)
+    b = _GraphBuilder()
+    b.inputs = list(base_graph.inputs)
+    b._input_names = {spec.name for spec in b.inputs}
+    b.nodes = [n for n in base_graph.nodes if n.id not in ("principled", "output")]
+    b.links = [lk for lk in base_graph.links if lk.to_node not in ("principled", "output")]
+
+    # Recover current color/roughness/metallic/normal/height wires feeding PrincipledBSDF.
+    bsdf_in_links = {
+        lk.to_socket: (lk.from_node, lk.from_socket) for lk in base_graph.links if lk.to_node == "principled"
+    }
+    out_in_links = {
+        lk.to_socket: (lk.from_node, lk.from_socket) for lk in base_graph.links if lk.to_node == "output"
+    }
+    orig_bsdf = next(n for n in base_graph.nodes if n.id == "principled")
+
+    cur_color = bsdf_in_links["Base Color"]
+    cur_rough = bsdf_in_links["Roughness"]
+    cur_metal = bsdf_in_links["Metallic"]
+    cur_normal = bsdf_in_links.get("Normal", ("input", "ObjectNormal"))
+    cur_height = out_in_links.get("Height")
+    color_is_const = base_graph.outputs["base_color"].is_constant if "base_color" in base_graph.outputs else False
+    rough_is_const = base_graph.outputs["roughness"].is_constant if "roughness" in base_graph.outputs else False
+    metal_is_const = base_graph.outputs["metallic"].is_constant if "metallic" in base_graph.outputs else False
+    normal_is_const = base_graph.outputs["normal"].is_constant if "normal" in base_graph.outputs else True
+    height_is_const = base_graph.outputs["height"].is_constant if "height" in base_graph.outputs else True
+
+    coords: tuple[str, str] = ("input", "Vector")
+    if any(n.id == "var_scale_apply" for n in b.nodes):
+        coords = ("var_scale_apply", "Vector")
+    elif any(n.id == "var_coord_add" for n in b.nodes):
+        coords = ("var_coord_add", "Vector")
+
+    layer_digests = dict(base_graph.layer_digests)
+
+    # Render-target surface-difference baked normal map (from high_source -> render_target).
+    if target_mode == "render_target" and surface_diff_normal_image_id:
+        _id(surface_diff_normal_image_id, "surface_diff_normal_image_id")
+        diff_tex = b.add_node(
+            "rt_surface_diff_tex",
+            "ImageTexture",
+            {
+                "image_id": surface_diff_normal_image_id,
+                "colorspace": "Non-Color",
+                "normal_convention": "opengl",
+            },
+            layer="micro:surface_diff",
+        )
+        b.link(coords[0], coords[1], diff_tex, "Vector")
+        diff_nrm = b.add_node("rt_surface_diff_nmap", "NormalMap", {"Strength": 1.0}, layer="micro:surface_diff")
+        b.link(diff_tex, "Color", diff_nrm, "Color")
+        cur_normal = (
+            (diff_nrm, "Normal")
+            if normal_is_const
+            else _combine_normals(b, "rt_diff", cur_normal, (diff_nrm, "Normal"), 0.5, "micro:surface_diff")
+        )
+        normal_is_const = False
+        layer_digests["micro:surface_diff"] = _canonical_digest({"image_id": surface_diff_normal_image_id})
+
+    # Compile each authorized micro layer into bounded shader nodes.
+    last_mask_sig = out_in_links.get("Mask")
+    for ml in active_layers:
+        safe = re.sub(r"[^A-Za-z0-9_]", "_", ml.id)
+        mlayer = f"micro:{ml.id}"
+        layer_digests[mlayer] = _canonical_digest(ml.to_dict())
+
+        # Physical coordinate transform with direction, anisotropy & deterministic seed offset.
+        aniso = ml.anisotropy
+        if ml.kind == "fibers":
+            aniso = max(aniso, 4.0)
+        elif ml.kind == "scratches":
+            aniso = max(aniso, 8.0)
+        sx = 1.0 / (ml.scale_m * aniso)
+        sy = 1.0 / ml.scale_m
+        sz = 1.0 / ml.scale_m
+        map_id = b.add_node(
+            f"m_{safe}_map",
+            "Mapping",
+            {
+                "Location": _seed_offset_vec(ml.seed),
+                "Rotation": [0.0, 0.0, math.radians(ml.direction_deg)],
+                "Scale": [sx, sy, sz],
+            },
+            layer=mlayer,
+        )
+        b.link(coords[0], coords[1], map_id, "Vector")
+
+        sig: tuple[str, str]
+        if ml.kind == "pores":
+            vor = b.add_node(
+                f"m_{safe}_vor", "Voronoi", {"Scale": 1.0, "Randomness": 0.9, "feature": "F1"}, layer=mlayer,
+            )
+            b.link(map_id, "Vector", vor, "Vector")
+            hi_stop = max(0.08, min(0.55, 0.16 + 0.28 * ml.density))
+            ramp = b.add_node(
+                f"m_{safe}_ramp",
+                "ColorRamp",
+                {
+                    "stops": [
+                        {"position": 0.0, "color": [0.0, 0.0, 0.0, 0.0]},
+                        {"position": hi_stop, "color": [1.0, 1.0, 1.0, 1.0]},
+                    ]
+                },
+                layer=mlayer,
+            )
+            b.link(vor, "Distance", ramp, "Fac")
+            sig = (ramp, "Alpha")
+        elif ml.kind == "fibers":
+            nz = b.add_node(
+                f"m_{safe}_fib",
+                "Noise",
+                {"Scale": 1.0, "Detail": 6.0, "Roughness": 0.6, "Distortion": 0.25},
+                layer=mlayer,
+            )
+            b.link(map_id, "Vector", nz, "Vector")
+            sig = (nz, "Fac")
+        elif ml.kind == "weave":
+            w1 = b.add_node(
+                f"m_{safe}_w1",
+                "Wave",
+                {"wave_type": "BANDS", "bands_direction": "X", "Scale": 1.0, "Detail": 1.0, "Distortion": 0.1},
+                layer=mlayer,
+            )
+            w2 = b.add_node(
+                f"m_{safe}_w2",
+                "Wave",
+                {"wave_type": "BANDS", "bands_direction": "Y", "Scale": 1.0, "Detail": 1.0, "Distortion": 0.1},
+                layer=mlayer,
+            )
+            b.link(map_id, "Vector", w1, "Vector")
+            b.link(map_id, "Vector", w2, "Vector")
+            wmix = b.add_node(f"m_{safe}_wmix", "Mix", {"data_type": "FLOAT", "Factor": 0.5}, layer=mlayer)
+            b.link(w1, "Fac", wmix, "A")
+            b.link(w2, "Fac", wmix, "B")
+            sig = (wmix, "Result")
+        elif ml.kind == "scratches":
+            vor = b.add_node(
+                f"m_{safe}_scr",
+                "Voronoi",
+                {"Scale": 1.0, "Randomness": 0.95, "feature": "DISTANCE_TO_EDGE"},
+                layer=mlayer,
+            )
+            b.link(map_id, "Vector", vor, "Vector")
+            edge_w = max(0.015, min(0.2, 0.02 + 0.08 * ml.density))
+            ramp = b.add_node(
+                f"m_{safe}_ramp",
+                "ColorRamp",
+                {
+                    "stops": [
+                        {"position": 0.0, "color": [0.0, 0.0, 0.0, 0.0]},
+                        {"position": edge_w, "color": [1.0, 1.0, 1.0, 1.0]},
+                    ]
+                },
+                layer=mlayer,
+            )
+            b.link(vor, "Distance", ramp, "Fac")
+            sig = (ramp, "Alpha")
+        else:  # wear_scuffs, dirt, aging
+            nz = b.add_node(
+                f"m_{safe}_nz",
+                "Noise",
+                {"Scale": 1.0, "Detail": 5.0, "Roughness": 0.65, "Distortion": 0.3},
+                layer=mlayer,
+            )
+            b.link(map_id, "Vector", nz, "Vector")
+            lo_s = max(0.05, 0.7 - 0.45 * ml.density)
+            hi_s = min(0.98, lo_s + 0.25)
+            ramp = b.add_node(
+                f"m_{safe}_ramp",
+                "ColorRamp",
+                {
+                    "stops": [
+                        {"position": lo_s, "color": [0.0, 0.0, 0.0, 0.0]},
+                        {"position": hi_s, "color": [1.0, 1.0, 1.0, 1.0]},
+                    ]
+                },
+                layer=mlayer,
+            )
+            b.link(nz, "Fac", ramp, "Fac")
+            sig = (ramp, "Alpha")
+
+        # Optional distribution / physical mask modulation.
+        dist_mask: tuple[str, str] | None = None
+        if ml.mask_kind is not None and ml.mask_kind in MASK_KINDS:
+            dist_mask = _build_mask_nodes(b, f"m_{safe}_pm", MaskSpec(kind=ml.mask_kind), coords, mlayer)
+        elif ml.distribution == "edge_biased":
+            edge_in = b.add_input("EdgeDistance", "FLOAT", 0.0, minimum=0.0, maximum=1.0, layer="coords")
+            dist_mask = ("input", edge_in)
+        elif ml.distribution == "crevice_biased":
+            acc_in = b.add_input("Accessibility", "FLOAT", 1.0, minimum=0.0, maximum=1.0, layer="coords")
+            inv_acc = b.add_node(f"m_{safe}_crev", "Math", {"operation": "SUBTRACT", "Value": 1.0}, layer=mlayer)
+            b.link("input", acc_in, inv_acc, "Value_001")
+            dist_mask = (inv_acc, "Value")
+        elif ml.distribution == "contact_biased":
+            con_in = b.add_input("ContactMask", "FLOAT", 0.0, minimum=0.0, maximum=1.0, layer="coords")
+            dist_mask = ("input", con_in)
+        elif ml.distribution == "clustered":
+            c_map = b.add_node(
+                f"m_{safe}_cmap",
+                "Mapping",
+                {"Location": _seed_offset_vec(ml.seed + 71), "Scale": [0.2 / ml.scale_m] * 3},
+                layer=mlayer,
+            )
+            b.link(coords[0], coords[1], c_map, "Vector")
+            c_nz = b.add_node(f"m_{safe}_cnz", "Noise", {"Scale": 1.0, "Detail": 2.0}, layer=mlayer)
+            b.link(c_map, "Vector", c_nz, "Vector")
+            dist_mask = (c_nz, "Fac")
+
+        if dist_mask is not None:
+            m_mul = b.add_node(f"m_{safe}_mod", "Math", {"operation": "MULTIPLY"}, layer=mlayer)
+            b.link(sig[0], sig[1], m_mul, "Value")
+            b.link(dist_mask[0], dist_mask[1], m_mul, "Value_001")
+            sig = (m_mul, "Value")
+            last_mask_sig = dist_mask
+
+        # Relief -> chained directional Bump (strictly obeying physical amplitude_m!).
+        if ml.amplitude_m > 0.0:
+            amp_in = b.add_input(
+                f"{ml.id} Relief Distance", "FLOAT", ml.amplitude_m, minimum=0.0, maximum=MAX_RELIEF_M, layer=mlayer,
+            )
+            bmp = b.add_node(f"m_{safe}_bump", "Bump", {"Strength": 1.0}, layer=mlayer)
+            b.link("input", amp_in, bmp, "Distance")
+            b.link(sig[0], sig[1], bmp, "Height")
+            b.link(cur_normal[0], cur_normal[1], bmp, "Normal")
+            cur_normal = (bmp, "Normal")
+            normal_is_const = False
+            cur_height = sig
+            height_is_const = False
+
+        # Roughness modulation (clamped to [0, 1]).
+        if abs(ml.roughness_delta) > 1e-6:
+            r_sc = b.add_node(
+                f"m_{safe}_rdelta", "Math", {"operation": "MULTIPLY", "Value_001": ml.roughness_delta}, layer=mlayer,
+            )
+            b.link(sig[0], sig[1], r_sc, "Value")
+            r_add = b.add_node(
+                f"m_{safe}_radd", "Math", {"operation": "ADD", "use_clamp": True}, layer=mlayer,
+            )
+            b.link(cur_rough[0], cur_rough[1], r_add, "Value")
+            b.link(r_sc, "Value", r_add, "Value_001")
+            cur_rough = (r_add, "Value")
+            rough_is_const = False
+
+        # Optional micro color tinting (e.g. darkened pores or edge scuff tint).
+        if ml.color_tint is not None:
+            tint_lin = srgb_to_linear(ml.color_tint)
+            tint_in = b.add_input(f"{ml.id} Tint", "RGBA", tint_lin, layer=mlayer)
+            cmix = b.add_node(f"m_{safe}_cmix", "Mix", {"data_type": "RGBA"}, layer=mlayer)
+            b.link(sig[0], sig[1], cmix, "Factor")
+            b.link(cur_color[0], cur_color[1], cmix, "A")
+            b.link("input", tint_in, cmix, "B")
+            cur_color = (cmix, "Result")
+            color_is_const = False
+
+    # Re-attach PrincipledBSDF and GroupOutput cleanly.
+    bsdf_id = b.add_node("principled", "PrincipledBSDF", dict(orig_bsdf.params), layer="output")
+    b.link(cur_color[0], cur_color[1], bsdf_id, "Base Color")
+    b.link(cur_rough[0], cur_rough[1], bsdf_id, "Roughness")
+    b.link(cur_metal[0], cur_metal[1], bsdf_id, "Metallic")
+    if not normal_is_const:
+        b.link(cur_normal[0], cur_normal[1], bsdf_id, "Normal")
+    for extra_sock in ("Coat Weight", "Coat Roughness", "Coat Normal"):
+        if extra_sock in bsdf_in_links:
+            src_n, src_s = bsdf_in_links[extra_sock]
+            b.link(src_n, src_s, bsdf_id, extra_sock)
+
+    b.add_node("output", "GroupOutput", {}, layer="output")
+    b.link(bsdf_id, "BSDF", "output", "BSDF")
+
+    bc_const = base_graph.outputs["base_color"].constant_value if "base_color" in base_graph.outputs else None
+    rg_const = base_graph.outputs["roughness"].constant_value if "roughness" in base_graph.outputs else None
+    mt_const = base_graph.outputs["metallic"].constant_value if "metallic" in base_graph.outputs else None
+    outputs: dict[str, OutputChannel] = {}
+    channel_wires: dict[str, tuple[tuple[str, str], bool, Any]] = {
+        "base_color": (cur_color, color_is_const, bc_const),
+        "roughness": (cur_rough, rough_is_const, rg_const),
+        "metallic": (cur_metal, metal_is_const, mt_const),
+        "normal": (cur_normal, normal_is_const, (0.0, 0.0, 1.0)),
+        "height": (cur_height or ("input", "AO"), height_is_const, 0.0),
+        "ao": (("input", "AO"), False, None),
+        "curvature": (("input", "Curvature"), False, None),
+        "mask": (last_mask_sig or ("input", "ObjectRandom"), last_mask_sig is None, 0.0),
+    }
+    for ch_name in recipe.outputs:
+        spec = BAKE_OUTPUT_SPECS[ch_name]
+        wire, is_const, const_val = channel_wires[ch_name]
+        outputs[ch_name] = OutputChannel(
+            name=ch_name,
+            socket_name=spec["socket_name"],
+            socket_type=spec["socket_type"],
+            colorspace=spec["colorspace"],
+            units=spec["units"],
+            linear_data=spec["linear_data"],
+            is_constant=is_const,
+            constant_value=const_val if is_const else None,
+        )
+        b.link(wire[0], wire[1], "output", spec["socket_name"])
+
+    meta = dict(base_graph.metadata)
+    meta.update({
+        "target_mode": target_mode,
+        "micro_enabled": micro_enabled,
+        "applied_micro_layers": [ml.id for ml in active_layers],
+        "excluded_micro_layers": excluded_layers,
+        "frequency_map": fmap.to_dict() if fmap is not None else None,
+        "surface_diff_normal_image_id": surface_diff_normal_image_id if target_mode == "render_target" else None,
+    })
+    graph = MaterialGraph(
+        id=base_graph.id,
+        version=base_graph.version,
+        physical_scale_m=base_graph.physical_scale_m,
+        coordinates=base_graph.coordinates,
+        inputs=tuple(b.inputs),
+        nodes=tuple(b.nodes),
+        links=tuple(b.links),
+        outputs=outputs,
+        layer_digests=layer_digests,
+        variation=base_graph.variation,
+        require_visible_pattern=recipe.require_visible_pattern,
+        recipe=base_graph.recipe,
+        metadata=meta,
+    )
+    validate_material_graph(graph)
+    return graph
+
+
 # --------------------------------------------------------------------------- LLM layer-intent schema & parser
 
 
@@ -2820,6 +3311,7 @@ def parse_material_graph(value: object) -> MaterialGraph:
             variation=variation,
             require_visible_pattern=bool(value.get("require_visible_pattern", False)),
             recipe=dict(value["recipe"]) if isinstance(value.get("recipe"), Mapping) else None,
+            metadata=dict(value["metadata"]) if isinstance(value.get("metadata"), Mapping) else {},
         )
     except (KeyError, TypeError, PartMaterialError) as exc:
         raise MaterialGraphError(f"malformed MaterialGraph: {exc}") from exc

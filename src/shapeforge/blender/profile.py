@@ -65,6 +65,7 @@ ASSEMBLY_METHODS = frozenset({
     "render",
     "export",
     "export_part_materials_glb",
+    "bake_pbr_job",
     "health_check",
 })
 ASSEMBLY_PRIMITIVES = frozenset({"PLANE"})
@@ -86,7 +87,7 @@ _DEFAULT_MESH_LIMITS = (_MAX_CODE_MESH_VERTICES, _MAX_CODE_MESH_FACES)
 _STRICT_KEYS: ContextVar[bool] = ContextVar("shapeforge_profile_strict", default=False)
 
 _TRANSFORM_KEYS = frozenset({"location", "rotation", "scale"})
-_CAMERA_PARAM_KEYS = frozenset({"location", "rotation", "focal_length", "ortho_scale"})
+_CAMERA_PARAM_KEYS = frozenset({"location", "rotation", "focal_length", "ortho_scale", "clip_start"})
 _RENDER_SETTING_KEYS = frozenset({"engine", "resolution_x", "resolution_y", "samples", "denoise"})
 
 
@@ -258,7 +259,7 @@ def _mesh_triangles(params: dict[str, Any], *, assembly: bool, state_triangles: 
         label,
         {"name", "vertices", "faces", "uvs", "uv_layer", "bake_uvs", "profile_uvs", "seams",
          "normals", "transform", "smooth_angle", "part_material", "material_graph", "region_materials",
-         "texture_paths", "instances", "pattern_m", "array_tree"},
+         "texture_paths", "mesh_attributes", "instances", "pattern_m", "array_tree"},
     )
     if "name" in params:
         _name(params["name"], "name", assembly=assembly)
@@ -378,6 +379,16 @@ def _mesh_triangles(params: dict[str, Any], *, assembly: bool, state_triangles: 
                 raise ProfileError(f"texture_paths[{img_id!r}] must not contain parent '..' segments")
             if assembly and not p.is_absolute():
                 raise ProfileError(f"texture_paths[{img_id!r}] must be an absolute path")
+    if "mesh_attributes" in params:
+        attrs = _object(params["mesh_attributes"], "mesh_attributes")
+        if len(attrs) > 16:
+            raise ProfileError("mesh_attributes exceeds the 16-attribute limit")
+        for attr_name, values in attrs.items():
+            _name(attr_name, "mesh_attributes key", assembly=True)
+            if not isinstance(values, list) or len(values) != len(vertices):
+                raise ProfileError(f"mesh_attributes[{attr_name!r}] must have one float per vertex ({len(vertices)})")
+            for idx, v in enumerate(values):
+                _number(v, f"mesh_attributes[{attr_name!r}][{idx}]", minimum=-1e6, maximum=1e6)
     return triangles
 
 
@@ -414,6 +425,8 @@ def _validate_camera(params: dict[str, Any], *, assembly: bool) -> None:
         _number(settings["focal_length"], "params.focal_length", minimum=1.0, maximum=5000.0)
     if "ortho_scale" in settings:
         _number(settings["ortho_scale"], "params.ortho_scale", minimum=0.001, maximum=1_000_000.0)
+    if "clip_start" in settings:
+        _number(settings["clip_start"], "params.clip_start", minimum=0.0001, maximum=10.0)
 
 
 def _validate_lighting(params: dict[str, Any], *, assembly: bool) -> None:
@@ -598,6 +611,18 @@ def _validate_bevel(params: dict[str, Any], *, assembly: bool) -> None:
     _number(params.get("profile", 0.5), "profile", minimum=0.0, maximum=1.0)
 
 
+def _validate_bake_pbr_job(params: dict[str, Any], *, assembly: bool, root: Path | None) -> None:
+    _keys(params, "bake_pbr_job", {"job", "output_dir", "glb_path", "cache_dir", "validate_maps"})
+    _object(params.get("job"), "job")
+    confined_path(params.get("output_dir"), "output_dir", root)
+    if params.get("glb_path") is not None:
+        confined_path(params.get("glb_path"), "glb_path", root)
+    if params.get("cache_dir") is not None:
+        confined_path(params.get("cache_dir"), "cache_dir", root)
+    if "validate_maps" in params:
+        _boolean(params["validate_maps"], "validate_maps")
+
+
 def _validate_procedural_material(params: dict[str, Any], *, assembly: bool) -> None:
     _keys(params, "add_procedural_material", {"material", "object_name"})
     material = params.get("material")
@@ -695,6 +720,13 @@ def _validate_core(
         return _mesh_triangles(params, assembly=assembly is not None, state_triangles=tracked.triangles)
     if method == "export_part_materials_glb":
         _validate_part_export(
+            params,
+            assembly=assembly is not None,
+            root=assembly.root if assembly is not None else None,
+        )
+        return 0
+    if method == "bake_pbr_job":
+        _validate_bake_pbr_job(
             params,
             assembly=assembly is not None,
             root=assembly.root if assembly is not None else None,

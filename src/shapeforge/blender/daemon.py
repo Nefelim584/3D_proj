@@ -453,6 +453,21 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
 
         bind_profile_coordinates(obj, params["profile_uvs"])
 
+    mesh_attributes_value = params.get("mesh_attributes")
+    mesh_attr_names: list[str] = []
+    if isinstance(mesh_attributes_value, dict):
+        for attr_name, attr_values in mesh_attributes_value.items():
+            if len(attr_values) != len(mesh.vertices):
+                raise JsonRpcError(
+                    INVALID_PARAMETER,
+                    f"mesh_attributes[{attr_name!r}] length ({len(attr_values)}) != "
+                    f"vertex count ({len(mesh.vertices)})",
+                )
+            attr = mesh.attributes.new(str(attr_name), "FLOAT", "POINT")
+            for item, val in zip(attr.data, attr_values, strict=True):
+                item.value = float(val)
+            mesh_attr_names.append(str(attr_name))
+
     _apply_transform(obj, transform)
 
     material_graph_value = params.get("material_graph")
@@ -473,11 +488,18 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
                 s_names = region_materials_value.get("surface_names", [])
                 face_labels = [s_names[idx] for idx in groups]
             compiled_mats = {
-                str(mid): create_graph_material(spec, reuse_shared=True, texture_paths=texture_paths_value)
+                str(mid): create_graph_material(
+                    spec, reuse_shared=True, texture_paths=texture_paths_value, mesh_attributes=mesh_attr_names,
+                )
                 for mid, spec in mats_raw.items()
             }
             default_mat = (
-                create_graph_material(material_graph_value, reuse_shared=True, texture_paths=texture_paths_value)
+                create_graph_material(
+                    material_graph_value,
+                    reuse_shared=True,
+                    texture_paths=texture_paths_value,
+                    mesh_attributes=mesh_attr_names,
+                )
                 if material_graph_value is not None
                 else None
             )
@@ -499,7 +521,10 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
 
         try:
             part_material = create_graph_material(
-                material_graph_value, reuse_shared=True, texture_paths=texture_paths_value,
+                material_graph_value,
+                reuse_shared=True,
+                texture_paths=texture_paths_value,
+                mesh_attributes=mesh_attr_names,
             )
             assign_part_material(obj, part_material)
             node_types = material_node_types(part_material)
@@ -1003,6 +1028,8 @@ def set_camera(params: dict[str, Any]) -> dict[str, Any]:
         cam.data.lens = camera_params["focal_length"]
     if "ortho_scale" in camera_params:
         cam.data.ortho_scale = camera_params["ortho_scale"]
+    # Support close-up macro inspections (< 0.1 m) without clipping by Blender's 10 cm default near plane.
+    cam.data.clip_start = float(camera_params.get("clip_start", 0.001))
 
     bpy.context.scene.camera = cam
 
@@ -1058,6 +1085,44 @@ def set_lighting(params: dict[str, Any]) -> dict[str, Any]:
         rim.data.spot_blend = 0.5
         _aim_at_origin(rim)
         lights.append(rim.name)
+
+    elif rig == "GRAZING":
+        surf_pt = Vector(rig_params.get("surface_point", (0.0, 0.0, 0.0)))
+        surf_n = Vector(rig_params.get("surface_normal", (0.0, 0.0, 1.0)))
+        if surf_n.length <= 1e-9:
+            surf_n = Vector((0.0, 0.0, 1.0))
+        surf_n.normalize()
+        ref = Vector((1.0, 0.0, 0.0)) if abs(surf_n.x) < 0.9 else Vector((0.0, 1.0, 0.0))
+        t1 = surf_n.cross(ref).normalized()
+        t2 = surf_n.cross(t1).normalized()
+        az = math.radians(float(rig_params.get("azimuth_deg", 0.0)))
+        el = math.radians(float(rig_params.get("elevation_deg", 14.0)))
+        tangent_dir = (t1 * math.cos(az) + t2 * math.sin(az)).normalized()
+        light_dir = (tangent_dir * math.cos(el) + surf_n * math.sin(el)).normalized()
+        key_loc = surf_pt + light_dir * 3.0
+
+        bpy.ops.object.light_add(type="SUN", location=tuple(key_loc))
+        key = bpy.context.active_object
+        key.name = "GrazingKeyLight"
+        key.data.energy = float(rig_params.get("key_energy", 6.0))
+        key.data.angle = math.radians(1.5)
+        aim_dir = surf_pt - key_loc
+        if aim_dir.length > 1e-9:
+            key.rotation_euler = aim_dir.to_track_quat("-Z", "Y").to_euler()
+        lights.append(key.name)
+
+        fill_energy = float(rig_params.get("fill_energy", 0.15))
+        if fill_energy > 0.0:
+            fill_loc = surf_pt + surf_n * 3.0
+            bpy.ops.object.light_add(type="SUN", location=tuple(fill_loc))
+            fill = bpy.context.active_object
+            fill.name = "GrazingFillLight"
+            fill.data.energy = fill_energy
+            fill.data.angle = math.radians(30.0)
+            f_dir = surf_pt - fill_loc
+            if f_dir.length > 1e-9:
+                fill.rotation_euler = f_dir.to_track_quat("-Z", "Y").to_euler()
+            lights.append(fill.name)
 
     elif rig == "HDRI":
         hdri_path = rig_params.get("hdri_path")
@@ -1262,6 +1327,34 @@ def export_part_materials_glb_op(params: dict[str, Any]) -> dict[str, Any]:
     if not path.is_file() or path.stat().st_size == 0:
         raise JsonRpcError(EXECUTION_FAILED, "Blender reported success but did not write the GLB preview")
     return result
+
+
+@register_method("bake_pbr_job")
+def bake_pbr_job_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Execute one F25 PBR BakeJob (same-mesh or High->Low projection, ORM glTF, cache & audit)."""
+    from shapeforge.bake import BakeCancelledError, BakeError
+    from shapeforge.blender.bake import execute_bake_job
+
+    job_spec = params.get("job")
+    output_dir = params.get("output_dir")
+    if not isinstance(job_spec, dict):
+        raise JsonRpcError(INVALID_PARAMETER, "job must be an object")
+    if not isinstance(output_dir, str) or not output_dir:
+        raise JsonRpcError(INVALID_PARAMETER, "output_dir is required")
+    try:
+        return execute_bake_job(
+            job_spec,
+            output_dir=Path(output_dir),
+            glb_path=Path(params["glb_path"]) if params.get("glb_path") else None,
+            cache_dir=Path(params["cache_dir"]) if params.get("cache_dir") else None,
+            validate_maps=bool(params.get("validate_maps", True)),
+        )
+    except (BakeError, ValueError) as exc:
+        raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
+    except BakeCancelledError as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Bake cancelled: {exc}") from exc
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Bake job failed: {exc}") from exc
 
 
 @register_method("health_check")

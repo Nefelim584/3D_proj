@@ -88,6 +88,9 @@ class DetailLedger(RecipeModel):
     skipped: dict[Tag, str] = Field(default_factory=dict)
     #: A required feature that could not be built is a design failure, not decor.
     required_failed: dict[Tag, str] = Field(default_factory=dict)
+    #: F24 extended physical detail specs and applied frequency-band allocation.
+    micro_specs: dict[Tag, dict[str, Any]] = Field(default_factory=dict)
+    frequency_bands: dict[str, Any] = Field(default_factory=dict)
 
     def refuse(self, feature: str, priority: Priority, reason: str) -> None:
         self.skipped[feature] = reason

@@ -427,15 +427,20 @@ def create_graph_material(
     reuse_shared: bool = True,
     texture_paths: Mapping[str, str | Path] | None = None,
     pack_images: bool = True,
+    mesh_attributes: Sequence[str] | None = None,
 ) -> bpy.types.Material:
     """Create or reuse one Blender Material backed by an editable F22 ShaderNodeGroup."""
     graph = _coerce_graph(value)
     digest = graph.digest()
+    attr_set = frozenset(str(a) for a in (mesh_attributes or ()))
     tex_digest = (
         hashlib.sha256(
-            json.dumps({str(k): str(Path(v).resolve()) for k, v in sorted(texture_paths.items())}).encode()
+            json.dumps({
+                "textures": {str(k): str(Path(v).resolve()) for k, v in sorted((texture_paths or {}).items())},
+                "attrs": sorted(attr_set),
+            }).encode()
         ).hexdigest()[:16]
-        if texture_paths
+        if (texture_paths or attr_set)
         else ""
     )
     mat_name = name or f"SF_Mat_{graph.id}"
@@ -517,19 +522,49 @@ def create_graph_material(
         rand_in = resolve_blender_socket(group_node, "ObjectRandom", is_output=False, node_id=group_node.name)
         links.new(obj_info.outputs["Random"], rand_in)
 
-        # Geometric AO & Curvature inputs.
-        ao_node = nodes.new("ShaderNodeAmbientOcclusion")
-        ao_node.name = "SF_SurfaceAO"
-        ao_node.samples = 4
-        ao_node.location = (-500, -240)
+        # Physical-scale F24 mesh mask attributes (mesh-density invariant) with geometric fallbacks.
         ao_in = resolve_blender_socket(group_node, "AO", is_output=False, node_id=group_node.name)
-        links.new(ao_node.outputs["AO"], ao_in)
+        if "sf_mask_accessibility" in attr_set:
+            ao_attr = nodes.new("ShaderNodeAttribute")
+            ao_attr.name = "SF_PhysicalAccessibility"
+            ao_attr.attribute_name = "sf_mask_accessibility"
+            ao_attr.location = (-500, -240)
+            links.new(ao_attr.outputs["Fac"], ao_in)
+        else:
+            ao_node = nodes.new("ShaderNodeAmbientOcclusion")
+            ao_node.name = "SF_SurfaceAO"
+            ao_node.samples = 4
+            ao_node.location = (-500, -240)
+            links.new(ao_node.outputs["AO"], ao_in)
 
-        geom_node = nodes.new("ShaderNodeNewGeometry")
-        geom_node.name = "SF_SurfaceCurvature"
-        geom_node.location = (-500, -400)
         curv_in = resolve_blender_socket(group_node, "Curvature", is_output=False, node_id=group_node.name)
-        links.new(geom_node.outputs["Pointiness"], curv_in)
+        if "sf_mask_curvature" in attr_set:
+            curv_attr = nodes.new("ShaderNodeAttribute")
+            curv_attr.name = "SF_PhysicalCurvature"
+            curv_attr.attribute_name = "sf_mask_curvature"
+            curv_attr.location = (-500, -400)
+            links.new(curv_attr.outputs["Fac"], curv_in)
+        else:
+            geom_node = nodes.new("ShaderNodeNewGeometry")
+            geom_node.name = "SF_SurfaceCurvature"
+            geom_node.location = (-500, -400)
+            links.new(geom_node.outputs["Pointiness"], curv_in)
+
+        # Optional F24 physical mask sockets exposed on the NodeGroup.
+        opt_attr_map = (
+            ("Accessibility", "sf_mask_accessibility", -560),
+            ("EdgeDistance", "sf_mask_edge_dist", -680),
+            ("RegionMask", "sf_mask_region", -800),
+            ("ContactMask", "sf_mask_contact", -920),
+        )
+        for sock_name, attr_name, loc_y in opt_attr_map:
+            dst_sock = group_node.inputs.get(sock_name)
+            if dst_sock is not None and attr_name in attr_set:
+                attr_node = nodes.new("ShaderNodeAttribute")
+                attr_node.name = f"SF_Attr_{sock_name}"
+                attr_node.attribute_name = attr_name
+                attr_node.location = (-500, loc_y)
+                links.new(attr_node.outputs["Fac"], dst_sock)
 
         bsdf_out = resolve_blender_socket(group_node, "BSDF", is_output=True, node_id=group_node.name)
         links.new(bsdf_out, output.inputs["Surface"])
