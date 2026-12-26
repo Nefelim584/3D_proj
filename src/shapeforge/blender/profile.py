@@ -256,8 +256,9 @@ def _mesh_triangles(params: dict[str, Any], *, assembly: bool, state_triangles: 
     _keys(
         params,
         label,
-        {"name", "vertices", "faces", "uvs", "normals", "transform", "smooth_angle", "part_material",
-         "instances", "pattern_m", "array_tree"},
+        {"name", "vertices", "faces", "uvs", "uv_layer", "bake_uvs", "profile_uvs", "seams",
+         "normals", "transform", "smooth_angle", "part_material", "material_graph", "region_materials",
+         "texture_paths", "instances", "pattern_m", "array_tree"},
     )
     if "name" in params:
         _name(params["name"], "name", assembly=assembly)
@@ -325,23 +326,58 @@ def _mesh_triangles(params: dict[str, Any], *, assembly: bool, state_triangles: 
             raise ProfileError("pattern_m must have one coordinate per prototype vertex")
         for i, coord in enumerate(coords):
             _vec3(coord, f"pattern_m[{i}]")
-    for key in ("uvs", "normals"):
+    total_corners = sum(len(face) for face in faces)
+    max_corners = max(max_vertices, max_faces * 3)
+    if "uv_layer" in params:
+        _name(params["uv_layer"], "uv_layer", assembly=assembly)
+    for key in ("uvs", "bake_uvs", "profile_uvs"):
         values = params.get(key)
         if values is None:
             continue
-        if not isinstance(values, list) or len(values) > max_vertices:
-            raise ProfileError(f"{key} must be a list with at most {max_vertices} entries")
+        if not isinstance(values, list) or len(values) > max_corners:
+            raise ProfileError(f"{key} must be a list with at most {max_corners} entries")
+        if len(values) not in (len(vertices), total_corners):
+            raise ProfileError(f"{key} must match vertex count ({len(vertices)}) or corner count ({total_corners})")
         for index, item in enumerate(values):
-            if key == "uvs":
-                _vec2(item, f"{key}[{index}]")
-            else:
-                _vec3(item, f"{key}[{index}]", limit=_MAX_UV)
+            _vec2(item, f"{key}[{index}]")
+    if "seams" in params:
+        seams = params["seams"]
+        if not isinstance(seams, list) or len(seams) > max_corners:
+            raise ProfileError(f"seams must be a list with at most {max_corners} edge pairs")
+        for index, edge in enumerate(seams):
+            if not isinstance(edge, list) or len(edge) != 2:
+                raise ProfileError(f"seams[{index}] must be a two-index edge pair")
+            for end_i, v_idx in enumerate(edge):
+                if type(v_idx) is not int or not 0 <= v_idx < len(vertices):
+                    raise ProfileError(f"seams[{index}][{end_i}] must index a declared vertex")
+    normals = params.get("normals")
+    if normals is not None:
+        if not isinstance(normals, list) or len(normals) > max_vertices:
+            raise ProfileError(f"normals must be a list with at most {max_vertices} entries")
+        for index, item in enumerate(normals):
+            _vec3(item, f"normals[{index}]", limit=_MAX_UV)
     if "smooth_angle" in params:
         _number(params["smooth_angle"], "smooth_angle", minimum=0.0, maximum=180.0)
     if "transform" in params:
         _transform(params["transform"])
     if "part_material" in params:
         _object(params["part_material"], "part_material")
+    if "material_graph" in params:
+        _object(params["material_graph"], "material_graph")
+    if "region_materials" in params:
+        _object(params["region_materials"], "region_materials")
+    if "texture_paths" in params:
+        tex_paths = _object(params["texture_paths"], "texture_paths")
+        if len(tex_paths) > 64:
+            raise ProfileError("texture_paths exceeds the 64-entry limit")
+        for img_id, raw_path in tex_paths.items():
+            _text(img_id, "texture_paths key", max_chars=MAX_ASSEMBLY_NAME_CHARS)
+            text = _text(raw_path, f"texture_paths[{img_id!r}]", max_chars=MAX_PATH_CHARS)
+            p = Path(text)
+            if ".." in p.parts:
+                raise ProfileError(f"texture_paths[{img_id!r}] must not contain parent '..' segments")
+            if assembly and not p.is_absolute():
+                raise ProfileError(f"texture_paths[{img_id!r}] must be an absolute path")
     return triangles
 
 
@@ -426,11 +462,21 @@ def _validate_export(params: dict[str, Any], *, assembly: bool, root: Path | Non
 
 
 def _validate_part_export(params: dict[str, Any], *, assembly: bool, root: Path | None) -> None:
-    _keys(params, "export_part_materials_glb", {"path", "objects", "resolution"})
+    _keys(params, "export_part_materials_glb", {"path", "objects", "resolution", "part_resolutions"})
     resolution = params.get("resolution", 512)
     # The daemon cannot raise the executor ceiling from any scene or request field.
     if isinstance(resolution, bool) or not isinstance(resolution, int) or not 1 <= resolution <= 512:
         raise ProfileError("bake resolution must be an integer between 1 and 512")
+    if "part_resolutions" in params:
+        overrides = _object(params["part_resolutions"], "part_resolutions")
+        if len(overrides) > MAX_OBJECTS:
+            raise ProfileError(f"part_resolutions exceeds the {MAX_OBJECTS}-object limit")
+        for obj_name, obj_res in overrides.items():
+            _name(obj_name, "part_resolutions key", assembly=assembly)
+            if isinstance(obj_res, bool) or not isinstance(obj_res, int) or not 1 <= obj_res <= 512:
+                raise ProfileError(
+                    f"part_resolutions[{obj_name!r}] must be an integer between 1 and 512"
+                )
     confined_path(params.get("path"), "path", root)
     objects = params.get("objects")
     if not isinstance(objects, list) or not objects:

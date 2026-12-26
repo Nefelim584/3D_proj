@@ -305,3 +305,55 @@ def test_export_refuses_to_clear_a_running_scene(tmp_path: Path) -> None:
             await client.stop_daemon()
 
     asyncio.run(scenario())
+
+
+def test_fix32_default_export_uses_three_quarter_camera_and_aimed_three_point_lights(tmp_path: Path) -> None:
+    """FIX-32: default export frames a 3/4 angle and aims KeyLight/FillLight/RimLight at the origin."""
+    import subprocess
+
+    from shapeforge.assembly_export import DEFAULT_RENDER_SETTINGS
+
+    assert BLENDER is not None
+    doc = _document()
+    doc["render_settings"] = {
+        "render": {"engine": "CYCLES", "resolution_x": 240, "resolution_y": 160, "samples": 2, "denoise": False},
+        "camera": dict(DEFAULT_RENDER_SETTINGS["camera"]),
+        "lighting": dict(DEFAULT_RENDER_SETTINGS["lighting"]),
+    }
+    scene = parse_scene_document(doc)
+    result = asyncio.run(export_scene(scene, tmp_path, BLENDER))
+    assert Path(result["render"]).is_file()
+
+    inspect_code = "\n".join([
+        "import bpy, json, math",
+        "from mathutils import Vector",
+        "out = {}",
+        "for name in ('KeyLight', 'FillLight', 'RimLight'):",
+        "    obj = bpy.data.objects[name]",
+        "    emit = (obj.matrix_world.to_3x3() @ Vector((0, 0, -1))).normalized()",
+        "    to_origin = (-obj.location).normalized()",
+        "    out[name] = {",
+        "        'type': obj.data.type,",
+        "        'emit': list(emit),",
+        "        'dot_origin': emit.dot(to_origin),",
+        "        'angle_deg': math.degrees(getattr(obj.data, 'angle', 0.0)),",
+        "    }",
+        "print('LIGHT_INFO:' + json.dumps(out))",
+    ])
+    proc = subprocess.run(
+        [BLENDER, "--background", result["blend"], "--python-expr", inspect_code],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    line = next(row for row in proc.stdout.splitlines() if row.startswith("LIGHT_INFO:"))
+    lights = json.loads(line.removeprefix("LIGHT_INFO:"))
+
+    assert set(lights) == {"KeyLight", "FillLight", "RimLight"}
+    # KeyLight must shine diagonally downward (NOT straight down -Z) toward back-right (+X, +Y, -Z).
+    key_emit = lights["KeyLight"]["emit"]
+    assert lights["KeyLight"]["type"] == "SUN"
+    assert key_emit[0] > 0.2 and key_emit[1] > 0.2 and -0.85 < key_emit[2] < -0.35
+    assert lights["KeyLight"]["dot_origin"] > 0.999
+    assert lights["KeyLight"]["angle_deg"] == pytest.approx(5.0, abs=0.1)
+    # FillLight and RimLight must also aim directly toward the origin.
+    assert lights["FillLight"]["dot_origin"] > 0.999
+    assert lights["RimLight"]["dot_origin"] > 0.999

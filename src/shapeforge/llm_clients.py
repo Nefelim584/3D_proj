@@ -33,6 +33,7 @@ _SLOT_ERASE_TIMEOUT_SECONDS = 5.0
 _IDENTITY_ENCODING = {"accept-encoding": "identity"}
 _SEED_MODULUS = 2**31 - 1
 _SEED_OFFSET: ContextVar[int] = ContextVar("_llm_seed_offset", default=0)
+_THINKING: ContextVar[bool | None] = ContextVar("_llm_thinking", default=None)
 
 
 @contextmanager
@@ -46,6 +47,19 @@ def llm_seed_offset(offset: int) -> Iterator[None]:
         yield
     finally:
         _SEED_OFFSET.reset(token)
+
+
+@contextmanager
+def llm_thinking(enabled: bool | None) -> Iterator[None]:
+    """Override ``chat_template_kwargs.enable_thinking`` for this async task when configured."""
+    if enabled is None:
+        yield
+        return
+    token = _THINKING.set(enabled)
+    try:
+        yield
+    finally:
+        _THINKING.reset(token)
 
 
 class LLMError(RuntimeError):
@@ -163,6 +177,10 @@ class OpenAICompatibleClient(LLMClient):
         base_seed = payload.get("seed")
         if seed_offset > 0 and type(base_seed) is int and base_seed >= 0:
             payload["seed"] = (base_seed + seed_offset) % _SEED_MODULUS
+        thinking = _THINKING.get()
+        template_kwargs = payload.get("chat_template_kwargs")
+        if thinking is not None and isinstance(template_kwargs, dict) and "enable_thinking" in template_kwargs:
+            payload["chat_template_kwargs"] = {**template_kwargs, "enable_thinking": thinking}
         if response_format is not None:
             # Per-call grammar; other calls keep the configured JSON mode.
             payload["response_format"] = response_format

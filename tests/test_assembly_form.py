@@ -242,3 +242,41 @@ def test_an_artistic_surface_takes_the_three_question_path() -> None:
     asyncio.run(generate_assembly_material(
         stated, "object", plan, "p", {"method": "mesh", "vertices_m": [], "faces": []}, {}))
     assert stated.calls == ["material"]
+
+
+def test_transverse_symmetry_catches_run_gek4txha_skewed_extrude_y_and_allows_side_profile_x() -> None:
+    """FIX-30: extrude(axis='y') with an X-Z wedge fails transverse_symmetry; axis='x' Y-Z profile passes."""
+    from shapeforge.assembly_agent import _validate_geometry
+
+    head = {
+        "id": "head_body",
+        "purpose": "solid upper body",
+        "size_m": [0.06, 0.24, 0.16],
+        "up": "+z",
+        "front": "-y",
+        "anchors": [{"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"}],
+    }
+    # Exact run-gek4txha/a2 skewed X-Z trapezoid under extrude(axis="y").
+    skewed_y = _validate_geometry(
+        {"part": "head_body", "method": "procedural",
+         "base": {"op": "extrude", "axis": "y", "outline": [[0, 0], [0.125, 0], [0.375, 0.25], [0, 0.25]]}},
+        head,
+    )
+    checks_y = check_primary_form(head, skewed_y, brief=head["purpose"])
+    failed_y = failing(checks_y)
+    assert [c.name for c in failed_y] == ["transverse_symmetry"]
+    assert "axis='x'" in failed_y[0].detail and "[Z_height, X_width]" in failed_y[0].detail
+
+    # Same tapered profile placed along axis="x" ([Y_depth, Z_height]) is left-right symmetric across X.
+    profile_x = _validate_geometry(
+        {"part": "head_body", "method": "procedural",
+         "base": {"op": "extrude", "axis": "x", "outline": [[0, 0], [1, 0], [1, 0.4], [0, 1]]}},
+        head,
+    )
+    assert failing(check_primary_form(head, profile_x, brief=head["purpose"])) == []
+
+    # Handed / side-anchored parts are exempted from unintended X-symmetry rejection.
+    left_part = {**head, "id": "left_bracket", "purpose": "left side bracket"}
+    assert failing(check_primary_form(left_part, skewed_y, brief=left_part["purpose"])) == []
+    off_center = {**head, "anchors": [{"id": "a0", "position": [0.1, 0.5, 0.0], "normal": "-z"}]}
+    assert failing(check_primary_form(off_center, skewed_y, brief=off_center["purpose"])) == []

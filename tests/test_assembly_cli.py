@@ -295,3 +295,182 @@ def test_assembly_cli_uses_the_factory_for_other_providers(
         "api_key": None,
         "model": "qwen2.5:3b",
     }
+
+
+def test_assembly_plan_persists_incremental_diagnostics_and_applies_plan_replan_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """FIX-29: assembly-plan defaults to 3 replans (overridable via --max-replans) and persists round diagnostics."""
+    from shapeforge.orchestrator import _MAX_PLAN_REPLANS, Orchestrator
+    from tests.test_assembly_planning import Decisions
+
+    class AlwaysInvertedContact(Decisions):
+        """Returns distinct invalid-overlap claims each round to trigger replanning until budget exhausts."""
+
+        def __init__(self) -> None:
+            intent = {
+                "object": "hammer",
+                "requirements": [{"id": "r1", "target": "hammer", "source": "explicit", "material": "wood"}],
+            }
+            construction = {"construction": "A head mounted on top of a vertical handle."}
+            children = {
+                "children": [
+                    {"name": "head", "role": "striking head", "kind": "part", "count": 1},
+                    {"name": "handle", "role": "vertical handle", "kind": "part", "count": 1},
+                ],
+            }
+            links = {"root": "head", "links": [{"a": "head", "b": "handle"}], "axis_relations": []}
+            super().__init__(
+                intent, construction, children, {"designs": ["head", "handle"]},
+                {"size_m": [0.04, 0.12, 0.35]}, links,
+                {"size_m": [0.025, 0.025, 0.29]}, {"size_m": [0.04, 0.12, 0.06]},
+            )
+            self._rel_round = 0
+
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 proportions:"):
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "head", "share": [1.0, 1.0, 0.2]},
+                    {"name": "handle", "share": [0.5, 0.2, 0.8]},
+                ]})}}]}
+            if system.startswith("A1 interface:"):
+                did = payload["design"]["id"]
+                nbr = payload["neighbours"][0]["id"]
+                normal = "-z" if did == "head" else "+z"
+                return {"choices": [{"message": {"content": json.dumps({
+                    "interfaces": [{"node": nbr, "kind": "fastening", "normal": normal, "area_m2": 0.0002}],
+                })}}]}
+            if system.startswith("A1 contact:"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": "-z", "uv": [0.5, 0.5]},
+                    "b": {"normal": "+z", "uv": [0.5, 0.5]},
+                })}}]}
+            if system.startswith("A1 relations:"):
+                self._rel_round += 1
+                a_inst = payload["joint"][0]["instance"]
+                b_inst = payload["joint"][1]["instance"]
+                # Slightly different impossible overlap each round so cycle detector doesn't stop before replan cap.
+                overlap = round(0.99 - 0.01 * self._rel_round, 2)
+                return {"choices": [{"message": {"content": json.dumps({"relations": [
+                    {"kind": "supported_by", "a": a_inst, "b": b_inst, "overlap": overlap},
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    monkeypatch.setattr(
+        cli, "_build_assembly_orchestrator", lambda args: Orchestrator(llm_client=AlwaysInvertedContact()),
+    )
+    out_default = tmp_path / "default_limit"
+    with caplog.at_level("INFO", logger="shapeforge.orchestrator"):
+        code = cli.main(["assembly-plan", "hammer", "-o", str(out_default)])
+    assert code == 1
+    report = json.loads((out_default / "assembly_report.json").read_text(encoding="utf-8"))
+    assert report["repair"]["max_replans"] == _MAX_PLAN_REPLANS == 3
+    assert report["repair"]["replans"] == 3
+    assert report["repair"]["stop_reason"] == "budget"
+    diag_path = out_default / "assembly_diagnostics.json"
+    assert diag_path.is_file()
+    assert report["outputs"]["diagnostics"] == str(diag_path)
+    diag = json.loads(diag_path.read_text(encoding="utf-8"))
+    assert diag["status"] == "failed"
+    assert diag["max_replans"] == 3
+    assert len(diag["rounds"]) == 4
+    assert diag["rounds"][0]["route"]["action"] == "replan"
+    assert diag["rounds"][0]["conflict"]["source"] == "relations"
+    assert diag["rounds"][-1]["route"]["action"] == "budget_exhausted"
+    assert any("[assembly round 1/4]" in rec.message for rec in caplog.records)
+    assert any("[assembly r1]" in rec.message for rec in caplog.records)
+
+    # Explicit --max-replans 1 bounds planning to 2 rounds total.
+    out_custom = tmp_path / "custom_limit"
+    code_custom = cli.main(["assembly-plan", "hammer", "--max-replans", "1", "-o", str(out_custom)])
+    assert code_custom == 1
+    diag_custom = json.loads((out_custom / "assembly_diagnostics.json").read_text(encoding="utf-8"))
+    assert diag_custom["max_replans"] == 1
+    assert len(diag_custom["rounds"]) == 2
+
+
+def test_assembly_plan_preserves_incremental_diagnostics_when_interrupted_mid_round(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIX-29: interrupting a1 mid-round leaves readable diagnostics of prior rounds and in-flight steps."""
+    from shapeforge.orchestrator import Orchestrator
+    from tests.test_assembly_planning import Decisions
+
+    class InterruptInRoundTwo(Decisions):
+        def __init__(self) -> None:
+            intent = {
+                "object": "hammer",
+                "requirements": [{"id": "r1", "target": "hammer", "source": "explicit", "material": "wood"}],
+            }
+            construction = {"construction": "A head mounted on top of a vertical handle."}
+            children = {
+                "children": [
+                    {"name": "head", "role": "striking head", "kind": "part", "count": 1},
+                    {"name": "handle", "role": "vertical handle", "kind": "part", "count": 1},
+                ],
+            }
+            links = {"root": "head", "links": [{"a": "head", "b": "handle"}], "axis_relations": []}
+            super().__init__(
+                intent, construction, children, {"designs": ["head", "handle"]},
+                {"size_m": [0.04, 0.12, 0.35]}, links,
+                {"size_m": [0.025, 0.025, 0.29]}, {"size_m": [0.04, 0.12, 0.06]},
+            )
+            self._rel_calls = 0
+
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 proportions:"):
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "head", "share": [1.0, 1.0, 0.2]},
+                    {"name": "handle", "share": [0.5, 0.2, 0.8]},
+                ]})}}]}
+            if system.startswith("A1 interface:"):
+                did = payload["design"]["id"]
+                nbr = payload["neighbours"][0]["id"]
+                normal = "-z" if did == "head" else "+z"
+                return {"choices": [{"message": {"content": json.dumps({
+                    "interfaces": [{"node": nbr, "kind": "fastening", "normal": normal, "area_m2": 0.0002}],
+                })}}]}
+            if system.startswith("A1 contact:"):
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": "-z", "uv": [0.5, 0.5]},
+                    "b": {"normal": "+z", "uv": [0.5, 0.5]},
+                })}}]}
+            if system.startswith("A1 relations:"):
+                self._rel_calls += 1
+                if self._rel_calls == 1:
+                    a_inst = payload["joint"][0]["instance"]
+                    b_inst = payload["joint"][1]["instance"]
+                    return {"choices": [{"message": {"content": json.dumps({"relations": [
+                        {"kind": "supported_by", "a": a_inst, "b": b_inst, "overlap": 0.99},
+                    ]})}}]}
+                raise KeyboardInterrupt("simulated timeout interrupt in round 2")
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    monkeypatch.setattr(
+        cli, "_build_assembly_orchestrator", lambda args: Orchestrator(llm_client=InterruptInRoundTwo()),
+    )
+    output = tmp_path / "interrupted"
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["assembly-plan", "hammer", "-o", str(output)])
+
+    diag_path = output / "assembly_diagnostics.json"
+    assert diag_path.is_file()
+    diag = json.loads(diag_path.read_text(encoding="utf-8"))
+    assert diag["status"] == "interrupted"
+    assert diag["round"] == 2
+    assert len(diag["rounds"]) == 1
+    assert diag["rounds"][0]["route"]["action"] == "replan"
+    assert diag["rounds"][0]["conflict"]["source"] == "relations"
+    assert diag["current_round"]["round"] == 2
+    assert diag["current_round"]["steps_completed"] >= 1

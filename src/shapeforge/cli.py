@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import base64
 import json
+import logging
 import math
 import os
 import re
@@ -872,6 +873,7 @@ ASSEMBLY_BLEND_FILENAME = "parts.blend"
 ASSEMBLY_MATERIALS_FILENAME = "assembly_materials.json"
 ASSEMBLY_GLB_FILENAME = "parts.glb"
 ASSEMBLY_SCENE_FILENAME = "assembly_scene.json"
+ASSEMBLY_DIAGNOSTICS_FILENAME = "assembly_diagnostics.json"
 CONTAINER_SCENE_FILENAME = "assembly_scene.sfsc"
 _AssemblyStage = Literal["plan", "geometry", "materials", "compose"]
 
@@ -885,6 +887,28 @@ def _assembly_seed(value: str) -> int:
     if not 0 <= seed <= 2**31 - 1:
         raise argparse.ArgumentTypeError("seed must be between 0 and 2147483647")
     return seed
+
+
+def _assembly_max_replans(value: str) -> int:
+    limit = int(value)
+    if not 0 <= limit <= 20:
+        raise argparse.ArgumentTypeError("max-replans must be between 0 and 20")
+    return limit
+
+
+def _mark_diagnostics_interrupted(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data["status"] = "interrupted"
+            data["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+    except (OSError, ValueError):
+        pass
 
 
 def _assembly_decoding(args: argparse.Namespace) -> dict[str, Any]:
@@ -982,9 +1006,15 @@ def _build_assembly_report(
     }
     if "assembly_planning" in metadata:
         report["planning"] = metadata["assembly_planning"]
+    if "assembly_repair" in metadata:
+        report["repair"] = metadata["assembly_repair"]
     for section in ("nodes", "blockout", "unfinished", "budget_exceeded", "primary_acceptance", "details", "soft"):
         if section in metadata:
             report[section] = metadata[section]
+    if stage == "plan":
+        diag_path = output_dir / ASSEMBLY_DIAGNOSTICS_FILENAME
+        if diag_path.is_file():
+            report["outputs"]["diagnostics"] = str(diag_path)
     # The independent scene verdict, kept apart from the technical ones. A missing
     # reading is "unverified", so an unrun check never reads as an approval.
     review = metadata.get("visual_review") or {}
@@ -1008,8 +1038,6 @@ def _build_assembly_report(
     if stage == "compose":
         report["composition"] = composition
         report["composition_trace"] = metadata.get("composition", {})
-        if "assembly_repair" in metadata:
-            report["repair"] = metadata["assembly_repair"]
         report["outputs"].update(scene=None, render=None)
     error = setup_error or metadata.get("error")
     if error:
@@ -1035,22 +1063,45 @@ async def _run_assembly(
     secrets = _assembly_report_secrets(args)
     measured = getattr(orchestrator, "llm_client", None)
     replay = measured.client if isinstance(measured, MeasuredAssemblyClient) else None
+    diag_path = output_dir / ASSEMBLY_DIAGNOSTICS_FILENAME if stage == "plan" else None
+    orch_logger = logging.getLogger("shapeforge.orchestrator")
+    progress_handler: logging.Handler | None = None
+    prev_level: int | None = None
+    if stage == "plan" and not orch_logger.handlers:
+        progress_handler = logging.StreamHandler(sys.stderr)
+        progress_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt="%H:%M:%S"))
+        prev_level = orch_logger.level
+        orch_logger.setLevel(logging.INFO)
+        orch_logger.addHandler(progress_handler)
     with trace_pipeline(prompt, secrets=secrets) as span:
         try:
-            if geometry:
-                context: dict[str, Any] = {"assembly_stage": stage, "quality_profile": quality.effective.name}
-                if getattr(args, "visual_review", False):
-                    context["visual_review"] = True
-                execution = await orchestrator.run(
-                    brief.planner_prompt() if brief else prompt, branch=PipelineBranch.ASSEMBLY, context=context,
-                )
-            else:
-                execution = await orchestrator.run(prompt, branch=PipelineBranch.ASSEMBLY)
+            context: dict[str, Any] = {"assembly_stage": stage, "quality_profile": quality.effective.name}
+            if diag_path is not None:
+                context["diagnostics_path"] = str(diag_path)
+                if getattr(args, "max_replans", None) is not None:
+                    context["max_replans"] = args.max_replans
+            if geometry and getattr(args, "visual_review", False):
+                context["visual_review"] = True
+            execution = await orchestrator.run(
+                brief.planner_prompt() if (geometry and brief) else prompt,
+                branch=PipelineBranch.ASSEMBLY,
+                context=context,
+            )
             if isinstance(replay, ReplayAssemblyClient) and not execution.metadata.get("error"):
                 replay.require_complete()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            if diag_path is not None:
+                _mark_diagnostics_interrupted(diag_path)
+                if diag_path.is_file():
+                    print(f"Diagnostics: {diag_path}", file=sys.stderr)
+            raise
         except Exception as exc:
             setup_error = str(exc)
         finally:
+            if progress_handler is not None:
+                orch_logger.removeHandler(progress_handler)
+                if prev_level is not None:
+                    orch_logger.setLevel(prev_level)
             try:
                 await orchestrator.aclose()
             except Exception as exc:
@@ -1165,7 +1216,7 @@ async def _run_assembly(
             })
             if report["status"] != "ok":
                 span.update(level="ERROR", status_message=report["error"])
-    specs = (("Plan", "plan"), ("Geometry", "geometry"), ("Materials", "materials"))
+    specs = (("Plan", "plan"), ("Diagnostics", "diagnostics"), ("Geometry", "geometry"), ("Materials", "materials"))
     artifacts = (("Scene", "scene"), ("Render", "render"), ("Blend", "blend"), ("GLB", "glb"))
     for part_id, trace in report.get("materials", {}).items():
         for warning in trace.get("warnings", []):
@@ -1221,6 +1272,12 @@ async def _run_assembly(
         if stage != "compose" and report["export"]["status"] == "skipped":
             print(f"Blender skipped: {report['export']['reason']}")
     else:
+        if "repair" in report:
+            repair = report["repair"]
+            print(
+                f"Model calls: {repair['model_calls']} ({repair['retry_calls']} in retries); "
+                f"pipeline replans: {repair['replans']}/{repair.get('max_replans', '?')}"
+            )
         print(
             f"Planned {len(report['plan'].get('parts') or [])} unique part(s); "
             f"designed {len(report['part_designs'])} part(s)"
@@ -1364,6 +1421,8 @@ async def _export_assembly_composition(
                     "blender_version": result["blender_version"],
                     "isolation": result["isolation"],
                     "exported_glb": result["exported_glb"],
+                    **({"uv_reports": result["uv_reports"]} if result.get("uv_reports") else {}),
+                    **({"glb_slots": result["glb_slots"]} if result.get("glb_slots") else {}),
                 }
             if span is not None:
                 span.update(output=report["export"])
@@ -1645,6 +1704,229 @@ def cmd_asset_search(args: argparse.Namespace) -> int:
             f"{match.asset.id:<24} {match.score:6.2f}  "
             f"{match.asset.category:<12} {match.asset.name}"
         )
+    return 0
+
+
+def _texture_index_path(args: argparse.Namespace) -> Path:
+    return Path(
+        args.catalog
+        or os.environ.get("SHAPEFORGE_TEXTURE_INDEX", "assets/textures/.shapeforge_textures.json")
+    )
+
+
+def _load_texture_index(args: argparse.Namespace) -> Any:
+    from .texture_library import TextureIndex
+
+    catalog = _texture_index_path(args)
+    if not catalog.is_file():
+        raise FileNotFoundError(f"texture index not found: {catalog}")
+    return TextureIndex.load(catalog)
+
+
+def cmd_texture_scan(args: argparse.Namespace) -> int:
+    from .texture_library import TextureIndex, TextureLibraryError
+
+    catalog = _texture_index_path(args)
+    library = Path(
+        args.directory
+        or os.environ.get("SHAPEFORGE_TEXTURE_LIBRARY", "src/shapeforge/textures")
+    )
+    try:
+        index = TextureIndex.load(catalog) if catalog.is_file() else TextureIndex()
+        imported = index.scan_directory(library, provider=args.provider)
+        index.save(catalog)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"indexed": [s.id for s in imported], "total": len(index)}, indent=2))
+        return 0
+    print(f"Indexed {len(imported)} texture set(s) from {library}")
+    print(f"Index: {catalog} ({len(index)} total)")
+    return 0
+
+
+def cmd_texture_import(args: argparse.Namespace) -> int:
+    from .texture_library import (
+        TextureIndex,
+        TextureLibraryError,
+        import_ambientcg_dir,
+        import_polyhaven_dir,
+        import_texture_dir,
+    )
+
+    catalog = _texture_index_path(args)
+    metadata: dict[str, Any] = {}
+    if args.license:
+        metadata["license"] = args.license
+    if args.author:
+        metadata["author"] = args.author
+    if args.tile:
+        metadata["tile_size_m"] = [args.tile[0], args.tile[1]]
+    try:
+        if args.provider == "polyhaven":
+            tset = import_polyhaven_dir(args.directory, set_id=args.id, metadata=metadata)
+        elif args.provider == "ambientcg":
+            tset = import_ambientcg_dir(args.directory, set_id=args.id, metadata=metadata)
+        else:
+            tset = import_texture_dir(args.directory, set_id=args.id, metadata=metadata, provider=args.provider)
+        index = TextureIndex.load(catalog) if catalog.is_file() else TextureIndex()
+        index.add(tset)
+        index.save(catalog)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(tset.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"Imported texture set {tset.id!r} ({tset.category}, {tset.license.spdx}, {tset.max_resolution}px)")
+    if tset.missing_maps:
+        print(f"  missing_maps: {', '.join(tset.missing_maps)}")
+    if tset.provenance_warnings:
+        for warning in tset.provenance_warnings:
+            print(f"  warning: {warning}")
+    return 0
+
+
+def cmd_texture_list(args: argparse.Namespace) -> int:
+    from .texture_library import TextureLibraryError
+
+    try:
+        index = _load_texture_index(args)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    sets = index.all_sets()
+    if args.category:
+        sets = [s for s in sets if s.category == args.category.lower()]
+    if args.tone:
+        sets = [s for s in sets if s.tone == args.tone.lower()]
+    if args.license:
+        sets = [s for s in sets if s.license.spdx.upper() == args.license.upper()]
+    if args.json:
+        print(json.dumps([s.to_dict() for s in sets], indent=2, ensure_ascii=False))
+        return 0
+    if not sets:
+        print("No texture sets in index.")
+        return 0
+    print(f"{'id':<24} {'category':<10} {'tone':<10} {'res':>6}  {'license':<12} maps")
+    for s in sets:
+        print(
+            f"{s.id:<24} {s.category:<10} {s.tone:<10} {s.max_resolution:>6}  "
+            f"{s.license.spdx:<12} {','.join(sorted(s.maps))}"
+        )
+    return 0
+
+
+def cmd_texture_info(args: argparse.Namespace) -> int:
+    from .texture_library import TextureLibraryError
+
+    try:
+        index = _load_texture_index(args)
+        tset = index.get(args.set_id, verify_files=args.verify)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(tset.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"{tset.id} ({tset.category}, {tset.tone}, {tset.sample_hex})")
+    print(f"  license: {tset.license.spdx} (proven={tset.license.proven}, redist={tset.license.redistributable})")
+    print(f"  tile_size_m: {tset.tile_size_m[0]:.3f} x {tset.tile_size_m[1]:.3f}")
+    print(f"  normal_convention: {tset.normal_convention}")
+    print(f"  maps: {', '.join(sorted(tset.maps))}")
+    if tset.missing_maps:
+        print(f"  missing_maps: {', '.join(tset.missing_maps)}")
+    if tset.provenance_warnings:
+        print(f"  warnings: {'; '.join(tset.provenance_warnings)}")
+    return 0
+
+
+def cmd_texture_search(args: argparse.Namespace) -> int:
+    from .texture_library import TextureLibraryError
+
+    try:
+        index = _load_texture_index(args)
+        hits = index.search(
+            args.query,
+            category=args.category,
+            tone=args.tone,
+            direction=args.direction,
+            min_resolution=args.min_res,
+            license_filter=args.license,
+            limit=args.limit,
+        )
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(
+            [{"id": h.texture_set.id, "score": h.score, "matched_terms": list(h.matched_terms)} for h in hits],
+            indent=2,
+            ensure_ascii=False,
+        ))
+        return 0
+    if not hits:
+        print("No matching texture sets.")
+        return 0
+    print(f"{'id':<24} {'score':>6}  {'category':<10} {'tone':<10} matched")
+    for h in hits:
+        print(
+            f"{h.texture_set.id:<24} {h.score:6.2f}  {h.texture_set.category:<10} "
+            f"{h.texture_set.tone:<10} {', '.join(h.matched_terms)}"
+        )
+    return 0
+
+
+def cmd_texture_bundle(args: argparse.Namespace) -> int:
+    from .texture_library import RedistributionBlockedError, TextureLibraryError, package_portable_bundle
+
+    try:
+        index = _load_texture_index(args)
+        sets = [index.get(sid, verify_files=True) for sid in args.set_ids]
+        manifest = package_portable_bundle(
+            args.output_dir, sets, target_resolution=args.resolution,
+        )
+    except (RedistributionBlockedError, TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"Packaged {len(manifest.sets)} texture set(s) to {args.output_dir}")
+    print(f"Manifest: {manifest.manifest_path}")
+    return 0
+
+
+def cmd_texture_download(args: argparse.Namespace) -> int:
+    from .texture_library import (
+        TextureIndex,
+        TextureLibraryError,
+        download_ambientcg_set,
+        download_polyhaven_set,
+    )
+
+    try:
+        if args.provider == "polyhaven":
+            tset = download_polyhaven_set(
+                args.asset_id, args.dest_dir, resolution=args.resolution, explicit_download=True,
+            )
+        else:
+            tset = download_ambientcg_set(
+                args.asset_id, args.dest_dir, resolution=args.resolution, explicit_download=True,
+            )
+        if args.catalog:
+            catalog = _texture_index_path(args)
+            index = TextureIndex.load(catalog) if catalog.is_file() else TextureIndex()
+            index.add(tset)
+            index.save(catalog)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(tset.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"Downloaded and indexed {tset.id!r} ({tset.license.spdx}) into {args.dest_dir}")
     return 0
 
 
@@ -1954,6 +2236,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", help="LLM model name (default: qwen2.5-coder:7b)")
     p.add_argument("--base-url", help="Custom API base URL for --provider")
     p.add_argument("--api-key", help="API key for cloud providers")
+    p.add_argument(
+        "--max-replans",
+        type=_assembly_max_replans,
+        default=None,
+        help="Maximum repair replan rounds in A1 planning (default: 3)",
+    )
     p.set_defaults(func=cmd_assembly_plan)
     for command, handler, help_text, files, description in (
         ("assembly-geometry", cmd_assembly_geometry,
@@ -2049,6 +2337,71 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--limit", type=int, default=10, help="Maximum results (default: 10)")
     sp.add_argument("--json", action="store_true", help="Print results with scores as JSON")
     sp.set_defaults(func=cmd_asset_search)
+
+    tp = sub.add_parser("texture", help="Manage the local PBR texture library (F23)")
+    tex_sub = tp.add_subparsers(dest="texture_command", required=True)
+
+    t_scan = tex_sub.add_parser("scan", help="Scan a directory of PBR texture sets into the index")
+    t_scan.add_argument("directory", nargs="?", help="Texture root directory")
+    t_scan.add_argument("--catalog", help="Texture index JSON path")
+    t_scan.add_argument("--provider", default="local", choices=["local", "polyhaven", "ambientcg"])
+    t_scan.add_argument("--json", action="store_true")
+    t_scan.set_defaults(func=cmd_texture_scan)
+
+    t_imp = tex_sub.add_parser("import", help="Import one local texture set directory")
+    t_imp.add_argument("directory", help="Directory containing image maps")
+    t_imp.add_argument("--id", help="Explicit texture set ID")
+    t_imp.add_argument("--catalog", help="Texture index JSON path")
+    t_imp.add_argument("--provider", default="local", choices=["local", "polyhaven", "ambientcg"])
+    t_imp.add_argument("--license", help="SPDX license identifier (e.g. CC0-1.0)")
+    t_imp.add_argument("--author", help="Author or attribution string")
+    t_imp.add_argument("--tile", nargs=2, type=float, metavar=("W", "H"), help="Physical tile size in meters")
+    t_imp.add_argument("--json", action="store_true")
+    t_imp.set_defaults(func=cmd_texture_import)
+
+    t_list = tex_sub.add_parser("list", help="List indexed PBR texture sets")
+    t_list.add_argument("--catalog", help="Texture index JSON path")
+    t_list.add_argument("--category", help="Filter by category")
+    t_list.add_argument("--tone", help="Filter by tone")
+    t_list.add_argument("--license", help="Filter by SPDX license")
+    t_list.add_argument("--json", action="store_true")
+    t_list.set_defaults(func=cmd_texture_list)
+
+    t_info = tex_sub.add_parser("info", help="Show metadata and provenance for one texture set")
+    t_info.add_argument("set_id", help="Texture set ID")
+    t_info.add_argument("--catalog", help="Texture index JSON path")
+    t_info.add_argument("--verify", action="store_true", help="Verify SHA-256 hashes of every map on disk")
+    t_info.add_argument("--json", action="store_true")
+    t_info.set_defaults(func=cmd_texture_info)
+
+    t_search = tex_sub.add_parser("search", help="Search indexed PBR texture sets (zero-match returns empty)")
+    t_search.add_argument("query", nargs="?", default="", help="Free-text RU/EN search query")
+    t_search.add_argument("--catalog", help="Texture index JSON path")
+    t_search.add_argument("--category", help="Filter by category")
+    t_search.add_argument("--tone", help="Filter by tone")
+    t_search.add_argument("--direction", help="Filter by texture direction")
+    t_search.add_argument("--min-res", type=int, help="Minimum resolution in pixels")
+    t_search.add_argument("--license", help="Filter by SPDX license")
+    t_search.add_argument("--limit", type=int, default=10)
+    t_search.add_argument("--json", action="store_true")
+    t_search.set_defaults(func=cmd_texture_search)
+
+    t_bundle = tex_sub.add_parser("bundle", help="Package permitted texture sets into a portable offline bundle")
+    t_bundle.add_argument("output_dir", help="Destination bundle directory")
+    t_bundle.add_argument("set_ids", nargs="+", help="Texture set IDs to include")
+    t_bundle.add_argument("--catalog", help="Texture index JSON path")
+    t_bundle.add_argument("--resolution", type=int, help="Optional max side resolution for packaged maps")
+    t_bundle.add_argument("--json", action="store_true")
+    t_bundle.set_defaults(func=cmd_texture_bundle)
+
+    t_dl = tex_sub.add_parser("download", help="Explicitly download a Poly Haven or ambientCG texture set")
+    t_dl.add_argument("provider", choices=["polyhaven", "ambientcg"])
+    t_dl.add_argument("asset_id", help="Upstream asset ID (e.g. oak_veneer_01, Wood049)")
+    t_dl.add_argument("dest_dir", help="Local destination directory")
+    t_dl.add_argument("--resolution", default="1k", help="Target resolution (e.g. 1k, 2k, 4k)")
+    t_dl.add_argument("--catalog", help="Optionally add downloaded set to this index JSON")
+    t_dl.add_argument("--json", action="store_true")
+    t_dl.set_defaults(func=cmd_texture_download)
 
     p = sub.add_parser(
         "reconstruct",

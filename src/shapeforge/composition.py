@@ -156,6 +156,34 @@ def draft_poses(plan: AssemblyPlan) -> dict[str, MeshPose]:
     return _solve_poses(plan, _select_joints(plan), {})
 
 
+def posed_bounds(
+    plan: AssemblyPlan,
+    rolls: Mapping[str, float] | None = None,
+) -> tuple[float, float, float]:
+    """Tight axis-aligned extents of ``plan`` at ``rolls`` (zero-roll when omitted)."""
+    selected = _select_joints(plan)
+    decision = {
+        child: JointPlacement(child, float(angle))
+        for child, angle in (rolls or {}).items()
+        if child in selected
+    }
+    poses = _solve_poses(plan, selected, decision)
+    parts = {part.id: part.size_m for part in plan.parts}
+    low = [math.inf, math.inf, math.inf]
+    high = [-math.inf, -math.inf, -math.inf]
+    for pose in poses.values():
+        size = parts[pose.part]
+        for axis in range(3):
+            half = 0.5 * sum(abs(pose.matrix[axis][col]) * size[col] for col in range(3))
+            low[axis] = min(low[axis], pose.center[axis] - half)
+            high[axis] = max(high[axis], pose.center[axis] + half)
+    return (
+        round(high[0] - low[0], 6),
+        round(high[1] - low[1], 6),
+        round(high[2] - low[2], 6),
+    )
+
+
 def suggest_joint_rolls(
     plan: AssemblyPlan, choices: Mapping[str, tuple[int, int]],
 ) -> dict[str, int] | None:

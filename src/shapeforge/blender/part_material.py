@@ -20,14 +20,21 @@ import json
 import math
 import struct
 import uuid
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import bpy
 from mathutils import Matrix
 
-from shapeforge.part_materials import PartMaterial, PartMaterialError, parse_part_material, srgb_to_linear
+from shapeforge.part_materials import (
+    MaterialCoordinates,
+    PartMaterial,
+    PartMaterialError,
+    parse_part_material,
+    srgb_to_linear,
+)
 
 # One bounded size for every baked map. 512 keeps a preview legible while
 # costing ~1 MiB per RGBA map and only seconds per object on the CPU.
@@ -36,6 +43,8 @@ BAKE_MARGIN_PX = 4
 BAKE_MAX_SIDE = 512  # Executor ceiling; a recorded scene may only lower it.
 UV_ISLAND_MARGIN = 0.02
 UV_LAYER_PREFIX = "__sf_bake_uv_"
+BAKE_UV_LAYER_NAME = "SF_BakeUV"
+PROFILE_ATTR_NAME = "sf_profile_uv"
 _UV_PADDING = 0.01
 _TWO_PI = math.tau
 
@@ -237,6 +246,108 @@ def create_part_material(part: PartMaterial, *, name: str | None = None) -> bpy.
     return material
 
 
+def _evaluate_pattern(nodes: bpy.types.Nodes, links: bpy.types.NodeLinks, coordinates, pattern) -> tuple[Any, Any]:
+    if pattern.op == "noise":
+        return _noise_pattern(nodes, links, coordinates, pattern)
+    if pattern.op == "bands":
+        return _bands_pattern(nodes, links, coordinates, pattern)
+    if pattern.op == "weave":
+        return _weave_pattern(nodes, links, coordinates, pattern)
+    raise PartMaterialError(f"unsupported pattern op {pattern.op!r}")
+
+
+def _planar_projection(nodes: bpy.types.Nodes, links: bpy.types.NodeLinks, vector, axis: str):
+    """Project local-metre 3D coordinates onto the 2D plane normal to ``axis``."""
+    sep = _separate_xyz(nodes, links, vector)
+    comb = nodes.new("ShaderNodeCombineXYZ")
+    comb.name = f"PartPlanar_{axis.upper()}"
+    for comp in ("X", "Y", "Z"):
+        if comp.lower() != axis:
+            links.new(sep.outputs[comp], comb.inputs[comp])
+        else:
+            comb.inputs[comp].default_value = 0.0
+    return comb.outputs["Vector"]
+
+
+def _authored_pattern_signal(
+    nodes: bpy.types.Nodes,
+    links: bpy.types.NodeLinks,
+    coords: MaterialCoordinates,
+    pattern,
+) -> tuple[Any, Any]:
+    """Evaluate a pattern in the explicitly chosen authored coordinate space."""
+    source = coords.source
+    if source == "local_meters":
+        tex_coord = nodes.new("ShaderNodeTexCoord")
+        tex_coord.name = "PartObjectCoordinates"
+        tex_coord.location = (-1100, 0)
+        return _evaluate_pattern(nodes, links, _output(tex_coord, "Object"), pattern)
+
+    if source == "profile":
+        attr = nodes.new("ShaderNodeAttribute")
+        attr.name = "PartProfileCoordinates"
+        attr.attribute_name = PROFILE_ATTR_NAME
+        attr.location = (-1100, 0)
+        return _evaluate_pattern(nodes, links, _output(attr, "Vector"), pattern)
+
+    if source == "uv":
+        uv_node = nodes.new("ShaderNodeUVMap")
+        uv_node.name = "PartAuthoredUV"
+        uv_node.uv_map = coords.uv_layer or "UVMap"
+        uv_node.location = (-1100, 0)
+        vec = _output(uv_node, "UV")
+        if coords.scale_m is not None:
+            mapping = nodes.new("ShaderNodeMapping")
+            mapping.name = "PartUVMetricScale"
+            mapping.inputs["Scale"].default_value = (coords.scale_m, coords.scale_m, 1.0)
+            links.new(vec, mapping.inputs["Vector"])
+            vec = mapping.outputs["Vector"]
+        return _evaluate_pattern(nodes, links, vec, pattern)
+
+    if source == "planar":
+        tex_coord = nodes.new("ShaderNodeTexCoord")
+        tex_coord.name = "PartObjectCoordinates"
+        tex_coord.location = (-1100, 0)
+        proj = _planar_projection(nodes, links, _output(tex_coord, "Object"), coords.axis or "z")
+        return _evaluate_pattern(nodes, links, proj, pattern)
+
+    if source == "triplanar":
+        tex_coord = nodes.new("ShaderNodeTexCoord")
+        tex_coord.name = "PartObjectCoordinates"
+        tex_coord.location = (-1300, 0)
+        obj_pos = _output(tex_coord, "Object")
+        obj_norm = _output(tex_coord, "Normal")
+
+        abs_norm = nodes.new("ShaderNodeVectorMath")
+        abs_norm.name = "PartTriplanarAbsNormal"
+        abs_norm.operation = "ABSOLUTE"
+        links.new(obj_norm, abs_norm.inputs[0])
+        sep_n = _separate_xyz(nodes, links, _output(abs_norm, "Vector"))
+
+        blend = coords.blend if coords.blend is not None else 0.25
+        exponent = 1.0 + (1.0 - blend) * 7.0
+        px = _math(nodes, links, "POWER", first=sep_n.outputs["X"], second_value=exponent)
+        py = _math(nodes, links, "POWER", first=sep_n.outputs["Y"], second_value=exponent)
+        pz = _math(nodes, links, "POWER", first=sep_n.outputs["Z"], second_value=exponent)
+        sum_xy = _math(nodes, links, "ADD", first=px, second=py)
+        sum_xyz = _math(nodes, links, "ADD", first=sum_xy, second=pz)
+        denom = _math(nodes, links, "MAXIMUM", first=sum_xyz, second_value=1e-6)
+        wx = _math(nodes, links, "DIVIDE", first=px, second=denom)
+        wy = _math(nodes, links, "DIVIDE", first=py, second=denom)
+        wz = _math(nodes, links, "DIVIDE", first=pz, second=denom)
+
+        fx, _ = _evaluate_pattern(nodes, links, _planar_projection(nodes, links, obj_pos, "x"), pattern)
+        fy, _ = _evaluate_pattern(nodes, links, _planar_projection(nodes, links, obj_pos, "y"), pattern)
+        fz, _ = _evaluate_pattern(nodes, links, _planar_projection(nodes, links, obj_pos, "z"), pattern)
+        bx = _math(nodes, links, "MULTIPLY", first=fx, second=wx)
+        by = _math(nodes, links, "MULTIPLY", first=fy, second=wy)
+        bz = _math(nodes, links, "MULTIPLY", first=fz, second=wz)
+        blended = _math(nodes, links, "ADD", first=_math(nodes, links, "ADD", first=bx, second=by), second=bz)
+        return blended, blended
+
+    raise PartMaterialError(f"unsupported material coordinate source {source!r}")
+
+
 def _populate_part_material(material: bpy.types.Material, part: PartMaterial) -> None:
     material.use_nodes = True
     tree = material.node_tree
@@ -258,19 +369,9 @@ def _populate_part_material(material: bpy.types.Material, part: PartMaterial) ->
 
     if part.texture is not None:
         texture = part.texture
-        coordinates = nodes.new("ShaderNodeTexCoord")
-        coordinates.name = "PartObjectCoordinates"
-        coordinates.location = (-1100, 0)
-        object_coordinates = _output(coordinates, "Object")
-
-        if texture.pattern.op == "noise":
-            factor, height = _noise_pattern(nodes, links, object_coordinates, texture.pattern)
-        elif texture.pattern.op == "bands":
-            factor, height = _bands_pattern(nodes, links, object_coordinates, texture.pattern)
-        elif texture.pattern.op == "weave":
-            factor, height = _weave_pattern(nodes, links, object_coordinates, texture.pattern)
-        else:  # parse_part_material already rejects this; keep the failure loud.
-            raise PartMaterialError(f"unsupported pattern op {texture.pattern.op!r}")
+        factor, height = _authored_pattern_signal(
+            nodes, links, texture.effective_coordinates, texture.pattern,
+        )
 
         color_mix = _mix(
             nodes,
@@ -323,13 +424,53 @@ def bind_pattern_coordinates(obj: Any, material: Any, coordinates: Sequence[Sequ
     for value, point in zip(attr.data, coordinates, strict=True):
         value.vector = point
     tree = material.node_tree
-    previous = tree.nodes["PartObjectCoordinates"]
+    previous = tree.nodes.get("PartObjectCoordinates")
+    if previous is None:
+        return
     source = tree.nodes.new("ShaderNodeAttribute")
     source.location = previous.location
     source.attribute_name = attr.name
     for link in list(previous.outputs["Object"].links):
         tree.links.new(source.outputs["Vector"], link.to_socket)
-    tree.nodes.remove(previous)
+    if not previous.outputs["Normal"].links:
+        tree.nodes.remove(previous)
+
+
+def bind_profile_coordinates(obj: Any, profile_uvs: Sequence[Sequence[float]]) -> None:
+    """Attach metric parametric profile coordinates (``sf_profile_uv``) to a mesh."""
+    mesh = obj.data
+    existing = mesh.attributes.get(PROFILE_ATTR_NAME)
+    if existing is not None:
+        mesh.attributes.remove(existing)
+    if len(profile_uvs) == len(mesh.loops):
+        domain = "CORNER"
+    elif len(profile_uvs) == len(mesh.vertices):
+        domain = "POINT"
+    else:
+        raise ValueError(
+            f"profile_uvs length ({len(profile_uvs)}) must match loops ({len(mesh.loops)}) "
+            f"or vertices ({len(mesh.vertices)})"
+        )
+    attr = mesh.attributes.new(PROFILE_ATTR_NAME, "FLOAT_VECTOR", domain)
+    for item, coord in zip(attr.data, profile_uvs, strict=True):
+        item.vector = (float(coord[0]), float(coord[1]), float(coord[2]) if len(coord) >= 3 else 0.0)
+
+
+def apply_seams(obj: Any, seams: Sequence[Sequence[int]]) -> int:
+    """Mark explicit planned UV seams on a Blender mesh so .blend retains them."""
+    mesh = obj.data
+    edge_lookup = {
+        (min(edge.vertices[0], edge.vertices[1]), max(edge.vertices[0], edge.vertices[1])): edge
+        for edge in mesh.edges
+    }
+    marked = 0
+    for pair in seams:
+        key = (min(int(pair[0]), int(pair[1])), max(int(pair[0]), int(pair[1])))
+        edge = edge_lookup.get(key)
+        if edge is not None:
+            edge.use_seam = True
+            marked += 1
+    return marked
 
 
 def material_node_types(material: bpy.types.Material) -> list[str]:
@@ -342,14 +483,57 @@ def material_node_types(material: bpy.types.Material) -> list[str]:
 # ─── Bake and export ────────────────────────────────────────────────────────
 
 
+def _linear_to_hex(rgba: Sequence[float]) -> str:
+    def _to_srgb(v: float) -> int:
+        clamped = max(0.0, min(1.0, float(v)))
+        srgb = 12.92 * clamped if clamped <= 0.0031308 else 1.055 * (clamped ** (1.0 / 2.4)) - 0.055
+        return max(0, min(255, round(srgb * 255)))
+
+    return f"#{_to_srgb(rgba[0]):02x}{_to_srgb(rgba[1]):02x}{_to_srgb(rgba[2]):02x}"
+
+
+def _graph_spec_summary(material: bpy.types.Material) -> tuple[PartMaterial, Any]:
+    """Build a PartMaterial compatibility summary for an F22 MaterialGraph material."""
+    from shapeforge.blender.material_graph import graph_from_material
+    from shapeforge.part_materials import Noise, PartTexture
+
+    graph = graph_from_material(material)
+    if graph is None:
+        raise ValueError(f"material {material.name!r} is not a ShapeForge part material")
+
+    bc = graph.outputs.get("base_color")
+    rg = graph.outputs.get("roughness")
+    mt = graph.outputs.get("metallic")
+    nm = graph.outputs.get("normal")
+
+    base_hex = _linear_to_hex(bc.constant_value) if (bc and bc.is_constant and bc.constant_value) else "#808080"
+    rough_val = float(rg.constant_value) if (rg and rg.is_constant and rg.constant_value is not None) else 0.5
+    metal_val = float(mt.constant_value) if (mt and mt.is_constant and mt.constant_value is not None) else 0.0
+
+    # Pure constant MaterialGraph exports scalar PBR factors only (no redundant textures!).
+    if not graph.needs_bake_textures:
+        return PartMaterial(base_color=base_hex, roughness=rough_val, metallic=metal_val, texture=None), graph
+
+    has_normal = nm is not None and not nm.is_constant
+    summary_tex = PartTexture(
+        pattern=Noise(scale_m=(0.1, 0.1, 0.1)),
+        color=base_hex,
+        roughness=rough_val,
+        relief_m=0.002 if has_normal else 0.0,
+    )
+    return PartMaterial(base_color=base_hex, roughness=rough_val, metallic=metal_val, texture=summary_tex), graph
+
+
 def _part_spec(material: bpy.types.Material) -> PartMaterial:
     payload = material.get("shapeforge_part_material")
-    if not isinstance(payload, str):
-        raise ValueError(f"material {material.name!r} is not a ShapeForge part material")
-    try:
-        return parse_part_material(json.loads(payload))
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise ValueError(f"material {material.name!r} has invalid part metadata: {exc}") from exc
+    if isinstance(payload, str):
+        try:
+            return parse_part_material(json.loads(payload))
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"material {material.name!r} has invalid part metadata: {exc}") from exc
+    if isinstance(material.get("shapeforge_material_graph"), str):
+        return _graph_spec_summary(material)[0]
+    raise ValueError(f"material {material.name!r} is not a ShapeForge part material")
 
 
 def _select_only(objects: Sequence[bpy.types.Object]) -> None:
@@ -360,16 +544,25 @@ def _select_only(objects: Sequence[bpy.types.Object]) -> None:
     bpy.context.view_layer.objects.active = objects[0]
 
 
-def _ensure_bake_uvs(obj: bpy.types.Object) -> tuple[str, str | None]:
-    """Create a fresh, packed, non-overlapping UV layer for one object."""
+def _ensure_bake_uvs(obj: bpy.types.Object) -> tuple[str, str | None, bool]:
+    """Select the pre-packed F21 bake UV layer or unwrap a fresh non-overlapping bake layer.
+
+    Returns ``(layer_name, previous_active_name, created_temporary)``.
+    """
     mesh = obj.data
     if not mesh.polygons:
         raise ValueError(f"object {obj.name!r} has no faces to unwrap")
 
     previous_active = mesh.uv_layers.active.name if mesh.uv_layers.active is not None else None
+    precomputed = mesh.uv_layers.get(BAKE_UV_LAYER_NAME)
+    if precomputed is not None and len(precomputed.data) == len(mesh.loops):
+        mesh.uv_layers.active = precomputed
+        return BAKE_UV_LAYER_NAME, previous_active, False
+
     layer_name = f"{UV_LAYER_PREFIX}{uuid.uuid4().hex[:8]}"
     layer = mesh.uv_layers.new(name=layer_name)
     mesh.uv_layers.active = layer
+    has_seams = any(edge.use_seam for edge in mesh.edges)
 
     try:
         _select_only([obj])
@@ -378,15 +571,18 @@ def _ensure_bake_uvs(obj: bpy.types.Object) -> tuple[str, str | None]:
         bpy.ops.object.mode_set(mode="EDIT")
         try:
             bpy.ops.mesh.select_all(action="SELECT")
-            bpy.ops.uv.smart_project(
-                angle_limit=math.radians(66.0),
-                island_margin=UV_ISLAND_MARGIN,
-                area_weight=0.0,
-                correct_aspect=True,
-                scale_to_bounds=False,
-            )
+            if has_seams:
+                bpy.ops.uv.unwrap(method="ANGLE_BASED", margin=UV_ISLAND_MARGIN)
+            else:
+                bpy.ops.uv.smart_project(
+                    angle_limit=math.radians(66.0),
+                    island_margin=UV_ISLAND_MARGIN,
+                    area_weight=0.0,
+                    correct_aspect=True,
+                    scale_to_bounds=False,
+                )
         except Exception as exc:
-            raise RuntimeError(f"smart UV projection failed for {obj.name!r}: {exc}") from exc
+            raise RuntimeError(f"UV unwrap failed for {obj.name!r}: {exc}") from exc
         finally:
             bpy.ops.object.mode_set(mode="OBJECT")
 
@@ -394,7 +590,7 @@ def _ensure_bake_uvs(obj: bpy.types.Object) -> tuple[str, str | None]:
         if layer is None:
             raise RuntimeError(f"UV projection for {obj.name!r} did not create {layer_name!r}")
         _normalize_uvs(obj, layer)
-        return layer_name, previous_active
+        return layer_name, previous_active, True
     except Exception:
         _remove_uv_layer(obj, layer_name, previous_active)
         raise
@@ -437,19 +633,27 @@ def _new_bake_image(
 
 def _retarget_to_emission(work: bpy.types.Material, socket_name: str) -> None:
     tree = work.node_tree
-    principled = _find_node(tree, "ShaderNodeBsdfPrincipled")
     output = _find_node(tree, "ShaderNodeOutputMaterial")
-    source = principled.inputs[socket_name]
-
     emission = tree.nodes.new("ShaderNodeEmission")
-    if source.is_linked:
-        tree.links.new(source.links[0].from_socket, emission.inputs["Color"])
+
+    # Support F22 ShaderNodeGroup materials directly via their named typed output sockets.
+    group_node = tree.nodes.get("SF_MaterialGraph")
+    if group_node is not None and group_node.bl_idname == "ShaderNodeGroup":
+        out_sock = group_node.outputs.get(socket_name)
+        if out_sock is None:
+            raise RuntimeError(f"F22 material group has no output socket {socket_name!r}")
+        tree.links.new(out_sock, emission.inputs["Color"])
     else:
-        value = source.default_value
-        if hasattr(value, "__len__"):
-            emission.inputs["Color"].default_value = tuple(value)
+        principled = _find_node(tree, "ShaderNodeBsdfPrincipled")
+        source = principled.inputs[socket_name]
+        if source.is_linked:
+            tree.links.new(source.links[0].from_socket, emission.inputs["Color"])
         else:
-            emission.inputs["Color"].default_value = (value, value, value, 1.0)
+            value = source.default_value
+            if hasattr(value, "__len__"):
+                emission.inputs["Color"].default_value = tuple(value)
+            else:
+                emission.inputs["Color"].default_value = (value, value, value, 1.0)
 
     for link in list(output.inputs["Surface"].links):
         tree.links.remove(link)
@@ -511,6 +715,7 @@ def _preview_material(
     roughness_image: bpy.types.Image | None,
     normal_image: bpy.types.Image | None,
     uv_layer: str | None,
+    metallic_image: bpy.types.Image | None = None,
 ) -> bpy.types.Material:
     material = bpy.data.materials.new(f"{obj.name}_baked")
     try:
@@ -529,11 +734,19 @@ def _preview_material(
         _set_default(principled, "Roughness", part.roughness)
         _set_default(principled, "Base Color", srgb_to_linear(part.base_color))
 
+        uv_node = None
+        if uv_layer is not None and any(img is not None for img in (base_image, roughness_image, normal_image)):
+            uv_node = nodes.new("ShaderNodeUVMap")
+            uv_node.uv_map = uv_layer
+            uv_node.location = (-300, 0)
+
         if base_image is not None:
             node = nodes.new("ShaderNodeTexImage")
             node.image = base_image
             node.interpolation = "Linear"
             node.extension = "EXTEND"
+            if uv_node is not None:
+                links.new(uv_node.outputs["UV"], node.inputs["Vector"])
             links.new(node.outputs["Color"], principled.inputs["Base Color"])
 
         if roughness_image is not None:
@@ -541,13 +754,26 @@ def _preview_material(
             node.image = roughness_image
             node.interpolation = "Linear"
             node.extension = "EXTEND"
+            if uv_node is not None:
+                links.new(uv_node.outputs["UV"], node.inputs["Vector"])
             links.new(node.outputs["Color"], principled.inputs["Roughness"])
+
+        if metallic_image is not None:
+            node = nodes.new("ShaderNodeTexImage")
+            node.image = metallic_image
+            node.interpolation = "Linear"
+            node.extension = "EXTEND"
+            if uv_node is not None:
+                links.new(uv_node.outputs["UV"], node.inputs["Vector"])
+            links.new(node.outputs["Color"], principled.inputs["Metallic"])
 
         if normal_image is not None and uv_layer is not None:
             node = nodes.new("ShaderNodeTexImage")
             node.image = normal_image
             node.interpolation = "Linear"
             node.extension = "EXTEND"
+            if uv_node is not None:
+                links.new(uv_node.outputs["UV"], node.inputs["Vector"])
             normal = nodes.new("ShaderNodeNormalMap")
             normal.space = "TANGENT"
             normal.uv_map = uv_layer
@@ -560,16 +786,126 @@ def _preview_material(
         raise
 
 
+def _detect_udim_slots(obj: bpy.types.Object, uv_layer_name: str) -> list[dict[str, Any]]:
+    """Group polygons into UDIM tiles from ``uv_layer_name``; reject faces straddling tiles."""
+    mesh = obj.data
+    layer = mesh.uv_layers.get(uv_layer_name)
+    if layer is None:
+        return []
+    tile_polys: dict[int, list[int]] = defaultdict(list)
+    eps = 1e-5
+    for poly in mesh.polygons:
+        uvs = [layer.data[li].uv for li in poly.loop_indices]
+        cu = sum(uv.x for uv in uvs) / len(uvs)
+        cv = sum(uv.y for uv in uvs) / len(uvs)
+        tu = math.floor(cu + eps)
+        tv = math.floor(cv + eps)
+        if tu < 0 or tu >= 10 or tv < 0 or tv >= 10:
+            raise ValueError(f"object {obj.name!r} polygon {poly.index} UV lies outside valid UDIM tiles")
+        for uv in uvs:
+            if not (tu - eps <= uv.x <= tu + 1.0 + eps and tv - eps <= uv.y <= tv + 1.0 + eps):
+                raise ValueError(f"object {obj.name!r} polygon {poly.index} straddles a UDIM tile boundary")
+        tile_polys[1001 + tu + 10 * tv].append(poly.index)
+    slots: list[dict[str, Any]] = []
+    for slot_index, tile in enumerate(sorted(tile_polys)):
+        tu, tv = (tile - 1001) % 10, (tile - 1001) // 10
+        slots.append({
+            "slot_index": slot_index,
+            "udim_tile": tile,
+            "tile_u": tu,
+            "tile_v": tv,
+            "material_name": f"{obj.name}_baked_udim_{tile}" if len(tile_polys) > 1 else f"{obj.name}_baked",
+            "polygons": tile_polys[tile],
+            "uv_offset": [-float(tu), -float(tv)],
+        })
+    return slots
+
+
+def _assign_slot_polygons(obj: bpy.types.Object, slots: Sequence[Mapping[str, Any]]) -> None:
+    """Assign each polygon's ``material_index`` after ``mesh.materials`` has been populated.
+
+    Blender resets ``polygon.material_index`` to 0 whenever ``mesh.materials.clear()`` runs,
+    so slot indices must be applied after every material-list replacement.
+    """
+    polygons = obj.data.polygons
+    for slot in slots:
+        slot_idx = int(slot["slot_index"])
+        for poly_idx in slot["polygons"]:
+            polygons[poly_idx].material_index = slot_idx
+
+
+def _bake_multi_slot(
+    obj: bpy.types.Object,
+    source_material: bpy.types.Material,
+    slot_images: Sequence[bpy.types.Image],
+    slots: Sequence[Mapping[str, Any]],
+    bake_type: str,
+    *,
+    emission_socket: str | None = None,
+) -> None:
+    """Bake one channel across multiple UDIM material slots in a single Cycles pass."""
+    works: list[bpy.types.Material] = []
+    try:
+        obj.data.materials.clear()
+        for idx, image in enumerate(slot_images):
+            work = source_material.copy()
+            work.name = f"__sf_bake_slot_{idx}_{uuid.uuid4().hex[:8]}"
+            if emission_socket is not None:
+                _retarget_to_emission(work, emission_socket)
+            target = work.node_tree.nodes.new("ShaderNodeTexImage")
+            target.image = image
+            work.node_tree.nodes.active = target
+            works.append(work)
+            obj.data.materials.append(work)
+        _assign_slot_polygons(obj, slots)
+
+        _select_only([obj])
+        if obj.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+        arguments: dict[str, Any] = {
+            "type": bake_type,
+            "margin": BAKE_MARGIN_PX,
+            "use_clear": True,
+        }
+        if bake_type == "NORMAL":
+            arguments["normal_space"] = "TANGENT"
+        matrix = obj.matrix_world.copy()
+        try:
+            obj.matrix_world = Matrix.Identity(4)
+            bpy.ops.object.bake(**arguments)
+        except Exception as exc:
+            raise RuntimeError(f"{bake_type.lower()} multi-slot bake failed for {obj.name!r}: {exc}") from exc
+        finally:
+            obj.matrix_world = matrix
+    finally:
+        obj.data.materials.clear()
+        for work in works:
+            bpy.data.materials.remove(work, do_unlink=True)
+
+    for image in slot_images:
+        image.pack()
+
+
 def _bake_preview_material(
     obj: bpy.types.Object,
     source: bpy.types.Material,
     part: PartMaterial,
     resolution: int = BAKE_RESOLUTION,
-) -> tuple[bpy.types.Material, list[bpy.types.Image], str | None, str | None]:
-    """Build one preview material, cleaning every component if baking fails."""
+) -> tuple[
+    list[bpy.types.Material],
+    list[bpy.types.Image],
+    list[str],
+    str | None,
+    list[dict[str, Any]],
+    tuple[str, list[tuple[float, float]]] | None,
+]:
+    """Build preview material(s), transferring multi-tile UDIM UVs into GLB material slots."""
     images: list[bpy.types.Image] = []
-    uv_layer: str | None = None
+    temp_uv_layers: list[str] = []
     previous_active: str | None = None
+    previews: list[bpy.types.Material] = []
+    saved_udim_uvs: tuple[str, list[tuple[float, float]]] | None = None
     try:
         if part.texture is None:
             preview = _preview_material(
@@ -580,46 +916,145 @@ def _bake_preview_material(
                 normal_image=None,
                 uv_layer=None,
             )
-            return preview, [], None, None
+            return [preview], [], [], None, [], None
 
-        uv_layer, previous_active = _ensure_bake_uvs(obj)
+        uv_layer, previous_active, created_uv = _ensure_bake_uvs(obj)
+        if created_uv:
+            temp_uv_layers.append(uv_layer)
 
-        base_image = _new_bake_image(obj, "basecolor", "sRGB", resolution)
-        images.append(base_image)
-        _bake(obj, source, base_image, "EMIT", emission_socket="Base Color")
+        # For F22 MaterialGraph materials, also bake Metallic when it varies spatially (e.g. chipped paint).
+        bake_metallic = False
+        if isinstance(source.get("shapeforge_material_graph"), str):
+            from shapeforge.blender.material_graph import graph_from_material
 
-        roughness_image = _new_bake_image(obj, "roughness", "Non-Color", resolution)
-        images.append(roughness_image)
-        _bake(obj, source, roughness_image, "EMIT", emission_socket="Roughness")
+            src_graph = graph_from_material(source)
+            if src_graph is not None:
+                mt_out = src_graph.outputs.get("metallic")
+                bake_metallic = mt_out is not None and not mt_out.is_constant
 
-        normal_image = None
+        slots = _detect_udim_slots(obj, uv_layer)
+        if len(slots) <= 1:
+            base_image = _new_bake_image(obj, "basecolor", "sRGB", resolution)
+            images.append(base_image)
+            _bake(obj, source, base_image, "EMIT", emission_socket="Base Color")
+
+            roughness_image = _new_bake_image(obj, "roughness", "Non-Color", resolution)
+            images.append(roughness_image)
+            _bake(obj, source, roughness_image, "EMIT", emission_socket="Roughness")
+
+            metallic_image = None
+            if bake_metallic:
+                metallic_image = _new_bake_image(obj, "metallic", "Non-Color", resolution)
+                images.append(metallic_image)
+                _bake(obj, source, metallic_image, "EMIT", emission_socket="Metallic")
+
+            normal_image = None
+            if part.texture.relief_m > 0.0:
+                normal_image = _new_bake_image(obj, "normal", "Non-Color", resolution)
+                images.append(normal_image)
+                _bake(obj, source, normal_image, "NORMAL")
+
+            preview = _preview_material(
+                obj,
+                part,
+                base_image=base_image,
+                roughness_image=roughness_image,
+                normal_image=normal_image,
+                uv_layer=uv_layer,
+                metallic_image=metallic_image,
+            )
+            previews.append(preview)
+            slot_summary = [
+                {
+                    "slot_index": 0,
+                    "udim_tile": slots[0]["udim_tile"] if slots else 1001,
+                    "material_name": preview.name,
+                    "face_count": len(obj.data.polygons),
+                    "uv_offset": [0.0, 0.0],
+                    "atlas_size": resolution,
+                }
+            ]
+            return previews, images, temp_uv_layers, previous_active, slot_summary, None
+
+        # Multi-tile UDIM -> GLB slot transfer: remap the bake UV layer in-place into [0, 1]^2
+        # so glTF TEXCOORD_0 stays strictly in [0, 1]^2 for every slot, and restore original UDIM
+        # coordinates losslessly in the caller's finally block.
+        mesh = obj.data
+        src_uv = mesh.uv_layers[uv_layer]
+        saved_udim_uvs = (uv_layer, [(float(item.uv.x), float(item.uv.y)) for item in src_uv.data])
+        for slot in slots:
+            tu, tv = slot["tile_u"], slot["tile_v"]
+            for poly_idx in slot["polygons"]:
+                poly = mesh.polygons[poly_idx]
+                for li in poly.loop_indices:
+                    uv = src_uv.data[li].uv
+                    src_uv.data[li].uv = (max(0.0, min(1.0, uv.x - tu)), max(0.0, min(1.0, uv.y - tv)))
+        mesh.uv_layers.active = src_uv
+        src_uv.active_render = True
+
+        base_images = [_new_bake_image(obj, f"udim{s['udim_tile']}_base", "sRGB", resolution) for s in slots]
+        images.extend(base_images)
+        _bake_multi_slot(obj, source, base_images, slots, "EMIT", emission_socket="Base Color")
+
+        rough_images = [_new_bake_image(obj, f"udim{s['udim_tile']}_rough", "Non-Color", resolution) for s in slots]
+        images.extend(rough_images)
+        _bake_multi_slot(obj, source, rough_images, slots, "EMIT", emission_socket="Roughness")
+
+        normal_images: list[bpy.types.Image | None]
         if part.texture.relief_m > 0.0:
-            normal_image = _new_bake_image(obj, "normal", "Non-Color", resolution)
-            images.append(normal_image)
-            _bake(obj, source, normal_image, "NORMAL")
+            n_imgs = [_new_bake_image(obj, f"udim{s['udim_tile']}_normal", "Non-Color", resolution) for s in slots]
+            images.extend(n_imgs)
+            _bake_multi_slot(obj, source, n_imgs, slots, "NORMAL")
+            normal_images = list(n_imgs)
+        else:
+            normal_images = [None] * len(slots)
 
-        preview = _preview_material(
-            obj,
-            part,
-            base_image=base_image,
-            roughness_image=roughness_image,
-            normal_image=normal_image,
-            uv_layer=uv_layer,
-        )
-        return preview, images, uv_layer, previous_active
+        slot_summary = []
+        for slot, b_img, r_img, n_img in zip(slots, base_images, rough_images, normal_images, strict=True):
+            preview = _preview_material(
+                obj,
+                part,
+                base_image=b_img,
+                roughness_image=r_img,
+                normal_image=n_img,
+                uv_layer=uv_layer,
+            )
+            preview.name = slot["material_name"]
+            previews.append(preview)
+            slot_summary.append({
+                "slot_index": slot["slot_index"],
+                "udim_tile": slot["udim_tile"],
+                "material_name": preview.name,
+                "face_count": len(slot["polygons"]),
+                "polygons": list(slot["polygons"]),
+                "uv_offset": slot["uv_offset"],
+                "atlas_size": resolution,
+            })
+        return previews, images, temp_uv_layers, previous_active, slot_summary, saved_udim_uvs
     except Exception:
+        if saved_udim_uvs is not None:
+            layer = obj.data.uv_layers.get(saved_udim_uvs[0])
+            if layer is not None and len(layer.data) == len(saved_udim_uvs[1]):
+                for item, orig_uv in zip(layer.data, saved_udim_uvs[1]):
+                    item.uv = orig_uv
+        for preview in previews:
+            bpy.data.materials.remove(preview, do_unlink=True)
         for image in images:
             bpy.data.images.remove(image, do_unlink=True)
-        _remove_uv_layer(obj, uv_layer, previous_active)
+        for layer_name in reversed(temp_uv_layers):
+            _remove_uv_layer(obj, layer_name, previous_active)
+        if not temp_uv_layers and previous_active is not None:
+            restored = obj.data.uv_layers.get(previous_active)
+            if restored is not None:
+                obj.data.uv_layers.active = restored
         raise
 
 
 def _remove_uv_layer(obj: bpy.types.Object, layer_name: str | None, previous_active: str | None) -> None:
-    if layer_name is None:
-        return
-    layer = obj.data.uv_layers.get(layer_name)
-    if layer is not None:
-        obj.data.uv_layers.remove(layer)
+    if layer_name is not None:
+        layer = obj.data.uv_layers.get(layer_name)
+        if layer is not None:
+            obj.data.uv_layers.remove(layer)
     if previous_active is not None:
         restored = obj.data.uv_layers.get(previous_active)
         if restored is not None:
@@ -648,8 +1083,13 @@ def _read_glb_json(path: Path) -> dict[str, Any]:
     raise RuntimeError("GLB file has no JSON chunk")
 
 
-def _verify_glb(path: Path, objects: Sequence[bpy.types.Object], parts: Sequence[PartMaterial]) -> None:
-    """Fail loudly if the exporter dropped a requested channel or wrote sidecars."""
+def _verify_glb(
+    path: Path,
+    objects: Sequence[bpy.types.Object],
+    parts: Sequence[PartMaterial],
+    expected_slots: Mapping[str, int] | None = None,
+) -> None:
+    """Fail loudly if the exporter dropped a requested channel, slot or wrote sidecars."""
     document = _read_glb_json(path)
     nodes = {node.get("name"): node for node in document.get("nodes", []) if node.get("name")}
     images = document.get("images", [])
@@ -664,25 +1104,40 @@ def _verify_glb(path: Path, objects: Sequence[bpy.types.Object], parts: Sequence
             raise RuntimeError(f"GLB preview is missing mesh object {obj.name!r}")
         mesh = document["meshes"][node["mesh"]]
         primitives = mesh.get("primitives") or []
-        material_indices = {primitive.get("material") for primitive in primitives}
-        material_indices.discard(None)
-        if len(material_indices) != 1:
-            raise RuntimeError(f"GLB preview object {obj.name!r} has no single material")
-        material = document["materials"][material_indices.pop()]
-        pbr = material.get("pbrMetallicRoughness", {})
+        material_indices = [
+            primitive.get("material") for primitive in primitives if primitive.get("material") is not None
+        ]
+        unique_mats = set(material_indices)
+        want_slots = max(1, (expected_slots or {}).get(obj.name, 1))
+        if len(unique_mats) != want_slots:
+            raise RuntimeError(
+                f"GLB preview object {obj.name!r} expected {want_slots} material slot(s), got {len(unique_mats)}"
+            )
         texture = part.texture
-        if texture is not None:
-            if "baseColorTexture" not in pbr:
-                raise RuntimeError(f"GLB preview of {obj.name!r} has no baked base-color texture")
-            if "metallicRoughnessTexture" not in pbr:
-                raise RuntimeError(f"GLB preview of {obj.name!r} has no baked roughness texture")
-            for primitive in primitives:
-                if "TEXCOORD_0" not in primitive.get("attributes", {}):
+        for primitive in primitives:
+            mat_idx = primitive.get("material")
+            if mat_idx is None:
+                raise RuntimeError(f"GLB preview object {obj.name!r} has a primitive without material")
+            material = document["materials"][mat_idx]
+            pbr = material.get("pbrMetallicRoughness", {})
+            if texture is not None:
+                if "baseColorTexture" not in pbr:
+                    raise RuntimeError(f"GLB preview of {obj.name!r} has no baked base-color texture")
+                if "metallicRoughnessTexture" not in pbr:
+                    raise RuntimeError(f"GLB preview of {obj.name!r} has no baked roughness texture")
+                attrs = primitive.get("attributes", {})
+                if "TEXCOORD_0" not in attrs:
                     raise RuntimeError(f"GLB preview of {obj.name!r} has no UV coordinates")
-            if texture.relief_m > 0.0 and "normalTexture" not in material:
-                raise RuntimeError(f"GLB preview of {obj.name!r} has no baked tangent-space normal")
-        elif any(key in pbr for key in ("baseColorTexture", "metallicRoughnessTexture")) or "normalTexture" in material:
-            raise RuntimeError(f"uniform GLB preview of {obj.name!r} unexpectedly carries baked maps")
+                if texture.relief_m > 0.0:
+                    if "normalTexture" not in material:
+                        raise RuntimeError(f"GLB preview of {obj.name!r} has no baked tangent-space normal")
+                    if "TANGENT" not in attrs:
+                        raise RuntimeError(f"GLB preview of {obj.name!r} has no post-triangulation TANGENT attribute")
+            elif (
+                any(key in pbr for key in ("baseColorTexture", "metallicRoughnessTexture"))
+                or "normalTexture" in material
+            ):
+                raise RuntimeError(f"uniform GLB preview of {obj.name!r} unexpectedly carries baked maps")
 
 
 def _save_scene_state(*, bake: bool) -> dict[str, Any]:
@@ -733,17 +1188,33 @@ def _gltf_image_format() -> str:
 
 
 def export_part_materials_glb(
-    path: str | Path, object_names: Sequence[str], *, resolution: int = BAKE_RESOLUTION,
+    path: str | Path,
+    object_names: Sequence[str],
+    *,
+    resolution: int = BAKE_RESOLUTION,
+    part_resolutions: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Export a selected set of part meshes as a self-contained preview GLB.
 
     Textured parts get baked base color, roughness and, when relief is non-zero,
-    tangent-space normals at ``resolution`` (at most ``BAKE_MAX_SIDE``). Uniform
-    parts export constant PBR factors without a bake. Original procedural
-    materials are restored after export.
+    tangent-space normals at ``part_resolutions[name]`` or ``resolution`` (at
+    most ``BAKE_MAX_SIDE``). Multi-tile UDIM bake UVs are mapped cleanly to
+    per-tile GLB material slots with ``[0, 1]^2`` UVs and recalculated tangents.
+    Uniform parts export constant PBR factors without a bake. Original
+    procedural materials and UV layers are restored after export.
     """
     if isinstance(resolution, bool) or not isinstance(resolution, int) or not 1 <= resolution <= BAKE_MAX_SIDE:
         raise ValueError(f"bake resolution must be an integer between 1 and {BAKE_MAX_SIDE}")
+    res_overrides: dict[str, int] = {}
+    if part_resolutions is not None:
+        if not isinstance(part_resolutions, Mapping):
+            raise ValueError("part_resolutions must be a mapping")
+        for key, value in part_resolutions.items():
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= BAKE_MAX_SIDE:
+                raise ValueError(
+                    f"part resolution for {key!r} must be an integer between 1 and {BAKE_MAX_SIDE}"
+                )
+            res_overrides[str(key)] = min(value, resolution)
     destination = Path(path)
     names = list(object_names)
     if not names:
@@ -766,9 +1237,14 @@ def export_part_materials_glb(
         parts.append(_part_spec(materials[0]))
 
     originals = {obj.name: list(obj.data.materials) for obj in objects}
+    original_poly_slots = {obj.name: [poly.material_index for poly in obj.data.polygons] for obj in objects}
     previews: list[bpy.types.Material] = []
     created_images: list[bpy.types.Image] = []
-    uv_layers: dict[str, tuple[str | None, str | None]] = {}
+    uv_cleanup: dict[str, tuple[list[str], str | None]] = {}
+    udim_restore: dict[str, tuple[str, list[tuple[float, float]]]] = {}
+    reported_uv_layer: dict[str, str | None] = {}
+    reported_slots: dict[str, list[dict[str, Any]]] = {}
+    used_resolutions: dict[str, int] = {}
     needs_bake = any(part.texture is not None for part in parts)
     state = _save_scene_state(bake=needs_bake)
     prototypes = {}
@@ -791,13 +1267,28 @@ def export_part_materials_glb(
             scene.render.bake.use_selected_to_active = False
 
         for obj, part in zip(objects, parts):
+            obj_res = res_overrides.get(obj.name, resolution)
+            used_resolutions[obj.name] = obj_res
             source = next(material for material in obj.data.materials if material is not None)
-            preview, images, uv_layer, previous_active = _bake_preview_material(obj, source, part, resolution)
-            previews.append(preview)
+            obj_previews, images, temp_layers, previous_active, slot_summary, saved_udim = _bake_preview_material(
+                obj, source, part, obj_res,
+            )
+            previews.extend(obj_previews)
             created_images.extend(images)
-            uv_layers[obj.name] = (uv_layer, previous_active)
+            uv_cleanup[obj.name] = (temp_layers, previous_active)
+            if saved_udim is not None:
+                udim_restore[obj.name] = saved_udim
+            reported_uv_layer[obj.name] = (
+                obj.data.uv_layers.active.name if (part.texture is not None and obj.data.uv_layers.active) else None
+            )
+            reported_slots[obj.name] = [
+                {k: v for k, v in entry.items() if k != "polygons"} for entry in slot_summary
+            ]
             obj.data.materials.clear()
-            obj.data.materials.append(preview)
+            for preview in obj_previews:
+                obj.data.materials.append(preview)
+            if len(obj_previews) > 1 and slot_summary:
+                _assign_slot_polygons(obj, slot_summary)
 
         _select_only(objects)
         bpy.ops.export_scene.gltf(
@@ -815,14 +1306,30 @@ def export_part_materials_glb(
         )
         if not destination.is_file() or destination.stat().st_size == 0:
             raise RuntimeError("Blender reported success but did not write the GLB preview")
-        _verify_glb(destination, objects, parts)
+        expected_slot_counts = {
+            obj.name: max(1, len(reported_slots.get(obj.name, ()))) for obj in objects
+        }
+        _verify_glb(destination, objects, parts, expected_slots=expected_slot_counts)
     finally:
         for obj in objects:
             obj.data.materials.clear()
             for material in originals[obj.name]:
                 obj.data.materials.append(material)
-            uv_layer, previous_active = uv_layers.get(obj.name, (None, None))
-            _remove_uv_layer(obj, uv_layer, previous_active)
+            saved_slots = original_poly_slots.get(obj.name)
+            if saved_slots is not None and len(saved_slots) == len(obj.data.polygons):
+                for poly, slot_idx in zip(obj.data.polygons, saved_slots):
+                    poly.material_index = slot_idx
+            if obj.name in udim_restore:
+                layer_name, orig_uvs = udim_restore[obj.name]
+                layer = obj.data.uv_layers.get(layer_name)
+                if layer is not None and len(layer.data) == len(orig_uvs):
+                    for item, orig_uv in zip(layer.data, orig_uvs):
+                        item.uv = orig_uv
+            temp_layers, previous_active = uv_cleanup.get(obj.name, ([], None))
+            for layer_name in reversed(temp_layers):
+                _remove_uv_layer(obj, layer_name, previous_active)
+            if not temp_layers and previous_active is not None:
+                _remove_uv_layer(obj, None, previous_active)
             if obj.name in prototypes:
                 restore(obj, prototypes[obj.name])
         for preview in previews:
@@ -842,7 +1349,9 @@ def export_part_materials_glb(
                 "base_color": part.texture is not None,
                 "roughness": part.texture is not None,
                 "normal": part.texture is not None and part.texture.relief_m > 0.0,
-                "uv_layer": uv_layers.get(obj.name, (None, None))[0],
+                "uv_layer": reported_uv_layer.get(obj.name),
+                "resolution": used_resolutions.get(obj.name, resolution),
+                **({"glb_slots": reported_slots[obj.name]} if reported_slots.get(obj.name) else {}),
             }
             for obj, part in zip(objects, parts)
         ],

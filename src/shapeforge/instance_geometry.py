@@ -75,6 +75,17 @@ def blender_input(mesh: Mapping[str, Any], center: Sequence[float] = (0., 0., 0.
     elif any(center):
         data['vertices'] = [centered(p) for p in mesh['vertices_m']]
 
+    if 'uvs' in mesh:
+        data['uvs'] = mesh['uvs']
+        if 'bake_uvs' not in mesh and (mesh.get('uv_metadata') or {}).get('layer_name') == 'SF_BakeUV':
+            data['bake_uvs'] = mesh['uvs']
+    if 'bake_uvs' in mesh:
+        data['bake_uvs'] = mesh['bake_uvs']
+    if 'profile_uvs' in mesh:
+        data['profile_uvs'] = mesh['profile_uvs']
+    if 'seams' in mesh:
+        data['seams'] = mesh['seams']
+
     # Sample texture coordinates in the prototype's own frame, before GN
     # rotates or reflects it. Unfold a welded half on the same material seam.
     if 'recipe' in mesh:

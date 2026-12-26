@@ -1015,6 +1015,51 @@ def test_placement_proposal_rotates_two_overlapping_members_in_opposite_directio
     assert result["composition"]["size_m"] == pytest.approx([.6, 1, .15])
 
 
+def test_fix32_compose_assembly_is_fast_first_and_escalates_on_conflict() -> None:
+    """FIX-32: compose_assembly runs attempt 1 with thinking=False and escalates to True on validation retry."""
+    from shapeforge.llm_clients import _THINKING
+
+    plan = AssemblyDraft.model_validate(DRAFT).to_plan()
+    meshes = {part.id: _box(list(part.size_m)) for part in plan.parts}
+    thinking_flags: list[bool | None] = []
+
+    class ThinkingSpy(LLMClient):
+        supports_json_schema = True
+
+        async def chat_with_functions(
+            self, messages, functions, function_call="auto", *, response_format=None,
+        ):
+            thinking_flags.append(_THINKING.get())
+            if len(thinking_flags) == 1:
+                payload = {"joints": [{"child": "ghost", "roll_deg": 0}]}
+            else:
+                payload = {"joints": [{"child": "panel", "roll_deg": 0}]}
+            return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    trace: dict[str, Any] = {}
+    result = asyncio.run(compose_assembly(
+        ThinkingSpy(), plan.model_dump(mode="json"), meshes, trace, prompt="plaque",
+    ))
+    assert trace["attempts"] == 2
+    assert thinking_flags == [False, True]
+    assert result["settings"] == {"joints": [{"child": "panel", "roll_deg": 0.0}]}
+
+
+def test_fix32_default_camera_direction_is_three_quarter_not_steep_top_down() -> None:
+    """FIX-32: default export camera frames a readable 3/4 elevation instead of ~57° top-down."""
+    import math
+
+    from shapeforge.assembly_export import DEFAULT_RENDER_SETTINGS
+
+    dx, dy, dz = DEFAULT_RENDER_SETTINGS["camera"]["direction"]
+    assert dx > 0 and dy < 0 and dz > 0, "camera must stand front-right-above (-Y front, +X right, +Z up)"
+    horizontal = math.hypot(dx, dy)
+    elevation_deg = math.degrees(math.atan2(dz, horizontal))
+    azimuth_deg = math.degrees(math.atan2(dx, -dy))
+    assert 15.0 <= elevation_deg <= 35.0, f"expected 3/4 elevation in [15°, 35°], got {elevation_deg:.1f}°"
+    assert 25.0 <= azimuth_deg <= 50.0, f"expected 3/4 azimuth in [25°, 50°], got {azimuth_deg:.1f}°"
+
+
 def test_reviewed_relation_must_hold_after_final_roll(tmp_path, monkeypatch):
     class RollingModel(ComposeModel):
         async def chat_with_functions(self, messages, functions, function_call="auto"):

@@ -51,9 +51,9 @@ class Decisions(LLMClient):
         if messages[0]["content"].startswith("A1 relations:"):
             request = json.loads(messages[1]["content"])
             first, second = request["joint"]
-            # Only an alignment claim: support is proven on poses, not asserted here.
+            # Only a direction claim: multi-copy posts sit off-center on distinct UVs.
             return {"choices": [{"message": {"content": json.dumps({"relations": [
-                {"kind": "aligned_with", "a": first["instance"], "b": second["instance"]},
+                {"kind": "parallel", "a": first["instance"], "b": second["instance"]},
             ]})}}]}
         if messages[0]["content"].startswith("A1 shape_class:"):
             return {"choices": [{"message": {"content": json.dumps(
@@ -1488,9 +1488,12 @@ def test_contact_receives_allowed_normals_and_narrows_response_schema_enum(tmp_p
     assert payload["a"]["allowed_normals"] == ["-z"]
     assert payload["b"]["allowed_normals"] == ["+z"]
     assert response_format is not None
-    contact_variant = response_format["json_schema"]["schema"]["anyOf"][0]
-    assert contact_variant["properties"]["a"]["properties"]["normal"]["enum"] == ["-z"]
-    assert contact_variant["properties"]["b"]["properties"]["normal"]["enum"] == ["+z"]
+    contact_schema = response_format["json_schema"]["schema"]
+    assert "anyOf" not in contact_schema
+    assert "refusal" not in json.dumps(contact_schema)
+    assert contact_schema["properties"]["a"]["properties"]["normal"]["enum"] == ["-z"]
+    assert contact_schema["properties"]["b"]["properties"]["normal"]["enum"] == ["+z"]
+    assert contact_schema["properties"]["layout"]["enum"] == ["corners", "row_u", "row_v", "grid"]
 
 
 def test_contact_rejects_disallowed_normal_on_node_retry_without_replanning(tmp_path):
@@ -1826,10 +1829,10 @@ def test_relations_schema_discriminates_by_kind_and_narrows_joint_instances(tmp_
     payload, response_format = relations_calls[0]
     assert response_format is not None
     expected_ids = sorted(piece["instance"] for piece in payload["joint"])
-    variants = response_format["json_schema"]["schema"]["anyOf"]
-    assert len(variants) == 2
-    rel_variant, refusal = variants
-    assert "refusal" in refusal["properties"]
+    rel_variant = response_format["json_schema"]["schema"]
+    assert "anyOf" not in rel_variant
+    assert "refusal" not in json.dumps(rel_variant)
+    assert rel_variant["properties"]["relations"]["minItems"] == 0
 
     item_branches = rel_variant["properties"]["relations"]["items"]["anyOf"]
     assert len(item_branches) == 4
@@ -2417,3 +2420,647 @@ def test_validation_retry_shifts_seed_and_avoids_full_rejected_parroting(tmp_pat
     iface_repair = interface_attempts[1][1]["repair"]
     assert "9.9 m²" in iface_repair["violation"]
     assert "rejected" not in iface_repair
+
+
+def test_relations_input_includes_accepted_contact_and_rejects_vertical_contradiction():
+    """Step 1: relations receives accepted contact normals and rejects self-contradictory vertical claims."""
+    from shapeforge.assembly_planning import _id, _input, _validate
+    from shapeforge.types import ExecutionContext
+
+    context = ExecutionContext(session_id="relcnt", user_prompt="chair", branch=PipelineBranch.ASSEMBLY)
+    context.artifacts[_id("relcnt", "construction")] = {"construction": "Seat with backrest on top."}
+    context.artifacts[_id("relcnt", "inventory")] = {
+        "designs": [
+            {"id": "seat", "role": "horizontal seat", "count": 1, "group": ""},
+            {"id": "backrest", "role": "upright backrest", "count": 1, "group": ""},
+        ],
+        "instances": [
+            {"id": "seat", "part": "seat"},
+            {"id": "backrest", "part": "backrest"},
+        ],
+        "groups": [{"id": "", "parent": "", "role": ""}],
+    }
+    context.artifacts[_id("relcnt", "connections")] = {
+        "root": "seat",
+        "links": [{"a": "seat", "b": "backrest"}],
+        "axis_relations": [],
+    }
+    context.artifacts[_id("relcnt", "dimensions", "seat")] = {"size_m": [0.45, 0.45, 0.06]}
+    context.artifacts[_id("relcnt", "dimensions", "backrest")] = {"size_m": [0.45, 0.05, 0.45]}
+    context.artifacts[_id("relcnt", "contact", "link_0")] = {
+        "a": {"normal": "+z", "uv": [0.5, 0.9]},
+        "b": {"normal": "-z", "uv": [0.5, 0.5]},
+    }
+
+    req = _input({"node": "relations", "scope_id": "link_0", "index": 0}, context)
+    assert req["contact"] == {
+        "a": {"instance": "seat", "normal": "+z", "uv": [0.5, 0.9]},
+        "b": {"instance": "backrest", "normal": "-z", "uv": [0.5, 0.5]},
+    }
+
+    # Contradictory vertical claims in the same reply are rejected locally.
+    with pytest.raises(ValueError, match="contradictory vertical relations"):
+        _validate("relations", {
+            "relations": [
+                {"kind": "supported_by", "a": "seat", "b": "backrest", "overlap": 0.02},
+                {"kind": "above", "a": "backrest", "b": "seat"},
+            ],
+        }, req)
+
+    # A single non-contradictory supported_by still passes _validate so compile_plan can catch inverted contacts.
+    _validate("relations", {
+        "relations": [{"kind": "supported_by", "a": "seat", "b": "backrest", "overlap": 0.02}],
+    }, req)
+
+
+def test_per_node_thinking_disables_on_fast_nodes_and_escalates_on_retry(tmp_path):
+    """Step 2: mechanical A1 nodes run with thinking=False and auto-escalate to thinking=True on retry."""
+    from shapeforge.llm_clients import _THINKING
+
+    observed: list[tuple[str, bool | None]] = []
+    retried_contact = False
+
+    class ThinkingSpy(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            nonlocal retried_contact
+            system = messages[0]["content"]
+            node = system.split(":", 1)[0].removeprefix("A1 ").strip()
+            observed.append((node, _THINKING.get()))
+            if node == "contact" and not retried_contact:
+                retried_contact = True
+                # Out-of-range uv forces a retry, which must escalate thinking from False to True.
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": "-z", "uv": [0.5, 5.0]},
+                    "b": {"normal": "+z", "uv": [0.5, 0.5]},
+                })}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    two_group_intent = {
+        "object": "stand",
+        "requirements": [{"id": "r1", "target": "stand", "source": "explicit", "material": "wood"}],
+    }
+    two_group_construction = {"construction": "A plate resting on a left post and a right post."}
+    two_group_children = {
+        "children": [
+            {"name": "plate", "role": "top plate", "kind": "part", "count": 1},
+            {"name": "left_post", "role": "left post", "kind": "part", "count": 1},
+            {"name": "right_post", "role": "right post", "kind": "part", "count": 1},
+        ],
+    }
+    two_group_links = {
+        "root": "plate",
+        "links": [
+            {"a": "plate", "b": "left_post"},
+            {"a": "plate", "b": "right_post"},
+        ],
+        "axis_relations": [],
+    }
+    provider = ThinkingSpy(
+        two_group_intent, two_group_construction, two_group_children,
+        {"designs": ["plate", "left_post", "right_post"]}, _SIZE, two_group_links,
+    )
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+
+    first_by_node: dict[str, bool | None] = {}
+    for node, flag in observed:
+        first_by_node.setdefault(node, flag)
+
+    for slow_node in ("intent", "check_intent", "construction", "check_construction",
+                      "children", "check_children", "connections", "proportions", "interface"):
+        assert first_by_node[slow_node] is True, f"{slow_node} should keep thinking=True"
+    for fast_node in ("envelope", "shape_class", "shape_method", "contact", "relations"):
+        assert first_by_node[fast_node] is False, f"{fast_node} should start with thinking=False"
+
+    contact_flags = [flag for node, flag in observed if node == "contact"]
+    # First contact call ran with thinking=False, its retry escalated to True, second link returned to False.
+    assert contact_flags[:3] == [False, True, False]
+
+
+def test_grouped_copy_links_reduce_calls_distribute_uvs_and_preserve_named_copies(tmp_path):
+    """Step 3: repeated anonymous copies collapse to 1 contact + 1 relations per pair with distinct UVs."""
+    from shapeforge.assembly_planning import _distribute_copy_uvs, _link_groups
+
+    # Named copies (e.g. opposite side pads) stay ungrouped; anonymous copies group by (host, copy_design).
+    named_inventory = {
+        "instances": [
+            {"id": "body", "part": "body"},
+            {"id": "left-pad", "part": "pad"},
+            {"id": "right-pad", "part": "pad"},
+        ],
+    }
+    named_groups = _link_groups(
+        [{"a": "left-pad", "b": "body"}, {"a": "right-pad", "b": "body"}],
+        named_inventory,
+    )
+    assert len(named_groups) == 2 and all(len(g.indices) == 1 for g in named_groups)
+
+    # Auto layout picks corners for 4 legs, row_u for rear-edge sticks, and row_v for stacked drawers.
+    leg_uvs = _distribute_copy_uvs((0.5, 0.5), 4, [0.45, 0.68, 0.12], "-z", [0.15, 0.24, 0.48], "+z")
+    assert len(set(leg_uvs)) == 4
+    assert all(0.08 <= u <= 0.92 and 0.08 <= v <= 0.92 for u, v in leg_uvs)
+
+    stick_uvs = _distribute_copy_uvs((0.5, 0.88), 6, [0.45, 0.45, 0.06], "+z", [0.03, 0.03, 0.45], "-z")
+    assert len(stick_uvs) == 6
+    assert all(v == 0.88 for _, v in stick_uvs)
+    assert [u for u, _ in stick_uvs] == sorted(u for u, _ in stick_uvs)
+    assert len({u for u, _ in stick_uvs}) == 6
+
+    drawer_uvs = _distribute_copy_uvs((0.5, 0.5), 3, [0.90, 0.50, 0.85], "-y", [0.81, 0.45, 0.21], "+y")
+    assert all(u == 0.5 for u, _ in drawer_uvs)
+    assert [v for _, v in drawer_uvs] == sorted(v for _, v in drawer_uvs)
+    assert len({v for _, v in drawer_uvs}) == 3
+
+    # Full chair with 11 links (4 legs + 1 backrest + 6 sticks) collapses to 3 contact + 3 relations calls.
+    chair_intent = {
+        "object": "chair",
+        "requirements": [{"id": "r1", "target": "chair", "source": "explicit", "material": "wood"}],
+    }
+    chair_construction = {"construction": "Seat on 4 legs with a backrest holding 6 thin vertical sticks."}
+    chair_children = {
+        "children": [
+            {"name": "seat", "role": "horizontal seat", "kind": "part", "count": 1},
+            {"name": "leg", "role": "vertical support leg", "kind": "part", "count": 4},
+            {"name": "backrest", "role": "upright backrest rail", "kind": "part", "count": 1},
+            {"name": "stick", "role": "thin backrest stick", "kind": "part", "count": 6},
+        ],
+    }
+    chair_links = {
+        "root": "seat",
+        "links": [
+            *[{"a": "seat", "b": f"leg_{i}"} for i in range(1, 5)],
+            {"a": "seat", "b": "backrest"},
+            *[{"a": "backrest", "b": f"stick_{i}"} for i in range(1, 7)],
+        ],
+        "axis_relations": [],
+    }
+    contact_calls: list[tuple[dict, dict | None]] = []
+    relations_calls: list[dict] = []
+
+    class ChairGroupedModel(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 binding:"):
+                return {"choices": [{"message": {"content": json.dumps(
+                    {"designs": ["seat", "leg", "backrest", "stick"]},
+                )}}]}
+            if system.startswith("A1 envelope:"):
+                return {"choices": [{"message": {"content": json.dumps({"size_m": [0.5, 0.5, 0.9]})}}]}
+            if system.startswith("A1 proportions:"):
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "seat", "share": [0.9, 0.9, 0.08]},
+                    {"name": "leg", "share": [0.12, 0.12, 0.45]},
+                    {"name": "backrest", "share": [0.9, 0.12, 0.45]},
+                    {"name": "stick", "share": [0.06, 0.06, 0.4]},
+                ]})}}]}
+            if system.startswith("A1 interface:"):
+                did = payload["design"]["id"]
+                interfaces = []
+                for nbr in payload["neighbours"]:
+                    nid = nbr["id"]
+                    if did == "seat":
+                        normal = "-z" if nid == "leg" else "+y"
+                    elif did == "leg":
+                        normal = "+z"
+                    elif did == "backrest":
+                        normal = "-y" if nid == "seat" else "+y"
+                    else:
+                        normal = "-y"
+                    interfaces.append({"node": nid, "kind": "fastening", "normal": normal, "area_m2": 0.001})
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": interfaces})}}]}
+            if system.startswith("A1 contact:"):
+                contact_calls.append((payload, response_format))
+                a_norm = payload["a"]["allowed_normals"][0]
+                b_norm = payload["b"]["allowed_normals"][0]
+                reply: dict = {"a": {"normal": a_norm, "uv": [0.5, 0.5]}, "b": {"normal": b_norm, "uv": [0.5, 0.5]}}
+                if payload.get("copies"):
+                    reply["layout"] = "corners" if len(payload["copies"]) == 4 else "row_u"
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            if system.startswith("A1 relations:"):
+                relations_calls.append(payload)
+                a_inst = payload["joint"][0]["instance"]
+                b_inst = payload["joint"][1]["instance"]
+                if payload["contact"]["a"]["normal"] == "-z":
+                    return {"choices": [{"message": {"content": json.dumps({"relations": [
+                        {"kind": "supported_by", "a": a_inst, "b": b_inst, "overlap": 0.01},
+                    ]})}}]}
+                # Lateral +y attachments truthfully return empty relations.
+                return {"choices": [{"message": {"content": json.dumps({"relations": []})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = ChairGroupedModel(chair_intent, chair_construction, chair_children, chair_links)
+    result = _run(tmp_path, provider)
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert len(contact_calls) == 3
+    assert len(relations_calls) == 3
+
+    # Grouped contacts include copies + required layout; single link omits both.
+    single_call = next((req, rf) for req, rf in contact_calls if req["b"]["design"] == "backrest")
+    assert "copies" not in single_call[0]
+    assert single_call[1] is not None and "layout" not in single_call[1]["json_schema"]["schema"]["properties"]
+
+    # Compiled plan expands all 11 joints with 4 distinct leg positions and 6 distinct stick positions.
+    plan = _plan(result)
+    assert len(plan["joints"]) == 11
+    anchors_by_part = {p["id"]: {a["id"]: a for a in p["anchors"]} for p in plan["parts"]}
+    leg_positions = {
+        tuple(anchors_by_part["seat"][j["parent"]["anchor"]]["position"])
+        for j in plan["joints"] if j["child"]["instance"].startswith("leg_")
+    }
+    stick_positions = {
+        tuple(anchors_by_part["backrest"][j["parent"]["anchor"]]["position"])
+        for j in plan["joints"] if j["child"]["instance"].startswith("stick_")
+    }
+    assert len(leg_positions) == 4
+    assert len(stick_positions) == 6
+
+
+def test_lateral_supported_by_rejected_narrow_relations_repair_and_no_mechanical_refusal(tmp_path):
+    """Items 2 & 3: lateral supported_by rejection, empty relations, narrowed repair, no mechanical refusal."""
+    from shapeforge.assembly_planning import _DECISIONS, _decision_schema, _Relations, _validate
+
+    # Item 3: mechanical nodes have allow_refusal=False and no refusal branch in JSON schema.
+    for mech in ("contact", "relations", "shape_class", "shape_method"):
+        assert _DECISIONS[mech].allow_refusal is False
+        req: dict = (
+            {"joint": [{"instance": "a"}, {"instance": "b"}]} if mech == "relations"
+            else {"a": {"instance": "a"}, "b": {"instance": "b"}} if mech == "contact"
+            else {}
+        )
+        schema = _decision_schema(mech, req)
+        assert "anyOf" not in schema
+        assert "refusal" not in json.dumps(schema)
+
+    # Empty relations list is valid both in Pydantic and in JSON schema.
+    assert _Relations.model_validate({"relations": []}).relations == []
+    assert _decision_schema("relations", {"joint": [{"instance": "seat"}, {"instance": "backrest"}]})[
+        "properties"
+    ]["relations"]["minItems"] == 0
+
+    # Lateral contact (+y) rejects supported_by locally, while accepting empty relations.
+    lateral_req = {
+        "joint": [{"instance": "seat"}, {"instance": "backrest"}],
+        "contact": {
+            "a": {"instance": "seat", "normal": "+y", "uv": [0.5, 0.5]},
+            "b": {"instance": "backrest", "normal": "-z", "uv": [0.5, 0.5]},
+        },
+    }
+    with pytest.raises(ValueError, match="cannot hold on lateral contact face \\+y"):
+        _validate("relations", {
+            "relations": [{"kind": "supported_by", "a": "seat", "b": "backrest", "overlap": 0.02}],
+        }, lateral_req)
+    _validate("relations", {"relations": []}, lateral_req)
+
+    # Item 2: preserve_normals in interface repair rejects flipping an unaffected neighbour.
+    iface_req = {
+        "design": {"id": "seat", "size_m": [0.45, 0.45, 0.06]},
+        "neighbours": [{"id": "leg", "role": "leg"}, {"id": "backrest", "role": "backrest"}],
+        "repair": {"preserve_normals": {"leg": ["-z"]}},
+    }
+    with pytest.raises(ValueError, match="keep unaffected neighbour 'leg' on normal\\(s\\) -z unchanged"):
+        _validate("interface", {
+            "interfaces": [
+                {"node": "leg", "kind": "fastening", "normal": "+z", "area_m2": 0.01},
+                {"node": "backrest", "kind": "fastening", "normal": "+z", "area_m2": 0.01},
+            ],
+        }, iface_req)
+
+    # End-to-end narrowed repair: seat<->leg_1..4 passes R1, seat<->backrest has inverted +z/-z -> R2 keeps legs cached.
+    intent = {
+        "object": "chair",
+        "requirements": [{"id": "r1", "target": "chair", "source": "explicit", "material": "wood"}],
+    }
+    construction = {"construction": "Seat supported by 4 legs with a backrest rising on top of the seat."}
+    children = {
+        "children": [
+            {"name": "seat", "role": "horizontal seat", "kind": "part", "count": 1},
+            {"name": "leg", "role": "vertical leg", "kind": "part", "count": 4},
+            {"name": "backrest", "role": "upright backrest", "kind": "part", "count": 1},
+        ],
+    }
+    links = {
+        "root": "seat",
+        "links": [
+            *[{"a": "seat", "b": f"leg_{i}"} for i in range(1, 5)],
+            {"a": "seat", "b": "backrest"},
+        ],
+        "axis_relations": [],
+    }
+    contact_targets: list[tuple[str, bool]] = []
+    seat_interface_repairs: list[dict] = []
+    mechanical_prompts: list[str] = []
+
+    class NarrowRepairChair(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith(("A1 contact:", "A1 relations:", "A1 shape_class:", "A1 shape_method:")):
+                mechanical_prompts.append(system)
+            if system.startswith("A1 binding:"):
+                return {"choices": [{"message": {"content": json.dumps({"designs": ["seat", "leg", "backrest"]})}}]}
+            if system.startswith("A1 envelope:"):
+                return {"choices": [{"message": {"content": json.dumps({"size_m": [0.5, 0.5, 0.9]})}}]}
+            if system.startswith("A1 proportions:"):
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "seat", "share": [0.9, 0.9, 0.08]},
+                    {"name": "leg", "share": [0.12, 0.12, 0.45]},
+                    {"name": "backrest", "share": [0.9, 0.12, 0.45]},
+                ]})}}]}
+            if system.startswith("A1 interface:"):
+                did = payload["design"]["id"]
+                in_repair = "repair" in payload
+                if did == "seat" and in_repair:
+                    seat_interface_repairs.append(payload["repair"])
+                interfaces = []
+                for nbr in payload["neighbours"]:
+                    nid = nbr["id"]
+                    if did == "seat":
+                        # R1 puts backrest on -z (inverted), R2 flips only backrest to +z while keeping leg on -z.
+                        normal = "-z" if nid == "leg" else ("+z" if in_repair else "-z")
+                    elif did == "leg":
+                        normal = "+z"
+                    else:
+                        normal = "-z" if in_repair else "+z"
+                    interfaces.append({"node": nid, "kind": "fastening", "normal": normal, "area_m2": 0.001})
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": interfaces})}}]}
+            if system.startswith("A1 contact:"):
+                contact_targets.append((payload["b"]["design"], "repair" in payload))
+                a_norm = payload["a"]["allowed_normals"][0]
+                b_norm = payload["b"]["allowed_normals"][0]
+                reply: dict = {"a": {"normal": a_norm, "uv": [0.5, 0.5]}, "b": {"normal": b_norm, "uv": [0.5, 0.5]}}
+                if payload.get("copies"):
+                    reply["layout"] = "corners"
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            if system.startswith("A1 relations:"):
+                a_inst = payload["joint"][0]["instance"]
+                b_inst = payload["joint"][1]["instance"]
+                if b_inst.startswith("leg_"):
+                    rel = {"kind": "supported_by", "a": a_inst, "b": b_inst, "overlap": 0.01}
+                else:
+                    rel = {"kind": "supported_by", "a": b_inst, "b": a_inst, "overlap": 0.5}
+                return {"choices": [{"message": {"content": json.dumps({"relations": [rel]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    result = _run(tmp_path / "narrow", NarrowRepairChair(intent, construction, children, links))
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert result.metadata["assembly_repair"]["replans"] == 1
+    # Legs were decided once in R1 and NEVER reopened in R2; only backrest was repaired.
+    assert contact_targets == [("leg", False), ("backrest", False), ("backrest", True)]
+    assert seat_interface_repairs and seat_interface_repairs[0]["preserve_normals"] == {"leg": ["-z"]}
+    # Mechanical prompts never invite {"refusal":"reason"}.
+    assert mechanical_prompts and all('"refusal"' not in prompt for prompt in mechanical_prompts)
+
+    # Overlap-only failure skips interface reopening and accepts fixing relations without moving geometry.
+    iface_calls_in_repair = 0
+
+    class OverlapOnlyModel(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            nonlocal iface_calls_in_repair
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 interface:") and "repair" in payload:
+                iface_calls_in_repair += 1
+            if system.startswith("A1 relations:"):
+                a_inst = payload["joint"][0]["instance"]
+                b_inst = payload["joint"][1]["instance"]
+                # R1 claims impossible overlap 0.99 for thin legs under seat; R2 lowers to 0.02.
+                overlap = 0.02 if "repair" in payload else 0.99
+                return {"choices": [{"message": {"content": json.dumps({"relations": [
+                    {"kind": "supported_by", "a": a_inst, "b": b_inst, "overlap": overlap},
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    overlap_res = _run(
+        tmp_path / "overlap",
+        OverlapOnlyModel(
+            _REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS,
+            {"size_m": [.1, .2, .9]}, {"size_m": [1, .2, .1]},
+        ),
+    )
+    assert "error" not in overlap_res.metadata, overlap_res.metadata.get("error")
+    assert overlap_res.metadata["assembly_repair"]["replans"] == 1
+    assert iface_calls_in_repair == 0
+
+
+def test_fast_nodes_stay_non_thinking_on_repair_round_first_attempt_and_escalate_on_retry(tmp_path):
+    """FIX-29: repair-round attempt 0 keeps thinking=False on contact/relations while changing seed_offset."""
+    from shapeforge.llm_clients import _SEED_OFFSET, _THINKING
+
+    observed: list[tuple[str, bool, bool | None, int]] = []
+    failed_r2_contact = False
+
+    class RepairThinkingSpy(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            nonlocal failed_r2_contact
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            node = system.split(":", 1)[0].removeprefix("A1 ").strip()
+            in_repair = "repair" in payload
+            observed.append((node, in_repair, _THINKING.get(), _SEED_OFFSET.get()))
+
+            if node == "interface":
+                did = payload["design"]["id"]
+                nbr = payload["neighbours"][0]["id"]
+                # R1: both point "-z" -> inverted contact triggers R2 repair on interface + contact + relations.
+                if did == "plate":
+                    normal = "-z" if in_repair else "+z"
+                else:
+                    normal = "+z" if in_repair else "-z"
+                return {"choices": [{"message": {"content": json.dumps({
+                    "interfaces": [{"node": nbr, "kind": "fastening", "normal": normal, "area_m2": 0.0004}],
+                })}}]}
+            if node == "contact":
+                if in_repair and not failed_r2_contact:
+                    failed_r2_contact = True
+                    # Force an in-node retry inside round 2: attempt 0 must be fast, attempt 1 must escalate.
+                    return {"choices": [{"message": {"content": json.dumps({
+                        "a": {"normal": "-z", "uv": [0.5, 2.5]},
+                        "b": {"normal": "+z", "uv": [0.5, 0.5]},
+                    })}}]}
+                a_norm = payload["a"]["allowed_normals"][0]
+                b_norm = payload["b"]["allowed_normals"][0]
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": a_norm, "uv": [0.5, 0.5]},
+                    "b": {"normal": b_norm, "uv": [0.5, 0.5]},
+                })}}]}
+            if node == "relations":
+                a_inst = payload["joint"][0]["instance"]
+                b_inst = payload["joint"][1]["instance"]
+                return {"choices": [{"message": {"content": json.dumps({"relations": [
+                    {"kind": "supported_by", "a": a_inst, "b": b_inst, "overlap": 0.02},
+                ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    intent = {
+        "object": "hammer",
+        "requirements": [{"id": "r1", "target": "hammer", "source": "explicit", "material": "wood"}],
+    }
+    construction = {"construction": "A heavy head mounted centered on top of a vertical handle."}
+    children = {
+        "children": [
+            {"name": "plate", "role": "heavy head", "kind": "part", "count": 1},
+            {"name": "post", "role": "vertical handle", "kind": "part", "count": 1},
+        ],
+    }
+    links = {"root": "plate", "links": [{"a": "plate", "b": "post"}], "axis_relations": []}
+    result = _run(
+        tmp_path / "repair_thinking",
+        RepairThinkingSpy(
+            intent, construction, children, {"designs": ["plate", "post"]},
+            {"size_m": [0.04, 0.12, 0.35]}, links,
+            {"size_m": [0.025, 0.025, 0.29]}, {"size_m": [0.04, 0.12, 0.06]},
+        ),
+    )
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert result.metadata["assembly_repair"]["replans"] == 1
+
+    contact_calls = [(in_rep, think, seed) for node, in_rep, think, seed in observed if node == "contact"]
+    # R1 attempt 0: fast (False, seed=0)
+    # R2 repair attempt 0: stays fast (False, seed=1) — NOT escalated on repair-round entry!
+    # R2 repair attempt 1 (after out-of-range uv): escalates to thinking (True, seed=2).
+    assert contact_calls == [(False, False, 0), (True, False, 1), (True, True, 2)]
+
+    relation_calls = [(in_rep, think, seed) for node, in_rep, think, seed in observed if node == "relations"]
+    # Both R1 and R2 attempt 0 stay non-thinking (False).
+    assert relation_calls == [(False, False, 0), (True, False, 1)]
+
+
+def test_fix29_contact_and_scale_prompts_avoid_offset_leak_and_guide_proportions():
+    """FIX-29: contact removes [0.5, 0.88] literal; envelope/proportions/shape_class cover real scale & round shafts."""
+    from shapeforge.assembly_planning import _DECISIONS
+
+    contact_q = _DECISIONS["contact"].question
+    assert "0.88" not in contact_q
+    assert "[0.5, 0.5]" in contact_q
+    assert "single link" in contact_q
+
+    envelope_q = _DECISIONS["envelope"].question
+    assert "hand-held" in envelope_q and "TIGHT" in envelope_q
+
+    proportions_q = _DECISIONS["proportions"].question
+    assert "sx * X == sy * Y" in proportions_q
+
+    shape_class_q = _DECISIONS["shape_class"].question
+    assert '"revolved"' in shape_class_q and "handles" in shape_class_q
+
+
+def test_fix32_compile_plan_reconciles_unstated_envelope_and_preserves_explicit_or_overflow() -> None:
+    """FIX-32: unstated loose envelope tightens to posed bounds; explicit dimensions and overflows stay untouched."""
+    from shapeforge.assembly import AssemblyPlan
+    from shapeforge.assembly_planning import _id, compile_plan
+    from shapeforge.composition import JointPlacement, compose
+    from shapeforge.types import ExecutionContext
+
+    def _context(
+        session_id: str,
+        *,
+        envelope: list[float],
+        explicit_dims: list[dict[str, object]] | None = None,
+        axis_relations: list[dict[str, object]] | None = None,
+        head_size: list[float] | None = None,
+        handle_size: list[float] | None = None,
+    ) -> ExecutionContext:
+        ctx = ExecutionContext(session_id=session_id, user_prompt="hammer", branch=PipelineBranch.ASSEMBLY)
+        ctx.metadata["assembly_planning"] = {"validation_errors": []}
+        ctx.artifacts[_id(session_id, "intent")] = {
+            "object": "hammer",
+            "requirements": explicit_dims or [],
+            "forbidden": [],
+            "conflicts": [],
+        }
+        ctx.artifacts[_id(session_id, "inventory")] = {
+            "designs": [
+                {"id": "head_body", "role": "solid upper body", "count": 1, "group": ""},
+                {"id": "vertical_handle", "role": "long vertical grip", "count": 1, "group": ""},
+            ],
+            "instances": [
+                {"id": "head_body", "part": "head_body"},
+                {"id": "vertical_handle", "part": "vertical_handle"},
+            ],
+            "groups": [{"id": "", "parent": "", "role": ""}],
+        }
+        ctx.artifacts[_id(session_id, "envelope")] = {"size_m": envelope}
+        ctx.artifacts[_id(session_id, "dimensions", "head_body")] = {"size_m": head_size or [0.06, 0.24, 0.16]}
+        ctx.artifacts[_id(session_id, "dimensions", "vertical_handle")] = {
+            "size_m": handle_size or [0.0225, 0.09, 0.48],
+        }
+        ctx.artifacts[_id(session_id, "connections")] = {
+            "root": "head_body",
+            "links": [{"a": "head_body", "b": "vertical_handle"}],
+            "axis_relations": axis_relations or [],
+        }
+        ctx.artifacts[_id(session_id, "contact", "link_0")] = {
+            "a": {"normal": "-z", "uv": [0.5, 0.5]},
+            "b": {"normal": "+z", "uv": [0.5, 0.5]},
+        }
+        ctx.artifacts[_id(session_id, "relations", "link_0")] = {"relations": []}
+        return ctx
+
+    # 1) Unstated envelope (run-gek4txha case): [0.15, 0.30, 0.80] tightens to actual [0.06, 0.24, 0.64] -> 0 warnings.
+    unstated = _context("s_unstated", envelope=[0.15, 0.30, 0.80])
+    compiled = compile_plan(unstated)["assembly_plan"]
+    assert compiled["size_m"] == pytest.approx([0.06, 0.24, 0.64])
+    assert unstated.metadata["assembly_planning"]["reconciled_envelope"] == {
+        "initial_m": [0.15, 0.3, 0.8],
+        "reconciled_m": [0.06, 0.24, 0.64],
+    }
+    plan_obj = AssemblyPlan.model_validate(compiled)
+    box_faces = [
+        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+        [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+        [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+    ]
+    geoms = {
+        p.id: {
+            "vertices_m": [
+                [0, 0, 0], [p.size_m[0], 0, 0], [p.size_m[0], p.size_m[1], 0], [0, p.size_m[1], 0],
+                [0, 0, p.size_m[2]], [p.size_m[0], 0, p.size_m[2]],
+                [p.size_m[0], p.size_m[1], p.size_m[2]], [0, p.size_m[1], p.size_m[2]],
+            ],
+            "faces": box_faces,
+        }
+        for p in plan_obj.parts
+    }
+    comp = compose(plan_obj, (JointPlacement("vertical_handle", 0.0),), geoms)
+    assert comp.warnings == ()
+
+    # 2) Explicit overall object dimensions: must NOT shrink plan.size_m away from user target.
+    explicit = _context(
+        "s_explicit",
+        envelope=[0.15, 0.30, 0.80],
+        explicit_dims=[{"id": "r1", "target": "hammer", "source": "explicit", "dimensions": "0.15x0.30x0.80m"}],
+    )
+    compiled_explicit = compile_plan(explicit)["assembly_plan"]
+    assert compiled_explicit["size_m"] == pytest.approx([0.15, 0.30, 0.80])
+    assert "reconciled_envelope" not in explicit.metadata["assembly_planning"]
+
+    # 3) Overflow on Z (0.64 > 0.40): must NEVER expand Z upward, so Blockout still detects overflow.
+    overflow = _context("s_overflow", envelope=[0.15, 0.30, 0.40])
+    compiled_overflow = compile_plan(overflow)["assembly_plan"]
+    assert compiled_overflow["size_m"] == pytest.approx([0.06, 0.24, 0.40])
+
+    # 4) Perpendicular axis_relation requiring 90° roll: uses suggested roll bounds instead of shrinking to zero-roll.
+    rotated = _context(
+        "s_rotated",
+        envelope=[0.30, 0.30, 0.20],
+        head_size=[0.24, 0.06, 0.08],
+        handle_size=[0.20, 0.04, 0.08],
+        axis_relations=[{
+            "first": "head_body", "second": "vertical_handle",
+            "relation": "perpendicular", "first_contact": "side", "second_contact": "side",
+        }],
+    )
+    compiled_rot = compile_plan(rotated)["assembly_plan"]
+    # At ±90° roll, handle's 0.20m X axis turns onto Y -> assembled bounds [0.24, 0.20, 0.16], not [0.24, 0.06, 0.16].
+    assert compiled_rot["size_m"] == pytest.approx([0.24, 0.20, 0.16])

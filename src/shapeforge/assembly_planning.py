@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -15,6 +16,7 @@ from .assembly import (
     MAX_JOINTS,
     MAX_PARTS,
     AssemblyDraft,
+    AssemblyPlan,
     Identifier,
     Name,
     Purpose,
@@ -31,15 +33,17 @@ from .assembly_agent import (
     _describe_validation,
     _locked_axis_conflict,
     _resolve_inferred_contacts,
+    _roll_choices,
 )
 from .assembly_blockout import relation_checks
 from .assembly_measurements import MeasuredAssemblyClient
 from .assembly_passes import MAX_NODES, Executor, Pass, StepKey, digest_inputs, validate_steps
 from .assembly_repair import repair_packet, scoped_plan_signature, unrelated_plan_signature
 from .assembly_schema import with_refusal
-from .composition import joint_roll_frames
+from .composition import joint_roll_frames, posed_bounds, suggest_joint_rolls
 from .generative import GenerativeError
 from .geometry_recipe import REGISTRY
+from .part_materials import has_natural_surface_pattern
 from .quality_profile import active_profile
 from .types import ExecutionContext, ExecutionPlan, PipelineStep, StepStatus
 
@@ -367,13 +371,17 @@ class _Relation(_Reply):
         return self
 
 
+_COPY_LAYOUTS = ("corners", "row_u", "row_v", "grid")
+
+
 class _Relations(_Reply):
-    relations: list[_Relation] = Field(min_length=1, max_length=8)
+    relations: list[_Relation] = Field(default_factory=list, max_length=8)
 
 
 class _Contact(_Reply):
     a: _Face
     b: _Face
+    layout: Literal["corners", "row_u", "row_v", "grid"] | None = None
 
 
 class _Interface(_Reply):
@@ -519,6 +527,8 @@ class _Decision:
     question: str
     reply: type[BaseModel]
     max_bytes: int
+    thinking: bool = True
+    allow_refusal: bool = True
 
 
 _DECISIONS = {
@@ -590,21 +600,24 @@ _DECISIONS = {
         'hidden hardware, fasteners, tracks, stops, hinges, or extra connectors).\n'
         '- A solid single-piece object is one part. Never use generic placeholder text.', _Children, 8192),
     "envelope": _Decision(
-        'Estimate the overall bounding box of this object in metres in its natural upright '
+        'Estimate the tight overall bounding box of this object in metres in its natural upright '
         'orientation (X = width left-right, Y = depth front-back with -Y front and +Y back, '
         'Z = height with +Z up). Return JSON {"size_m":[width_x,depth_y,height_z]}.\n'
         'Rules:\n'
         '- Satisfy any explicit dimensions in input.\n'
         '- When no dimensions are supplied, estimate realistic typical real-world dimensions in '
-        'metres for the described object and construction.\n'
+        'metres matching true everyday scale (e.g. hand-held tools/utensils ~0.10-0.40 m long and '
+        '~0.03-0.15 m thick/wide; chairs/stools/tables ~0.45-1.50 m) — never inflate small '
+        'hand-held items to furniture scale.\n'
+        '- Estimate the TIGHT bounding box of the assembled parts with no empty padding around them.\n'
         '- Use refusal ONLY when explicit dimensions are physically impossible or contradictory, '
         'never because dimensions were omitted.',
-        _Size, 256,
+        _Size, 256, thinking=False,
     ),
     "dimensions": _Decision(
         'Give the bounding-box dimensions of ONE copy of this design in metres in its assembled '
         'orientation (X = width, Y = depth, Z = height, +Z up). Return {"size_m":[x,y,z]} '
-        'consistent with envelope_m and any explicit dimensions.', _Size, 256),
+        'consistent with envelope_m and any explicit dimensions.', _Size, 256, thinking=False),
     "interface": _Decision(
         'Declare which local face(s) of THIS design physically meet its neighbouring designs. '
         'Return JSON with key interfaces: list of {node, kind, normal, freedom, area_m2}.\n'
@@ -624,22 +637,31 @@ _DECISIONS = {
         'lower each offending area_m2 strictly below Y (e.g. 0.5 * Y); NEVER repeat rejected values.\n'
         '- If "repair" reports "no interface with <node> was decided", you MUST include an entry '
         'for that exact <node> with a valid outward normal and area_m2 <= face_areas_m2[normal].\n'
+        '- If "repair" includes "preserve_normals", keep every listed unaffected neighbour on its exact '
+        'listed normal(s) unchanged; adjust only the failing neighbour(s).\n'
         '- Include an entry for every neighbour in neighbours that touches or may touch this '
         'design (when unsure, include it rather than omitting it). Do not move neighbours or change design size.',
         _Interfaces, 4096),
     "shape_class": _Decision(
         'Classify the geometric form of this design from its role, extents, contacts, and shape '
         'features. Return JSON {"kind":"...","reason":"brief form justification"}.\n'
-        'Choose kind: "rigid" (flat slabs, boards, blocks, rectangular heads/frames), '
-        '"revolved" (cylindrical or turned rods, sticks, handles, round legs), '
-        '"curved" (swept or bent bars/rails), "soft_volume" (cushions/upholstery), '
-        '"flexible_surface" (drapes/sheets), or "organic" (sculpted irregular form).', _ShapeClass, 1024),
+        'Choose kind:\n'
+        '- "revolved": cylindrical, round, or turned parts (handles, grips, shafts, rods, sticks, '
+        'dowels, round legs/posts, bottles, cups) — prefer "revolved" for slender shafts/handles '
+        'unless explicitly described as a flat board, plank, or square beam;\n'
+        '- "rigid": flat slabs, boards, panels, blocks, boxes, rectangular heads, frames, or square beams;\n'
+        '- "curved": swept or bent bars/rails/hooks;\n'
+        '- "soft_volume": cushions/upholstery;\n'
+        '- "flexible_surface": drapes/sheets;\n'
+        '- "organic": sculpted irregular form.',
+        _ShapeClass, 1024, thinking=False, allow_refusal=False),
     "shape_method": _Decision(
         'Pick one build method from available matching shape_class. Return JSON '
         '{"method":"...","reason":"brief justification"}.\n'
         'Typical mapping: rigid -> extrude (or loft); revolved -> revolve; curved -> sweep or bend; '
         'soft_volume/organic -> loft or sculpt; flexible_surface -> mesh or loft. '
-        'Choose only from available; do not give numeric parameters.', _ShapeMethod, 1024),
+        'Choose only from available; do not give numeric parameters.',
+        _ShapeMethod, 1024, thinking=False, allow_refusal=False),
     "proportions": _Decision(
         'Size each non-fixed direct child as a fraction of its parent group.size_m = [X_width, '
         'Y_depth, Z_height] (+Z up). Return JSON with key proportions: list of '
@@ -648,15 +670,18 @@ _DECISIONS = {
         '- EVERY number in share MUST be strictly POSITIVE (> 0.01 and <= 1.0; NEVER negative, '
         'NEVER 0, NEVER > 1).\n'
         '- The resulting size of ONE single copy is [sx*X, sy*Y, sz*Z] in metres.\n'
-        '- Match each part\'s physical orientation:\n'
-        '  * Tall slender vertical parts (handle, pole, leg, thin stick): large positive height sz '
-        '(below 1.0 when stacked with another tier), small positive cross-section sx and sy '
-        '(around 0.20 to 0.35 for a single handle/post; 0.05 to 0.12 for thin legs/sticks).\n'
-        '  * Wide flat horizontal parts (seat, tabletop, striking head, base plate): large sx and '
-        'sy (around 0.70 to 1.0), small positive height sz (around 0.06 to 0.20).\n'
-        '  * Vertically stacked tiers along Z each take their own positive share of total height '
+        '- Match each part\'s physical orientation and tight envelope fit:\n'
+        '  * Tall slender vertical parts (handle, grip, pole, leg, thin stick, dowel): large positive '
+        'height sz (below 1.0 when stacked with another tier) and compact cross-section sx, sy.\n'
+        '    For round/cylindrical shafts (handles, grips, round legs, rods, sticks), make the resulting '
+        'PHYSICAL metres equal (sx * X == sy * Y), NOT equal fractions when X != Y '
+        '(e.g. if group X=0.04 and Y=0.12, a ~0.024 m round handle needs sx=0.60, sy=0.20 so both equal 0.024 m).\n'
+        '  * Wide horizontal parts (seat, tabletop, base plate, tool/striking head): the widest child '
+        'along X and Y should reach 1.0 (or 0.90-1.0) on its spanning axes so the assembled object fills '
+        'group.size_m, with compact positive height sz (around 0.06 to 0.20).\n'
+        '  * Vertically stacked tiers along Z each take a positive share summing to ~1.0 '
         '(e.g. 0.85 and 0.15 for 2 tiers; 0.45, 0.06, and 0.49 for 3 tiers). Never give one tier '
-        '1.0 and make another tier 0 or negative.\n'
+        '1.0 and make another tier 0 or negative, and do not leave large unused Z slack.\n'
         '  * Parts stacked above/below each other do NOT split X or Y; parts side-by-side along X '
         'or Y split that axis.\n'
         '  * For a repeated part (count > 1), give the share of ONE single copy, NEVER all copies combined.\n'
@@ -689,10 +714,15 @@ _DECISIONS = {
         '- supported_by(a, b) means a rests on b (a is ABOVE b along +Z and touches it) and '
         'requires "overlap" in (0, 1] (minimum fraction of a\'s footprint resting on b). '
         'Never invert a and b: the upper supported piece is a, the lower supporting piece is b. '
+        'Never emit contradictory vertical claims (e.g. supported_by(X, Y) and above(Y, X)). '
         'Because overlap is a MINIMUM threshold, keep it conservative: use a small value like '
         '0.02 whenever b is narrower than a (such as one leg under a seat or a slender handle '
         'under a wider head), and at most 0.25 when a sits on a wider b. Omit gap_m (or use 0) '
         'when pieces touch directly.\n'
+        '- Check contact normals when provided: if piece X meets piece Y on X\'s "-z" bottom and '
+        'Y\'s "+z" top, X is above Y; if the joint attaches to a side face (+-x or +-y) rather '
+        'than top/bottom (+z/-z) and construction does not state vertical stacking, do NOT claim '
+        'supported_by or aligned_with (return {"relations":[]}).\n'
         '- above(a, b): all of a is higher than all of b along +Z.\n'
         '- behind(a, b): all of a lies strictly past b\'s +Y back face with zero Y overlap '
         '(do NOT use behind when a sits on top of b\'s rear edge).\n'
@@ -700,38 +730,46 @@ _DECISIONS = {
         '- aligned_with(a, b): centers of a and b lie on one shared line (do NOT use for corner '
         'or off-center attachments). parallel: collinear long axes. perpendicular: 90-degree axes. '
         'mirrored_about: requires "plane" such as "+x".\n'
+        '- When "copies" is present, answer for the representative pair in joint; the engine applies '
+        'the same relation to every copy.\n'
         '- If "repair" reports an overlap or relation failure, lower overlap below the measured '
         'fraction or remove the failing relation; NEVER repeat the rejected values.\n'
         '- Include gap_m only when a real non-zero gap exists. Return only relations guaranteed by '
-        'construction and geometry, or {"relations":[]} when unsure.', _Relations, 2048),
+        'construction and geometry, or {"relations":[]} when unsure.',
+        _Relations, 2048, thinking=False, allow_refusal=False),
     "contact": _Decision(
         'Specify exact contact faces and UV points where pieces a and b meet. Return JSON '
-        '{"a":{"normal":"...","uv":[u,v]},"b":{"normal":"...","uv":[u,v]}}.\n'
+        '{"a":{"normal":"...","uv":[u,v]},"b":{"normal":"...","uv":[u,v]}} '
+        '(plus "layout" when "copies" lists multiple identical copies).\n'
         'Rules:\n'
         '- Local axes: +Z up (top), -Z down (bottom), -Y front, +Y back, +X right, -X left.\n'
         '- When allowed_normals is given for a or b, choose normal STRICTLY from that side\'s '
         'allowed_normals; never pick another face.\n'
-        '- Mated outward faces point toward each other (e.g. lower piece "+z" top meets upper '
-        'piece "-z" bottom; upper piece "-z" bottom meets lower piece "+z" top).\n'
+        '- Mated outward faces point toward each other: if piece a sits above piece b, a uses "-z" '
+        '(bottom) and b uses "+z" (top); if a sits below b, a uses "+z" (top) and b uses "-z" (bottom). '
+        'Never give both stacked pieces the same Z sign.\n'
         '- uv = [u, v] MUST satisfy 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0 (NEVER negative, NEVER > 1; '
         '0.5 = center): [y, z] for +-x, [x, z] for +-y, [x, y] for +-z (on +-z, u=0..1 is left-to-right X, '
         'v=0 is front -Y, v=1 is back +Y).\n'
-        '- Copy spacing:\n'
-        '  * If b.count > 1 and a.count == 1: set b.uv = [0.5, 0.5] and offset a.uv by b.copy '
-        'inside [0.10, 0.90] (e.g. 4 corners: copy 1=[0.15,0.15], 2=[0.85,0.15], 3=[0.15,0.85], '
-        '4=[0.85,0.85]; row of N: evenly spaced u from 0.10 to 0.90 at one edge v like 0.88).\n'
-        '  * If a.count > 1 and b.count == 1: set a.uv = [0.5, 0.5] and offset b.uv by a.copy '
-        'the same way.\n'
+        '- Placement & copy spacing:\n'
+        '  * For a single link (no "copies"), use [0.5, 0.5] on BOTH faces whenever the attachment '
+        'is centered (such as a handle, shaft, post, or pedestal meeting a head, body, or top); '
+        'shift u or v away from 0.5 ONLY when the design explicitly mounts near an edge or corner.\n'
+        '  * When "copies" is present, set copy_end\'s uv to [0.5, 0.5], set the host\'s uv to the '
+        'group anchor ([0.5, 0.5] when centered or spread across corners; near the +Y back edge with '
+        'v close to 1 when a backrest row sits along the rear edge), and pick "layout": "corners" '
+        '(4 corners such as 4 legs), "row_u" (row left-to-right along u such as backrest sticks), '
+        '"row_v" (row/stack along v such as stacked drawers), or "grid".\n'
         '- If "repair" reports a uv bound error, replace out-of-range coordinates with valid values '
         'in [0.0, 1.0]; NEVER repeat rejected values.',
-        _Contact, 512),
+        _Contact, 512, thinking=False, allow_refusal=False),
     "binding": _Decision(
         'Which designs does this one explicit requirement apply to? Return JSON {"designs":[...]} '
         'using exact design ids from input.\n'
         '- If requirement.target names the whole object, include all designs forming that object.\n'
         '- If requirement.target names a specific part or sub-part, include ONLY the matching '
         'design id(s); never transfer a color, material, or shape to unrelated parts.\n'
-        '- Return {"designs":[]} if no design matches.', _Binding, 1024),
+        '- Return {"designs":[]} if no design matches.', _Binding, 1024, thinking=False),
     "check_intent": _Decision(
         'Compare prompt with intent. Return JSON with finding (1-2 concise factual sentences), '
         'passed (boolean), violated (list of violated requirement ids or "object", [] when passed), '
@@ -778,7 +816,7 @@ _DECISIONS = {
         'carving); never add unrequested decoration.\n'
         '- If relief is empty or the requested item is already a separate component in the '
         'assembly, return {"detail":[]} instead of inventing features or refusing.',
-        _Details, 4096),
+        _Details, 4096, thinking=False),
     # FIX-13: the way of building a need is its own decision, so a method the mesh
     # cannot execute is corrected here instead of rewriting what was requested.
     "detail_method": _Decision(
@@ -787,10 +825,10 @@ _DECISIONS = {
         'Kinds: groove (cut channel), ribs (parallel raised bands), bevel (round rim/perimeter), '
         'pad (raised island inside an existing recess in depends_on), micro (surface map relief), '
         'color (tint only). Prefer micro/color for fine texture or shade rather than cutting the mesh.',
-        _DetailMethods, 4096),
+        _DetailMethods, 4096, thinking=False),
     "soft": _Decision(
         'Choose cloth simulation settings for this fabric in metres: kind, sim_edge_m, '
-        'render_edge_m, and applicable cloth settings.', SoftIntent, 2048),
+        'render_edge_m, and applicable cloth settings.', SoftIntent, 2048, thinking=False),
 }
 
 
@@ -1151,6 +1189,179 @@ def _critic_schema(node: str, request: dict[str, Any]) -> dict[str, Any]:
     return with_refusal({"anyOf": [passing, failing]})
 
 
+@dataclass(frozen=True)
+class _LinkGroup:
+    scope_id: str
+    indices: tuple[int, ...]
+    host_end: Literal["a", "b"] | None
+    copy_end: Literal["a", "b"] | None
+
+
+def _is_anonymous_copy(instance_id: str, design_id: str) -> bool:
+    prefix = f"{design_id}_"
+    return instance_id.startswith(prefix) and instance_id[len(prefix):].isdigit()
+
+
+def _link_groups(links: Sequence[Mapping[str, str]], inventory: Mapping[str, Any]) -> list[_LinkGroup]:
+    """Group repeated anonymous-copy links sharing the same host instance and copy design."""
+    inst_to_part = {item["id"]: item["part"] for item in inventory["instances"]}
+    buckets: dict[tuple[Any, ...], list[int]] = {}
+    meta: dict[tuple[Any, ...], tuple[Literal["a", "b"] | None, Literal["a", "b"] | None]] = {}
+    order: list[tuple[Any, ...]] = []
+    for index, link in enumerate(links):
+        a, b = link["a"], link["b"]
+        pa, pb = inst_to_part[a], inst_to_part[b]
+        a_anon = _is_anonymous_copy(a, pa)
+        b_anon = _is_anonymous_copy(b, pb)
+        if b_anon and not a_anon:
+            key: tuple[Any, ...] = ("a_host", a, pb)
+            ends: tuple[Literal["a", "b"] | None, Literal["a", "b"] | None] = ("a", "b")
+        elif a_anon and not b_anon:
+            key = ("b_host", b, pa)
+            ends = ("b", "a")
+        else:
+            key = ("single", index)
+            ends = (None, None)
+        if key not in buckets:
+            buckets[key] = []
+            meta[key] = ends
+            order.append(key)
+        buckets[key].append(index)
+    groups: list[_LinkGroup] = []
+    for key in order:
+        indices = tuple(buckets[key])
+        host_end, copy_end = meta[key] if len(indices) > 1 else (None, None)
+        groups.append(_LinkGroup(
+            scope_id=f"link_{indices[0]}",
+            indices=indices,
+            host_end=host_end,
+            copy_end=copy_end,
+        ))
+    return groups
+
+
+def _face_axes(normal: str) -> tuple[int, int]:
+    dropped = "xyz".index(normal[1])
+    axes = [i for i in range(3) if i != dropped]
+    return axes[0], axes[1]
+
+
+def _linspace(lo: float, hi: float, count: int) -> list[float]:
+    if count <= 1:
+        return [round((lo + hi) / 2.0, 4)]
+    step = (hi - lo) / (count - 1)
+    return [round(lo + i * step, 4) for i in range(count)]
+
+
+def _auto_copy_layout(
+    base_uv: tuple[float, float],
+    count: int,
+    host_normal: str,
+    face_u: float,
+    face_v: float,
+    copy_u: float,
+    copy_v: float,
+) -> str:
+    u0, v0 = base_uv
+    if (v0 < 0.25 or v0 > 0.75) and 0.25 <= u0 <= 0.75:
+        return "row_u"
+    if (u0 < 0.25 or u0 > 0.75) and 0.25 <= v0 <= 0.75:
+        return "row_v"
+    if (
+        count == 4
+        and host_normal[1] == "z"
+        and min(face_u, face_v) / max(face_u, face_v, 1e-6) >= 0.35
+        and 2.0 * copy_u <= face_u * 1.25
+        and 2.0 * copy_v <= face_v * 1.25
+    ):
+        return "corners"
+    fit_u = face_u / max(copy_u, 1e-6)
+    fit_v = face_v / max(copy_v, 1e-6)
+    if fit_v > fit_u * 1.2:
+        return "row_v"
+    return "row_u"
+
+
+def _distribute_copy_uvs(
+    base_uv: tuple[float, float],
+    count: int,
+    host_size: Sequence[float],
+    host_normal: str,
+    copy_size: Sequence[float],
+    copy_normal: str,
+    layout: str | None = None,
+) -> list[tuple[float, float]]:
+    """Deterministically spread `count` identical copies across the host contact face."""
+    if count <= 1:
+        return [(round(float(base_uv[0]), 4), round(float(base_uv[1]), 4))]
+    hu_idx, hv_idx = _face_axes(host_normal)
+    cu_idx, cv_idx = _face_axes(copy_normal)
+    face_u = max(float(host_size[hu_idx]), 1e-6)
+    face_v = max(float(host_size[hv_idx]), 1e-6)
+    copy_u = max(float(copy_size[cu_idx]), 1e-6)
+    copy_v = max(float(copy_size[cv_idx]), 1e-6)
+
+    margin_u = min(0.25, max(0.08, 0.5 * copy_u / face_u))
+    margin_v = min(0.25, max(0.08, 0.5 * copy_v / face_v))
+    lo_u, hi_u = margin_u, 1.0 - margin_u
+    lo_v, hi_v = margin_v, 1.0 - margin_v
+
+    chosen = layout or _auto_copy_layout(base_uv, count, host_normal, face_u, face_v, copy_u, copy_v)
+    u0 = round(min(1.0, max(0.0, float(base_uv[0]))), 4)
+    v0 = round(min(1.0, max(0.0, float(base_uv[1]))), 4)
+
+    if chosen == "corners":
+        if count == 4:
+            return [
+                (round(lo_u, 4), round(lo_v, 4)),
+                (round(hi_u, 4), round(lo_v, 4)),
+                (round(lo_u, 4), round(hi_v, 4)),
+                (round(hi_u, 4), round(hi_v, 4)),
+            ]
+        if count == 2:
+            chosen = "row_u" if face_u >= face_v else "row_v"
+        else:
+            chosen = "grid"
+
+    if chosen == "row_u":
+        return [(u, v0) for u in _linspace(lo_u, hi_u, count)]
+    if chosen == "row_v":
+        return [(u0, v) for v in _linspace(lo_v, hi_v, count)]
+
+    cols = max(1, min(count, round(math.sqrt(count * face_u / face_v))))
+    rows = math.ceil(count / cols)
+    us = _linspace(lo_u, hi_u, cols)
+    vs = _linspace(lo_v, hi_v, rows)
+    return [(u, v) for v in vs for u in us][:count]
+
+
+def _step_link_pairs(
+    params: Mapping[str, Any], request: Mapping[str, Any], context: ExecutionContext,
+) -> tuple[list[frozenset[str]], set[str]]:
+    """Return every unordered instance pair and instance set covered by a contact/relations step."""
+    connections = context.artifacts.get(_id(context.session_id, "connections"))
+    raw_indices = params.get("indices")
+    if isinstance(connections, dict) and isinstance(connections.get("links"), list):
+        links = connections["links"]
+        if isinstance(raw_indices, (list, tuple)) and raw_indices:
+            indices = [int(i) for i in raw_indices if 0 <= int(i) < len(links)]
+        elif "index" in params and 0 <= int(params["index"]) < len(links):
+            indices = [int(params["index"])]
+        else:
+            indices = []
+        if indices:
+            pairs = [frozenset((links[i]["a"], links[i]["b"])) for i in indices]
+            return pairs, {inst for pair in pairs for inst in pair}
+    if "a" in request and "b" in request and isinstance(request["a"], dict) and isinstance(request["b"], dict):
+        pair = frozenset((request["a"]["instance"], request["b"]["instance"]))
+        return [pair], set(pair)
+    joint = request.get("joint")
+    if isinstance(joint, list) and len(joint) >= 2:
+        pair = frozenset(piece["instance"] for piece in joint[:2] if isinstance(piece, dict))
+        return [pair], set(pair)
+    return [], set()
+
+
 def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
     """The only projection into each request. No transcript or revision IDs."""
     node, scope = params["node"], params["scope_id"]
@@ -1221,12 +1432,14 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
             {"id": item["id"], "role": designs[item["part"]]["role"]} for item in inventory["instances"]
         ]}
     if node == "contact":
-        link = get("connections")["links"][params["index"]]
+        links = get("connections")["links"]
+        indices = tuple(params.get("indices") or (params["index"],))
+        link = links[indices[0]]
         parts = {
             end: next(i["part"] for i in inventory["instances"] if i["id"] == instance)
             for end, instance in link.items()
         }
-        endpoints = {}
+        endpoints: dict[str, Any] = {}
         for end, instance in link.items():
             part = parts[end]
             other_part = parts["b" if end == "a" else "a"]
@@ -1248,15 +1461,30 @@ def _input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
                         item["normal"] for item in allowed if item["node"] == other_part
                     })
             endpoints[end] = entry
+        if len(indices) > 1 and params.get("copy_end") in ("a", "b"):
+            copy_end = params["copy_end"]
+            endpoints["copies"] = [links[i][copy_end] for i in indices]
+            endpoints["copy_end"] = copy_end
         return endpoints
     if node == "relations":
-        link = get("connections")["links"][params["index"]]
+        links = get("connections")["links"]
+        indices = tuple(params.get("indices") or (params["index"],))
+        link = links[indices[0]]
         pieces = []
         for index, instance in enumerate(link.values()):
             part = next(i["part"] for i in inventory["instances"] if i["id"] == instance)
             pieces.append({"instance": instance, "role": designs[part]["role"], "side": ("parent", "child")[index],
                            **get("dimensions", part)})
-        return {"construction": get("construction")["construction"], "joint": pieces}
+        result: dict[str, Any] = {"construction": get("construction")["construction"], "joint": pieces}
+        if len(indices) > 1 and params.get("copy_end") in ("a", "b"):
+            copy_end = params["copy_end"]
+            result["copies"] = [links[i][copy_end] for i in indices]
+        if contact := context.artifacts.get(_id(context.session_id, "contact", scope)):
+            result["contact"] = {
+                "a": {"instance": link["a"], **contact["a"]},
+                "b": {"instance": link["b"], **contact["b"]},
+            }
+        return result
     facts = _facts(context, scope)
     if node == "interface":
         # A design's own axes and purpose only: no neighbour pose, no world frame,
@@ -1369,18 +1597,49 @@ def _validate(node: str, value: dict[str, Any], request: dict[str, Any]) -> None
             raise ValueError("; ".join(too_large))
         if len(value["interfaces"]) > len(known):
             raise ValueError("more interfaces than neighbours")
-        expected = (request.get("repair") or {}).get("expected")
+        repair_info = request.get("repair") or {}
+        expected = repair_info.get("expected")
         if isinstance(expected, dict) and isinstance(needed := expected.get("neighbour"), str) and needed in known:
             if not any(item["node"] == needed for item in value["interfaces"]):
                 raise ValueError(f"repair requires an interface entry for neighbour {needed!r}")
+        preserve = repair_info.get("preserve_normals")
+        if isinstance(preserve, dict):
+            by_neighbour: dict[str, set[str]] = {}
+            for item in value["interfaces"]:
+                by_neighbour.setdefault(item["node"], set()).add(item["normal"])
+            for nbr, expected_normals in preserve.items():
+                if nbr in known and by_neighbour.get(nbr, set()) != set(expected_normals):
+                    raise ValueError(
+                        f"repair must keep unaffected neighbour {nbr!r} on normal(s) "
+                        f"{', '.join(expected_normals)} unchanged"
+                    )
         return
     if node == "relations":
         known = {piece["instance"] for piece in request["joint"]}
+        contact = request.get("contact") if isinstance(request.get("contact"), dict) else None
+        a_contact = contact.get("a") if isinstance(contact, dict) else None
+        a_normal = a_contact.get("normal") if isinstance(a_contact, dict) else None
+        a_instance = a_contact.get("instance", "a") if isinstance(a_contact, dict) else "a"
+        vertical_pairs: set[tuple[str, str]] = set()
         for relation in value["relations"]:
             if {relation["a"], relation["b"]} - known:
                 raise ValueError(f"relation names instances outside this joint: {relation['a']}, {relation['b']}")
+            if relation["kind"] == "supported_by" and isinstance(a_normal, str) and a_normal[1:] in ("x", "y"):
+                raise ValueError(
+                    f"supported_by({relation['a']}, {relation['b']}) cannot hold on lateral contact face "
+                    f"{a_normal} of {a_instance}; omit supported_by and return "
+                    '{"relations": []} for side-face attachments'
+                )
+            if relation["kind"] in ("supported_by", "above"):
+                vertical_pairs.add((relation["a"], relation["b"]))
         if len({(r["kind"], r["a"], r["b"]) for r in value["relations"]}) != len(value["relations"]):
             raise ValueError("relation list repeats the same directed claim")
+        for upper, lower in vertical_pairs:
+            if (lower, upper) in vertical_pairs:
+                raise ValueError(
+                    f"contradictory vertical relations: {upper} and {lower} "
+                    "cannot both be above or supported by each other"
+                )
         return
     if node in ("check_intent", "check_construction", "check_children"):
         known = _known_critic_ids(node, request)
@@ -1477,19 +1736,33 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
     elif source == "contact":
         if node != "contact":
             return None
-        if scope != conflict.get("scope_id") and not any(request[end]["instance"] in affected for end in ("a", "b")):
+        _, step_instances = _step_link_pairs(params, request, context)
+        if scope != conflict.get("scope_id") and not (step_instances & affected):
             return None
     elif source == "relations":
+        failed_pairs = {
+            frozenset(pair) for pair in (conflict.get("pairs") or ())
+            if isinstance(pair, (list, tuple)) and len(pair) == 2
+        }
+        measured_items = conflict.get("measured") if isinstance(conflict.get("measured"), list) else []
+        overlap_only = bool(measured_items) and all(
+            isinstance(item, dict) and "below the required" in str(item.get("detail", ""))
+            for item in measured_items
+        )
         if node == "interface":
-            if scope not in designs:
+            if overlap_only or scope not in designs:
                 return None
-        elif node == "relations":
-            joint_instances = {piece["instance"] for piece in request.get("joint", ())}
-            if scope != conflict.get("scope_id") and not (joint_instances & affected):
-                return None
-        elif node == "contact":
-            if not any(request[end]["instance"] in affected for end in ("a", "b")):
-                return None
+        elif node in ("relations", "contact"):
+            step_pairs, step_instances = _step_link_pairs(params, request, context)
+            if scope != conflict.get("scope_id"):
+                if failed_pairs:
+                    if not any(pair in failed_pairs for pair in step_pairs):
+                        return None
+                elif len(affected) >= 2:
+                    if not any(pair <= affected for pair in step_pairs):
+                        return None
+                elif not (step_instances & affected):
+                    return None
         else:
             return None
     elif node == "dimensions":
@@ -1499,7 +1772,8 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
         if source != "visual_review" or scope not in designs:
             return None
     elif node == "contact":
-        if not any(request[end]["instance"] in affected for end in ("a", "b")):
+        _, step_instances = _step_link_pairs(params, request, context)
+        if not (step_instances & affected):
             return None
     elif not (node == "connections" and source == "axes"):
         return None
@@ -1520,7 +1794,7 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
         conflict["measured"] if "measured" in conflict
         else ({k: conflict[k] for k in ("bounds_m", "zero_roll_size_m", "observed_layout") if k in conflict} or None)
     )
-    return repair_packet(
+    packet = repair_packet(
         scope_id=scope,
         condition=conflict["diagnostic"],
         expected=expected,
@@ -1530,6 +1804,28 @@ def _repair(params: dict[str, Any], request: dict[str, Any], context: ExecutionC
         previous=previous,
         conflict=conflict_summary,
     )
+    if node == "interface" and source == "relations":
+        linked_neighbours: set[str] = set()
+        connections = context.artifacts.get(_id(context.session_id, "connections"))
+        inventory = context.artifacts.get(_id(context.session_id, "inventory"))
+        if isinstance(connections, dict) and isinstance(inventory, dict):
+            inst_map = {item["id"]: item["part"] for item in inventory.get("instances", ())}
+            for link in connections.get("links", ()):
+                pa, pb = inst_map.get(link.get("a")), inst_map.get(link.get("b"))
+                if pa == scope and isinstance(pb, str) and pb != scope:
+                    linked_neighbours.add(pb)
+                elif pb == scope and isinstance(pa, str) and pa != scope:
+                    linked_neighbours.add(pa)
+        preserve_normals: dict[str, list[str]] = {}
+        for item in previous.get("interfaces", ()):
+            nbr = item.get("node")
+            if isinstance(nbr, str) and nbr not in designs and (not linked_neighbours or nbr in linked_neighbours):
+                preserve_normals.setdefault(nbr, [])
+                if item["normal"] not in preserve_normals[nbr]:
+                    preserve_normals[nbr].append(item["normal"])
+        if preserve_normals:
+            packet["preserve_normals"] = {k: sorted(v) for k, v in sorted(preserve_normals.items())}
+    return packet
 
 
 _SIGNED_AXES = ("+x", "-x", "+y", "-y", "+z", "-z")
@@ -1595,19 +1891,19 @@ def _relations_schema(request: dict[str, Any]) -> dict[str, Any]:
         "required": ["kind", "a", "b"],
         "additionalProperties": False,
     }
-    return with_refusal({
+    return {
         "type": "object",
         "properties": {
             "relations": {
                 "type": "array",
-                "minItems": 1,
+                "minItems": 0,
                 "maxItems": 8,
                 "items": {"anyOf": [supported_by, mirrored_about, ordered_with_gap, pure_spatial]},
             },
         },
         "required": ["relations"],
         "additionalProperties": False,
-    })
+    }
 
 
 def _proportions_schema(request: dict[str, Any]) -> dict[str, Any]:
@@ -1662,27 +1958,34 @@ def _decision_schema(node: str, request: dict[str, Any]) -> dict[str, Any]:
     if node == "proportions":
         return _proportions_schema(request)
     if node == "relations":
-        return _relations_schema(request)
-    if node != "contact" or not any(request.get(end, {}).get("allowed_normals") for end in ("a", "b")):
-        return with_refusal(spec.reply.model_json_schema())
-    base_face = _Face.model_json_schema()
-    properties: dict[str, Any] = {}
-    for end in ("a", "b"):
-        face_props: dict[str, Any] = dict(base_face["properties"])
-        if allowed := request[end].get("allowed_normals"):
-            face_props["normal"] = {"type": "string", "enum": list(allowed)}
-        properties[end] = {
+        schema = _relations_schema(request)
+        return with_refusal(schema) if spec.allow_refusal else schema
+    if node == "contact":
+        base_face = _Face.model_json_schema()
+        properties: dict[str, Any] = {}
+        for end in ("a", "b"):
+            face_props: dict[str, Any] = dict(base_face["properties"])
+            if allowed := request.get(end, {}).get("allowed_normals"):
+                face_props["normal"] = {"type": "string", "enum": list(allowed)}
+            properties[end] = {
+                "type": "object",
+                "properties": face_props,
+                "required": list(base_face["required"]),
+                "additionalProperties": False,
+            }
+        required = ["a", "b"]
+        if request.get("copies"):
+            properties["layout"] = {"type": "string", "enum": list(_COPY_LAYOUTS)}
+            required.append("layout")
+        contact_schema: dict[str, Any] = {
             "type": "object",
-            "properties": face_props,
-            "required": list(base_face["required"]),
+            "properties": properties,
+            "required": required,
             "additionalProperties": False,
         }
-    return with_refusal({
-        "type": "object",
-        "properties": properties,
-        "required": ["a", "b"],
-        "additionalProperties": False,
-    })
+        return with_refusal(contact_schema) if spec.allow_refusal else contact_schema
+    raw = spec.reply.model_json_schema()
+    return with_refusal(raw) if spec.allow_refusal else raw
 
 
 def decision_input(params: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
@@ -1769,14 +2072,19 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
             reused = cache["decisions"][step_id]
             return reused
     schema = _decision_schema(node, request)
-    question = f"A1 {node}: {spec.question} Return only JSON or {{\"refusal\":\"reason\"}}."
+    suffix = ' Return only JSON or {"refusal":"reason"}.' if spec.allow_refusal else " Return only JSON."
+    question = f"A1 {node}: {spec.question}{suffix}"
     for attempt in range(2):
         retry = bool(attempt or "repair" in request)
         seed_offset = attempt + (cache["round"] if cache and "repair" in request else 0)
+        # Keep fast-first nodes (thinking=False) fast on attempt == 0 even during
+        # repair rounds; escalate to thinking=True only on an in-node retry (attempt > 0).
+        thinking = True if (attempt > 0 and spec.thinking is False) else spec.thinking
         before = client.model_calls
         try:
             payload = await _ask(
-                client, f"A1 {node}", question, request, spec.max_bytes, schema=schema, seed_offset=seed_offset,
+                client, f"A1 {node}", question, request, spec.max_bytes,
+                schema=schema, seed_offset=seed_offset, thinking=thinking,
             )
         except _AssemblyRefusal as exc:
             # A refusal on envelope has no new input to supply on retry, so fail
@@ -1903,7 +2211,9 @@ async def _critic(client: MeasuredAssemblyClient, params: dict[str, Any], contex
     question = f"A1 {node}: {spec.question} Return only JSON or {{\"refusal\":\"reason\"}}."
     before = client.model_calls
     try:
-        payload = await _ask(client, f"A1 {node}", question, request, spec.max_bytes, schema=schema)
+        payload = await _ask(
+            client, f"A1 {node}", question, request, spec.max_bytes, schema=schema, thinking=spec.thinking,
+        )
     finally:
         calls = client.model_calls - before
         record["attempts"] += calls
@@ -1937,6 +2247,100 @@ def _join_details(needs: list[dict[str, Any]], methods: dict[str, Any] | None) -
     return joined
 
 
+def _harmonize_revolved_size(context: ExecutionContext, key: str, size_m: Sequence[float]) -> list[float]:
+    """Equalize the two transverse axes of an unstated revolved part so A2 revolve_axes stays usable.
+
+    Uses the geometric mean so end-cap face area (s[u] * s[v]) is preserved,
+    clamped inside the object envelope and above any declared side-interface area.
+    """
+    if _stated_size(context, key) is not None:
+        return [float(x) for x in size_m]
+    s = [float(x) for x in size_m]
+    if len(s) != 3 or any(x <= 0 for x in s):
+        return s
+    # Pick the pair of axes closest in ratio: for tall shafts/legs/handles and flat
+    # discs alike, the circular cross-section is the two most nearly equal extents.
+    u, v, w = max(
+        ((0, 1, 2), (1, 2, 0), (2, 0, 1)),
+        key=lambda pair: min(s[pair[0]], s[pair[1]]) / max(s[pair[0]], s[pair[1]]),
+    )
+    if abs(s[u] - s[v]) <= 1e-9:
+        return s
+    diameter = math.sqrt(s[u] * s[v])
+    envelope = (context.artifacts.get(_id(context.session_id, "envelope")) or {}).get("size_m")
+    if isinstance(envelope, (list, tuple)) and len(envelope) == 3:
+        cap = min(float(envelope[u]), float(envelope[v]))
+        if cap > 0:
+            diameter = min(diameter, cap)
+    # Respect any declared interface area on the two transverse faces so harmonization
+    # never shrinks a side face below its accepted contact area.
+    iface_artifact = context.artifacts.get(_id(context.session_id, "interface", key)) or {}
+    axis_names = "xyz"
+    side_normals = {f"+{axis_names[u]}", f"-{axis_names[u]}", f"+{axis_names[v]}", f"-{axis_names[v]}"}
+    end_normals = {f"+{axis_names[w]}", f"-{axis_names[w]}"}
+    min_diam = 0.0
+    for item in iface_artifact.get("interfaces", ()):
+        area = float(item.get("area_m2") or 0.0)
+        normal = item.get("normal")
+        if normal in side_normals and s[w] > 0:
+            min_diam = max(min_diam, area / s[w])
+        elif normal in end_normals and area > 0:
+            min_diam = max(min_diam, math.sqrt(area))
+    if min_diam > diameter:
+        if isinstance(envelope, (list, tuple)) and len(envelope) == 3 and min_diam > min(
+            float(envelope[u]), float(envelope[v])
+        ):
+            return s
+        diameter = min_diam
+    d = round(diameter, 6)
+    harmonized = list(s)
+    harmonized[u] = d
+    harmonized[v] = d
+    context.metadata.setdefault("assembly_planning", {}).setdefault("harmonized_revolved", {})[key] = harmonized
+    return harmonized
+
+
+def _has_explicit_object_dimensions(context: ExecutionContext) -> bool:
+    """Return True when the user stated explicit dimensions for the overall object."""
+    intent = context.get_artifact(_id(context.session_id, "intent"))
+    inventory = context.get_artifact(_id(context.session_id, "inventory"))
+    obj_name = str(intent.get("object", "")).casefold()
+    all_designs = {design["id"] for design in inventory["designs"]}
+    for fact in intent.get("requirements", ()):
+        if not _has_meaningful(fact, "dimensions"):
+            continue
+        target = str(fact.get("target", "")).casefold()
+        if target == obj_name or len(all_designs) <= 1:
+            return True
+        bound = set(_targets(fact, inventory, context))
+        if not bound or bound == all_designs:
+            return True
+    return False
+
+
+def _reconcile_plan_envelope(
+    candidate: AssemblyPlan,
+    pairs: list[_AxisIntent],
+    frames: dict[str, dict[str, Any]] | None,
+) -> list[float]:
+    """Tighten an unstated envelope downward to match the compiled posed geometry.
+
+    Never expands an axis past the declared envelope so genuine overflows are still
+    caught by Assembly Blockout.
+    """
+    planned = tuple(float(value) for value in candidate.size_m)
+    rolls: dict[str, int] | None = None
+    if pairs:
+        roll_frames = frames if frames is not None else joint_roll_frames(candidate)
+        choices = _roll_choices(candidate, roll_frames, pairs)
+        rolls = suggest_joint_rolls(candidate, choices)
+    measured = posed_bounds(candidate, rolls)
+    return [
+        round(min(planned_axis, measured_axis), 6) if measured_axis > 0 else planned_axis
+        for planned_axis, measured_axis in zip(planned, measured, strict=True)
+    ]
+
+
 def _part(context: ExecutionContext, design: dict[str, Any]) -> dict[str, Any]:
     session, key = context.session_id, design["id"]
     result = {"id": key, "purpose": design["role"], "up": "+z", "front": "-y",
@@ -1944,7 +2348,11 @@ def _part(context: ExecutionContext, design: dict[str, Any]) -> dict[str, Any]:
     facts = _facts(context, key)
     finishes = [r[k] for r in facts for k in ("color", "material", "pattern") if k in r]
     if finishes:
-        result["surface"] = {"description": ", ".join(finishes), "visible_pattern": any("pattern" in r for r in facts)}
+        description = ", ".join(finishes)
+        result["surface"] = {
+            "description": description,
+            "visible_pattern": any("pattern" in r for r in facts) or has_natural_surface_pattern(description),
+        }
     if (detail := context.get_artifact(_id(session, "details", key))) and detail.get("detail"):
         result["detail"] = _join_details(detail["detail"], context.artifacts.get(_id(session, "detail_method", key)))
     if soft := context.get_artifact(_id(session, "soft", key)):
@@ -1953,6 +2361,8 @@ def _part(context: ExecutionContext, design: dict[str, Any]) -> dict[str, Any]:
         result["shape_kind"] = kind["kind"]
     if method := context.artifacts.get(_id(session, "shape_method", key)):
         result["shape_method"] = method["method"]
+    if result.get("shape_kind") == "revolved" or result.get("shape_method") == "revolve":
+        result["size_m"] = _harmonize_revolved_size(context, key, result["size_m"])
     return result
 
 
@@ -1960,15 +2370,46 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
     session = context.session_id
     inventory = context.get_artifact(_id(session, "inventory"))
     connections = context.get_artifact(_id(session, "connections"))
+    groups = _link_groups(connections["links"], inventory)
+    inst_to_part = {item["id"]: item["part"] for item in inventory["instances"]}
+    compiled_parts = [_part(context, design) for design in inventory["designs"]]
+    part_sizes = {item["id"]: item["size_m"] for item in compiled_parts}
+    resolved_contacts: dict[int, tuple[dict[str, Any], str]] = {}
+    for group in groups:
+        faces = context.get_artifact(_id(session, "contact", group.scope_id))
+        if len(group.indices) == 1:
+            resolved_contacts[group.indices[0]] = (faces, group.scope_id)
+            continue
+        assert group.host_end is not None and group.copy_end is not None
+        rep_link = connections["links"][group.indices[0]]
+        host_part = inst_to_part[rep_link[group.host_end]]
+        copy_part = inst_to_part[rep_link[group.copy_end]]
+        host_size = part_sizes[host_part]
+        copy_size = part_sizes[copy_part]
+        uvs = _distribute_copy_uvs(
+            tuple(faces[group.host_end]["uv"]),
+            len(group.indices),
+            host_size,
+            faces[group.host_end]["normal"],
+            copy_size,
+            faces[group.copy_end]["normal"],
+            layout=faces.get("layout"),
+        )
+        for idx, uv in zip(group.indices, uvs, strict=True):
+            expanded: dict[str, Any] = {
+                group.host_end: {"normal": faces[group.host_end]["normal"], "uv": list(uv)},
+                group.copy_end: {"normal": faces[group.copy_end]["normal"], "uv": list(faces[group.copy_end]["uv"])},
+            }
+            resolved_contacts[idx] = (expanded, group.scope_id)
     joints = []
     for index, link in enumerate(connections["links"]):
-        faces = context.get_artifact(_id(session, "contact", f"link_{index}"))
+        faces, _ = resolved_contacts[index]
         joints.append({end: {"instance": instance, **faces[end]} for end, instance in link.items()})
     candidate = AssemblyDraft.model_validate({
         "name": context.get_artifact(_id(session, "intent"))["object"],
         **context.get_artifact(_id(session, "envelope")),
         "root": connections["root"], "instances": inventory["instances"],
-        "parts": [_part(context, design) for design in inventory["designs"]], "joints": joints,
+        "parts": compiled_parts, "joints": joints,
     }).to_plan()
     plan = candidate.model_dump(mode="json")
     cache = context.variables.get("_assembly_cache")
@@ -1976,6 +2417,7 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
     fixed = conflict.get("axis_constraints") if conflict.get("source") != "axes" else None
     trace = context.metadata["assembly_planning"]
     pairs = [_AxisIntent.model_validate(item) for item in fixed or connections["axis_relations"]]
+    frames: dict[str, dict[str, Any]] | None = None
     if pairs:
         frames = joint_roll_frames(candidate)
         if not fixed:
@@ -1992,11 +2434,11 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
     # A contact must land on the face its design's interface allows, so the exact
     # point is chosen after the relation, not guessed before it.
     for index, link in enumerate(connections["links"]):
-        faces = context.get_artifact(_id(session, "contact", f"link_{index}"))
+        faces, contact_scope = resolved_contacts[index]
         for end, instance in link.items():
             other = link["b" if end == "a" else "a"]
-            design = next(item["part"] for item in inventory["instances"] if item["id"] == instance)
-            neighbour = next(item["part"] for item in inventory["instances"] if item["id"] == other)
+            design = inst_to_part[instance]
+            neighbour = inst_to_part[other]
             # Read the accepted faces from the artifact: it is part of the plan's
             # state, so a resume sees exactly what this round saw.
             allowed = (context.artifacts.get(_id(session, "interface", design)) or {}).get("interfaces", [])
@@ -2024,16 +2466,29 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
                 )
                 trace["validation_errors"].append(diagnostic)
                 context.variables["_axis_failure"] = (plan, {
-                    "source": "contact", "scope_id": f"link_{index}", "instances": [instance, other],
+                    "source": "contact", "scope_id": contact_scope, "instances": [instance, other],
                     "diagnostic": diagnostic,
                     "expected": {"allowed_normals": sorted(faces_for_neighbour)},
                     "measured": {"normal": faces[end]["normal"]}, "tolerance": None,
                 })
                 raise GenerativeError(diagnostic)
-    relations = [
-        item for index in range(len(connections["links"]))
-        for item in (context.get_artifact(_id(session, "relations", f"link_{index}")) or {}).get("relations", ())
-    ]
+    relations: list[dict[str, Any]] = []
+    for group in groups:
+        group_relations = (context.get_artifact(_id(session, "relations", group.scope_id)) or {}).get("relations", ())
+        if not group_relations:
+            continue
+        if len(group.indices) == 1 or group.copy_end is None:
+            relations.extend(group_relations)
+        else:
+            rep_copy = connections["links"][group.indices[0]][group.copy_end]
+            for idx in group.indices:
+                copy_inst = connections["links"][idx][group.copy_end]
+                for item in group_relations:
+                    relations.append({
+                        **item,
+                        "a": copy_inst if item["a"] == rep_copy else item["a"],
+                        "b": copy_inst if item["b"] == rep_copy else item["b"],
+                    })
     if relations:
         try:
             failures = relation_checks(candidate, relations)
@@ -2042,9 +2497,15 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
         if failures:
             diagnostic = "; ".join(item.detail for item in failures)
             trace["validation_errors"].append(diagnostic)
+            failed_pairs = sorted({
+                tuple(sorted((str(item.node), str(item.other))))
+                for item in failures if item.other
+            })
             context.variables["_axis_failure"] = (plan, {
-                "source": "relations", "instances": sorted({str(item.node) for item in failures} |
-                                                           {str(item.other) for item in failures if item.other}),
+                "source": "relations",
+                "instances": sorted({str(item.node) for item in failures} |
+                                    {str(item.other) for item in failures if item.other}),
+                "pairs": [list(pair) for pair in failed_pairs],
                 "diagnostic": diagnostic,
                 "expected": [item.task or item.detail for item in failures],
                 "measured": [{"node": item.node, "other": item.other, "check": item.check, "detail": item.detail}
@@ -2052,18 +2513,30 @@ def compile_plan(context: ExecutionContext) -> dict[str, Any]:
                 "tolerance": 0.001,
             })
             raise GenerativeError(diagnostic)
+    if not _has_explicit_object_dimensions(context):
+        reconciled_size = _reconcile_plan_envelope(candidate, pairs, frames)
+        if reconciled_size != list(candidate.size_m):
+            trace["reconciled_envelope"] = {
+                "initial_m": list(candidate.size_m),
+                "reconciled_m": reconciled_size,
+            }
+            candidate = candidate.model_copy(update={"size_m": tuple(reconciled_size)})
+            plan = candidate.model_dump(mode="json")
     if (cache and cache.get("plan") is not None and not conflict.get("geometry_only")
             and conflict.get("source") not in (
                 "axes", "envelope", "condition_change",
                 "check_intent", "check_construction", "check_children", "graph_limit",
             )):
         # An envelope round may legitimately republish the same plan once the
-        # sizing decisions it depends on have been revised; the progress check
-        # belongs to the geometry sources, where the affected scope itself must change.
+        # sizing decisions it depends on have been revised; a relations round that
+        # reaches here has already satisfied relation_checks (e.g. by dropping an
+        # invalid claim or lowering an overstated overlap threshold).
         affected_instances = conflict.get("instances") or ()
-        if (_conflict_signature(plan) == _conflict_signature(cache["plan"])
-                or scoped_plan_signature(plan, affected_instances)
-                == scoped_plan_signature(cache["plan"], affected_instances)):
+        if conflict.get("source") != "relations" and (
+            _conflict_signature(plan) == _conflict_signature(cache["plan"])
+            or scoped_plan_signature(plan, affected_instances)
+            == scoped_plan_signature(cache["plan"], affected_instances)
+        ):
             raise GenerativeError("the repair left the conflicting geometry unchanged")
         if (conflict.get("source") in (
                 "composition", "visual_review", "dimensions", "contact", "interface", "relations",
@@ -2219,20 +2692,27 @@ def expand_planning(plan: ExecutionPlan, step: PipelineStep, context: ExecutionC
     elif node == "connections":
         inventory = context.get_artifact(_id(session, "inventory"))
         designs = {i["id"]: i["part"] for i in inventory["instances"]}
-        for index, link in enumerate(step.result["links"]):
-            sizes = list(dict.fromkeys(_id(session, "dimensions", designs[i]) for i in link.values()))
+        links = step.result["links"]
+        for link_group in _link_groups(links, inventory):
+            rep_link = links[link_group.indices[0]]
+            sizes = list(dict.fromkeys(_id(session, "dimensions", designs[i]) for i in rep_link.values()))
             # The contact point is chosen after both faces are decided. The nodes are
             # named from the inventory, which already planned them: `connections` runs
             # before `interface`, so accepted artifacts are not there yet.
-            faces = ([_id(session, "interface", designs[i]) for i in dict.fromkeys(link.values())]
+            faces = ([_id(session, "interface", designs[i]) for i in dict.fromkeys(rep_link.values())]
                      if len(inventory["designs"]) > 1 else [])
-            add("contact", f"link_{index}", [step.id, _id(session, "inventory"), *sizes, *faces], index=index)
-            # One directed-relation decision per joint, checked on the solved poses.
+            group_opts: dict[str, Any] = {"index": link_group.indices[0]}
+            if len(link_group.indices) > 1:
+                group_opts["indices"] = list(link_group.indices)
+                group_opts["host_end"] = link_group.host_end
+                group_opts["copy_end"] = link_group.copy_end
+            add("contact", link_group.scope_id, [step.id, _id(session, "inventory"), *sizes, *faces], **group_opts)
+            # One directed-relation decision per joint group, checked on all solved poses.
             # It also depends on the contact it interprets, so a resume cannot check a
             # relation against a point that was chosen for a different face.
-            add("relations", f"link_{index}",
-                [step.id, _id(session, "inventory"), *sizes, *faces, _id(session, "contact", f"link_{index}")],
-                index=index, contact=_id(session, "contact", f"link_{index}"))
+            add("relations", link_group.scope_id,
+                [step.id, _id(session, "inventory"), *sizes, *faces, _id(session, "contact", link_group.scope_id)],
+                contact=_id(session, "contact", link_group.scope_id), **group_opts)
         # Name every upstream planning node: a resume must never publish a plan whose
         # intent, construction, composition or inventory was invalidated.
         add("plan", parents=[s.id for s in (*plan.steps, *added) if s.params.get("node") not in

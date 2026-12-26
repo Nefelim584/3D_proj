@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from typing import Annotated, Any, Literal
 
@@ -21,7 +21,7 @@ from .assembly_budget import (
     procedural_limit,
     revolve_profile_limit,
 )
-from .assembly_form import check_primary_form, failing, requires_asymmetry
+from .assembly_form import check_primary_form, check_transverse_symmetry, failing, requires_asymmetry
 from .assembly_limits import check_prompt_budget
 from .assembly_measurements import MeasuredAssemblyClient
 from .assembly_preview import preview_layout
@@ -50,9 +50,14 @@ from .geometry_recipe import (
     validate_fragment,
 )
 from .instance_geometry import points, triangle_count
-from .llm_clients import LLMClient, llm_seed_offset
+from .llm_clients import LLMClient, llm_seed_offset, llm_thinking
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
-from .part_materials import parse_part_material, part_material_schema
+from .part_materials import (
+    has_explicit_material,
+    has_natural_surface_pattern,
+    parse_part_material,
+    part_material_schema,
+)
 from .part_operations import (
     build_part_operations,
     densify_operations,
@@ -97,8 +102,7 @@ Use the physical size, purpose, and interfaces as fixed requirements. Do not des
 Return only {"part":"supplied part ID","construction":"concrete shape and fabrication description",
 "features":["key geometric feature"],"anchors":{"supplied anchor ID":"how this part exposes this attachment"}}.
 Describe the shape in a few short sentences, not how the entire object is assembled. Copy every supplied anchor ID
-as a key with a note, or return {} for no anchors. Do not return meshes, procedural code, materials or transformations.
-If impossible, return {"refusal":"reason"}."""
+as a key with a note, or return {} for no anchors. Do not return meshes, procedural code, materials or transforms."""
 
 _GEOMETRY = """Generate geometry for only the given part. The assembly and neighboring designs are read-only.
 The part's extent_m names its fixed X/Y/Z extents; only model this part. Use its purpose as the shape brief,
@@ -133,17 +137,22 @@ or circular, not sharp rectangles. Keep straight structural edges straight. Mode
   up to 8 is squarer. For radial folds only add "wave":{"count":4,"amount":0.08} inside base.
   For both revolve and loft choose the length axis, use 8,12,16,24,32,48 or 64 segments and obey mesh_budget.
   Keep full width at a side attachment. Do not approximate round parts with boxes.
-- Rectangular section: {"op":"extrude","axis":"x","outline":[[0,0],[1,0],[1,1],[0,1]]}.
-  For other polygonal shapes draw their actual perimeter once, no repeated corners or crossing edges.
-  The sweep axis is the direction of constant section. For x give [y,z], for y [z,x], for z [x,y].
+- Rectangular or profiled section: {"op":"extrude","axis":"x","outline":[[0,0],[1,0],[1,1],[0,1]]}.
+  Choose axis as the direction of CONSTANT section; the 2D outline draws the silhouette in the OTHER two axes:
+  * axis="x" (constant along X width): outline [u,v] = [Y_depth, Z_height] (side profile — use for shapes profiled
+    front-to-back along Y and height Z, e.g. hammer head, backrest, side wedge).
+  * axis="y" (constant along Y depth): outline [u,v] = [Z_height, X_width] (front profile — NOTE: u is Z height,
+    v is X left-right width; do NOT use axis="y" for a front-to-back Y-Z profile; keep X symmetric unless needed).
+  * axis="z" (constant along Z height): outline [u,v] = [X_width, Y_depth] (top-down plan profile).
+  Draw a closed 2D perimeter of >=3 distinct non-collinear corners spanning BOTH u and v (never all points on one
+  line such as v=0, never repeat the starting corner at the end, no crossing edges).
   For convex outlines optionally round cap edges with "edge":{"op":"round","amount":0.04,"steps":4}
   NEXT TO base, or use bevel with amount and no steps. Amount is a fraction. Round steps: 2 to 8.
 - Curves: {"op":"curve_extrude","axis":"y","start":[u,v],"curves":[[[u1,v1],[u2,v2],[end_u,end_v]]],"steps":6}.
   Use 2–16 cubic segments with two controls and an endpoint, ending at start. Use 2–12 steps, at most 128 samples.
 Optional top-level "mirror":"x" reflects the finished shape. All axes can be x, y or z; choose for this part.
 Only for other shapes use {"part":"given ID","method":"mesh","vertices":[[x,y,z]],"faces":[[a,b,c]]}.
-Do not add materials, transforms, filenames or code.
-If constraints cannot be met, return {"refusal":"specific reason"}."""
+Do not add materials, transforms, filenames or code."""
 
 _COMPOSITION = """Place the already designed parts of one object.
 The plan fixes parts, sizes, local frames, instances, anchors and joints. Do not add, remove or reconnect anything.
@@ -161,9 +170,15 @@ If the object cannot be assembled, return {"refusal":"specific reason"}."""
 
 _MATERIAL = """Design the surface of ONLY the supplied part after geometry.
 Use the assigned surface description. A painted or stained color overrides the natural substrate color.
-Use high metallic for bare metal, zero for paint, wood or plastic. Use the request only if no surface was assigned.
-Do not copy a finish from a different part. Keep a plain color uniform unless visible pattern or texture was requested;
-if surface.visible_pattern is true, use a visible procedural pattern instead of texture:null.
+When surface description gives only a color without a material (e.g. "blue" on a hammer head or metal frame),
+infer the physical substrate from object and part_context (part_id, purpose, request_context): e.g. tool heads
+and metal hardware are steel/metal — use anodized/blued/metallic finish (metallic 0.5-0.9, roughness 0.25-0.45)
+or satin enamel (roughness 0.2-0.35), never chalky flat matte (metallic=0, roughness>=0.65).
+Use high metallic for bare metal, zero for wood, fabric, stone, or matte paint/plastic.
+Use request_context only to infer this part's physical role/substrate; never copy a finish from a different part.
+If surface.visible_pattern is true OR the substrate is naturally textured (wood, stone, marble, brick, fabric,
+leather — even when stained/tinted such as "red, wood"), ALWAYS generate a visible procedural texture instead
+of texture:null (e.g. bands along the part's length axis for wood grain, weave for fabric, noise for stone).
 Invent values; do not select a stock material, shader name or material preset. Return compact JSON:
 {"part":"given ID","material":{"base_color":"#RRGGBB","roughness":0.5,"metallic":0,"texture":null}}.
 Colors are sRGB hex; roughness and metallic are numbers in [0,1]. Use metallic=0 for wood and fabrics.
@@ -178,8 +193,7 @@ of the same family, for fabric a slightly different weave tone. Relief is option
   to local x/y/z. Distortion is in [0,1].
 - {"op":"weave","axis":"z","spacing_m":0.001} weave in the plane normal to local x/y/z.
 Pattern lengths are in meters, between 0.00005 and 10. Shape, axes and dimensions are fixed.
-Do not return code, image paths, preset names, geometry or parameters for other parts.
-If impossible, return {"refusal":"specific reason"}."""
+Do not return code, image paths, preset names, geometry or parameters for other parts."""
 
 
 class _AssemblyRefusal(GenerativeError):
@@ -267,7 +281,19 @@ def _intent_schema(model: type[BaseModel]) -> dict[str, Any]:
     return with_refusal(schema)
 
 
-_PART_SCHEMA = with_refusal(_PartDesign.model_json_schema())
+_PART_SCHEMA = _PartDesign.model_json_schema()
+_REVOLVE_SECTION_REL_TOL = 0.05
+
+
+def _section_circular(a: float, b: float) -> bool:
+    """Whether two perpendicular extents are close enough for a circular revolve without oval distortion."""
+    hi = max(a, b)
+    return hi > 0 and abs(a - b) <= max(1e-9, _REVOLVE_SECTION_REL_TOL * hi)
+
+
+def _revolve_axes_for(size_m: Sequence[float]) -> list[str]:
+    sizes = dict(zip("xyz", size_m, strict=True))
+    return [axis for axis, u, v in ("xyz", "yzx", "zxy") if _section_circular(sizes[u], sizes[v])]
 _LAYOUT_INTENT_SCHEMA = _intent_schema(_LayoutIntent)
 _LAYOUT_REVIEW_SCHEMA = with_refusal(_LayoutReview.model_json_schema())
 
@@ -275,7 +301,7 @@ _LAYOUT_REVIEW_SCHEMA = with_refusal(_LayoutReview.model_json_schema())
 async def _ask(
     client: LLMClient | None, name: str, prompt: str, request: dict[str, Any], max_bytes: int,
     *, correction: list[dict[str, Any]] | None = None, image: str | None = None,
-    schema: dict[str, Any] | None = None, seed_offset: int = 0,
+    schema: dict[str, Any] | None = None, seed_offset: int = 0, thinking: bool | None = None,
 ) -> dict[str, Any]:
     if client is None:
         raise GenerativeError("assembly requires an LLM provider")
@@ -291,10 +317,14 @@ async def _ask(
         response_format = {"type": "json_schema", "json_schema": {"schema": schema}}
     retry = bool(correction or "repair" in request or "review_feedback" in request)
     effective_seed_offset = seed_offset if seed_offset > 0 else (1 if retry else 0)
+    # Only escalate thinking=False -> True on an explicit in-call correction retry;
+    # repair-round first attempts pass thinking=False deliberately and escalate on
+    # attempt > 0 in the caller if their fast reply fails validation.
+    effective_thinking = True if (correction and thinking is False) else thinking
     decision_scope = (
         client.decision(max_bytes, retry=retry) if isinstance(client, MeasuredAssemblyClient) else nullcontext()
     )
-    with decision_scope, llm_seed_offset(effective_seed_offset):
+    with decision_scope, llm_seed_offset(effective_seed_offset), llm_thinking(effective_thinking):
         response = await trace_completion(client, name, [
             {"role": "system", "content": prompt},
             {"role": "user", "content": user_content},
@@ -860,7 +890,7 @@ def _geometry_input(plan: dict[str, Any], part_id: str) -> dict[str, Any]:
 
 async def design_assembly_part(client: LLMClient | None, plan: dict[str, Any], part_id: str) -> dict[str, Any]:
     request = _part_input(plan, part_id)
-    payload = await _ask(client, f"A1 Part {part_id}", _PART, request, 8192, schema=_PART_SCHEMA)
+    payload = await _ask(client, f"A1 Part {part_id}", _PART, request, 8192, schema=_PART_SCHEMA, thinking=False)
     try:
         brief = _PartDesign.model_validate(payload)
     except ValidationError as exc:
@@ -988,7 +1018,7 @@ def _validate_geometry(
         if base.get("op") == "revolve":
             axis = base.get("axis")
             section = [length for name, length in zip("xyz", part["size_m"], strict=True) if name != axis]
-            if len(section) == 2 and abs(section[0] - section[1]) > 1e-9:
+            if len(section) == 2 and not _section_circular(section[0], section[1]):
                 raise ValueError(f"revolve about {axis} would stretch the circle to an ellipse. "
                                  "Use a permitted axis or loft for unequal section dimensions")
         # The policy adjusts ring counts on the real section radius; a fixed
@@ -1053,7 +1083,7 @@ def _validate_geometry(
         if _circular_recipe(base):
             section = [axis for axis in ("x", "y", "z") if axis != base.get("axis")]
             sizes = {"x": width, "y": depth, "z": height}
-            if abs(sizes[section[0]] - sizes[section[1]]) > 1e-9:
+            if not _section_circular(sizes[section[0]], sizes[section[1]]):
                 result["fit"]["distorts_section"] = True
         # A profile too large for its tolerance records the miss instead of
         # letting the densest allowed ring count pass as the requested one.
@@ -1187,7 +1217,7 @@ async def _generate_feature_fragments(
             result = await _generate_part_artifact(
                 client, f"A2 Geometry {part['id']}:{feature.id}", _FRAGMENT, task, 65_536,
                 "feature", fragment, validate, subject=f"feature {feature.id!r}",
-                schema=fragment_schema(feature, axes),
+                schema=fragment_schema(feature, axes, allow_refusal=False), thinking=False,
             )
         finally:
             # The first call per feature is planned work, not a retry.
@@ -1249,15 +1279,24 @@ async def generate_assembly_part(
     request["part"]["extent_m"] = dict(zip("xyz", part["size_m"], strict=True))
     if part.get("detail"):
         request["secondary_pass"] = "Build the base only. Leave part.detail to the later local edits."
-    sizes = request["part"]["extent_m"]
-    revolve_axes = [axis for axis, u, v in ("xyz", "yzx", "zxy") if abs(sizes[u] - sizes[v]) <= 1e-9]
+    revolve_axes = _revolve_axes_for(part["size_m"])
     request["part"]["revolve_axes"] = revolve_axes
-    if method := part.get("shape_method"):
+    effective_method = part.get("shape_method")
+    if effective_method == "revolve" and not revolve_axes:
+        # When an oval/unequal cross-section prevents a circular revolve, use loft
+        # (power=2) instead of deadlocking between decided_method='revolve' and empty revolve_axes.
+        effective_method = "loft"
+        request["decided_method"] = effective_method
+        request["method_rule"] = (
+            "This body has unequal transverse extents so a circular revolve cannot fit without distortion; "
+            "build its smooth oval/turned section with 'loft' (power=2)."
+        )
+    elif effective_method:
         # The decided approach is a requirement: state it and say that a different
         # one is refused, so the first answer already tries to honour it.
-        request["decided_method"] = method
+        request["decided_method"] = effective_method
         request["method_rule"] = (
-            f"This body was decided as {method!r}. Build it with that approach; a different "
+            f"This body was decided as {effective_method!r}. Build it with that approach; a different "
             "approach is rejected rather than accepted as a substitute."
         )
     request["features"] = {
@@ -1293,7 +1332,7 @@ async def generate_assembly_part(
             # A feature graph is an executor, not an escape from the decided
             # approach: the graph itself has to realise the chosen form, so a
             # decided revolve cannot be satisfied by an array of extruded boxes.
-            mismatch = _method_mismatch(part.get("shape_method"), payload, plan=proposed)
+            mismatch = _method_mismatch(effective_method, payload, plan=proposed)
             if mismatch is not None:
                 raise ValueError(mismatch)
             proposed = _feature_wiring(proposed)
@@ -1303,12 +1342,28 @@ async def generate_assembly_part(
             return payload
         if payload.get("method") == "recipe":
             raise ValueError("use method 'features' to plan the links before supplying parameters")
-        return _validate_geometry(payload, part, decided_method=part.get("shape_method"))
+        built = _validate_geometry(payload, part, decided_method=effective_method)
+        # Catch unintended transverse X-asymmetry (e.g. a Y-Z side profile drawn inside
+        # extrude(axis='y')) inside the in-node retry loop so the model corrects its axis immediately.
+        sym = check_transverse_symmetry(
+            part, built, brief=part.get("purpose"),
+            asymmetry_needed=requires_asymmetry(None, part.get("purpose")),
+        )
+        if sym is not None and not sym.passed:
+            raise ValueError(sym.detail)
+        return built
 
     try:
         result = await _generate_part_artifact(
             client, f"A2 Geometry {part_id}", _GEOMETRY, request, 65_536, "geometry", trace,
-            validate, schema=geometry_schema(part_id, revolve_axes=revolve_axes),
+            validate,
+            schema=geometry_schema(
+                part_id,
+                revolve_axes=revolve_axes,
+                decided_method=effective_method,
+                allow_refusal=False,
+            ),
+            thinking=False,
         )
     except (GenerativeError, _InstanceUnionError) as exc:
         if isinstance(exc, _InstanceUnionError) or isinstance(exc.__cause__, _InstanceUnionError):
@@ -1488,7 +1543,7 @@ async def _surface_decision(
     client: LLMClient | None, name: str, prompt: str, request: dict[str, Any], schema: dict[str, Any],
     validate: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> dict[str, Any]:
-    payload = await _ask(client, name, prompt, request, 1024, schema=with_refusal(schema))
+    payload = await _ask(client, name, prompt, request, 1024, schema=schema, thinking=False)
     return validate(payload)
 
 
@@ -1585,11 +1640,33 @@ async def generate_assembly_material(
     # an ordinary part keeps its one call.
     if finish.get("artistic_choice") and not finish.get("description"):
         return await assign_surface(client, part, trace)
-    request = {
-        "prompt": finish.get("description") or prompt,
+    description = str(finish.get("description") or "")
+    needs_pattern = bool(finish.get("visible_pattern")) or has_natural_surface_pattern(description)
+    part_context: dict[str, Any] = {
         "object": plan["name"],
+        "part_id": part["id"],
+        "purpose": part.get("purpose") or "",
+    }
+    if description:
+        part_context["surface_description"] = description
+    if prompt and prompt != description:
+        part_context["request_context"] = prompt
+    if description and not has_explicit_material(description):
+        part_context["substrate_hint"] = (
+            "Surface description states only a color/finish; infer realistic substrate metallic and roughness "
+            "from object and part purpose (e.g. anodized/blued/coated metal for tool heads or hardware)."
+        )
+    request: dict[str, Any] = {
+        "prompt": description or prompt,
+        "object": plan["name"],
+        "part_context": part_context,
         **material_inputs(part, geometry),
     }
+    if needs_pattern:
+        request["texture_hint"] = (
+            "Generate a visible procedural texture (e.g. bands for wood grain, weave for fabric, "
+            "noise for stone) with a contrasting secondary color rather than texture:null."
+        )
     if maps := trace.get("maps"):
         request["maps"] = maps
     if "built_relief" in request:
@@ -1605,25 +1682,107 @@ async def generate_assembly_material(
                 raise ValueError("relief already built in geometry; only deferred micro relief is allowed")
         return material.to_dict()
 
-    schema = with_refusal({
+    schema = {
         "type": "object",
         "properties": {"part": {"const": part_id}, "material": part_material_schema()},
         "required": ["part", "material"],
         "additionalProperties": False,
-    })
+    }
     result = await _generate_part_artifact(
-        client, f"A3 Material {part_id}", _MATERIAL, request, 8192, "material", trace, validate, schema=schema,
+        client, f"A3 Material {part_id}", _MATERIAL, request, 8192, "material", trace, validate,
+        schema=schema, thinking=False,
     )
     texture = result.get("texture")
     trace["pattern"] = texture["pattern"]["op"] if texture is not None else "uniform"
-    surface = part.get("surface")
-    if surface and surface["visible_pattern"] and (
+    if needs_pattern and (
         texture is None or (
             texture["color"] == result["base_color"] and texture["roughness"] == result["roughness"]
             and texture["relief_m"] == 0
         )
     ):
         trace["warnings"] = ["requested visible surface pattern was not generated"]
+    return result
+
+
+_LAYERED_MATERIAL = (
+    "You specify layered physical PBR surfaces for one 3D assembly part. "
+    "Name the physical substrate (wood, metal, fabric, stone, ceramic, plastic, rubber, leather) "
+    "and any coatings (primer, paint, varnish, dirt, wear, chip) with realistic roughness, metallic, "
+    "and physical metre scales. Never output shader node wiring or raw Blender socket names; "
+    "the engine compiles your layers into a validated shader graph. Return JSON only."
+)
+
+
+async def generate_layered_material(
+    client: LLMClient | None,
+    prompt: str,
+    plan: dict[str, Any],
+    part_id: str,
+    geometry: dict[str, Any],
+    trace: dict[str, Any],
+) -> dict[str, Any]:
+    """F22: ask the LLM for physical material layers and compile via trusted macro operations."""
+    from .material_graph import (
+        MaterialGraphError,
+        compile_material_recipe,
+        layered_material_schema,
+        recipe_from_llm_layers,
+        validate_physical_consistency,
+    )
+
+    part = next(p for p in plan["parts"] if p["id"] == part_id)
+    finish = part.get("surface") or {}
+    description = str(finish.get("description") or "")
+    needs_pattern = bool(finish.get("visible_pattern")) or has_natural_surface_pattern(description)
+    request: dict[str, Any] = {
+        "prompt": description or prompt,
+        "object": plan["name"],
+        "part_id": part_id,
+        "purpose": part.get("purpose") or "",
+        "require_visible_pattern": needs_pattern,
+        **material_inputs(part, geometry),
+    }
+    if prompt and prompt != description:
+        request["request_context"] = prompt
+
+    def validate(payload: dict[str, Any]) -> dict[str, Any]:
+        if set(payload) != {"part", "layers"} or payload["part"] != part_id:
+            raise ValueError(f"expected only layers and part={part_id!r}")
+        try:
+            recipe = recipe_from_llm_layers(
+                payload["layers"],
+                material_id=f"mat_{part_id}",
+                require_visible_pattern=needs_pattern,
+            )
+            graph = compile_material_recipe(recipe)
+            audit = validate_physical_consistency(graph, require_visible_pattern=needs_pattern)
+        except MaterialGraphError as exc:
+            raise ValueError(str(exc)) from exc
+        if not audit.passed:
+            raise ValueError("; ".join(audit.violations))
+        return {
+            "recipe": recipe.to_dict(),
+            "graph": graph.to_dict(),
+            "audit": audit.to_dict(),
+        }
+
+    schema = {
+        "type": "object",
+        "properties": {"part": {"const": part_id}, "layers": layered_material_schema()},
+        "required": ["part", "layers"],
+        "additionalProperties": False,
+    }
+    result = await _generate_part_artifact(
+        client, f"A3 LayeredMaterial {part_id}", _LAYERED_MATERIAL, request, 8192, "material_graph",
+        trace, validate, schema=schema, thinking=False,
+    )
+    trace["substrate"] = result["recipe"]["substrate"]["kind"]
+    trace["coatings"] = [c["kind"] for c in result["recipe"]["coatings"]]
+    trace["needs_bake_textures"] = any(
+        not ch["is_constant"]
+        for k, ch in result["graph"]["outputs"].items()
+        if k in ("base_color", "roughness", "metallic", "normal")
+    )
     return result
 
 
@@ -1739,6 +1898,7 @@ async def compose_assembly(
         result = await _generate_part_artifact(
             client, "A4 Composition", _COMPOSITION, request, 8192, "placement", trace, validate,
             subject=f"composition of {validated.name!r}", schema=placements_schema(children, choices),
+            thinking=False,
         )
     except GenerativeError:
         if conflict is not None:
@@ -1770,6 +1930,7 @@ async def _generate_part_artifact(
     client: LLMClient | None, name: str, system_prompt: str, request: dict[str, Any], max_bytes: int,
     kind: str, trace: dict[str, Any], validate: Callable[[dict[str, Any]], dict[str, Any]],
     *, subject: str | None = None, image: str | None = None, schema: dict[str, Any] | None = None,
+    thinking: bool | None = None,
 ) -> dict[str, Any]:
     correction: list[dict[str, Any]] = []
     last_payload: dict[str, Any] | None = None
@@ -1784,7 +1945,7 @@ async def _generate_part_artifact(
         try:
             payload = await _ask(
                 client, f"{name} attempt {attempt}", system_prompt, request, max_bytes,
-                correction=correction, image=image, schema=schema,
+                correction=correction, image=image, schema=schema, thinking=thinking,
             )
             return validate(payload)
         except (_AssemblyRefusal, BudgetExceeded):

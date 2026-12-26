@@ -9,6 +9,7 @@ plain box fails here, before any detail work spends a call.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
@@ -18,8 +19,10 @@ from .instance_geometry import realized
 
 __all__ = [
     "FormCheck",
+    "allows_transverse_asymmetry",
     "asymmetry_margin",
     "check_primary_form",
+    "check_transverse_symmetry",
     "failing",
     "measured_extents",
     "render_part_views",
@@ -69,31 +72,83 @@ def thinnest_extent(vertices: Sequence[Vec3]) -> float:
 
 
 def asymmetry_margin(vertices: Sequence[Vec3], axis: int = 1) -> float:
-    """How far the mesh differs from its own mirror across ``axis``.
+    """How far the mesh differs from its own 3D mirror across ``axis``.
 
-    Measured on the vertices, never on the brief: a box mirrors exactly, so its
-    margin is zero however the purpose is worded. The margin is the largest gap
-    between a point and the reflection of the point set, normalized by the extent
-    on that axis, so it reads as a fraction of the part.
+    Measured in full normalized 3D coordinates rather than a 1D projection, so
+    both cut-back profiles (e.g. a wedge across Y) and sheared transverse
+    trapezoids whose 1D projection still covers [0, 1] are accurately detected.
     """
-    low = min(point[axis] for point in vertices)
-    high = max(point[axis] for point in vertices)
-    span = high - low
-    if span <= 0:
+    if not vertices:
         return 0.0
-    mirror = {round(2 * low + span - point[axis], 6) for point in vertices}
-    own = {round(point[axis], 6) for point in vertices}
-    # The symmetric case is an exact vertex-to-vertex match on the mirrored side.
-    if own == mirror:
+    lows = tuple(min(point[i] for point in vertices) for i in range(3))
+    spans = tuple(max(point[i] for point in vertices) - lows[i] for i in range(3))
+    if spans[axis] <= 0:
         return 0.0
-    # Otherwise report the largest normalized distance from any vertex to the
-    # nearest mirrored vertex, which is what a viewer sees as asymmetry.
-    gaps = []
-    for point in vertices:
-        target = 2 * low + span - point[axis]
-        nearest = min(abs(other[axis] - target) for other in vertices)
-        gaps.append(nearest)
-    return max(gaps) / span
+    unique_norm = list({
+        tuple(round((point[i] - lows[i]) / spans[i], 6) if spans[i] > 0 else 0.0 for i in range(3))
+        for point in vertices
+    })
+    own = set(unique_norm)
+    mirrored = [
+        tuple(round(1.0 - pt[i], 6) if i == axis else pt[i] for i in range(3))
+        for pt in unique_norm
+    ]
+    if own == set(mirrored):
+        return 0.0
+    return max(
+        min(math.dist(target, pt) for pt in unique_norm)
+        for target in mirrored
+    )
+
+
+def allows_transverse_asymmetry(part: Mapping[str, Any], brief: str | None = None) -> bool:
+    """Whether left-right (X) asymmetry is plausibly intended for this part."""
+    if requires_asymmetry(brief, part.get("purpose")):
+        return True
+    for anchor in part.get("anchors") or ():
+        pos = anchor.get("position") if isinstance(anchor, Mapping) else None
+        if isinstance(pos, (list, tuple)) and len(pos) == 3 and abs(float(pos[0]) - 0.5) > 1e-3:
+            return True
+    text = f"{part.get('id') or ''} {part.get('purpose') or ''} {brief or ''}".casefold()
+    markers = (
+        "left", "right", "side", "corner", "l-shape", "slant", "hook", "spout",
+        "wing", "arm", "ear", "latch", "lever", "bracket", "curved", "bend",
+    )
+    return any(marker in text for marker in markers)
+
+
+def check_transverse_symmetry(
+    part: Mapping[str, Any],
+    geometry: Mapping[str, Any],
+    *,
+    brief: str | None = None,
+    asymmetry_needed: bool = False,
+    threshold: float = 0.05,
+) -> FormCheck | None:
+    """Catch unintended left-right (X) skew such as drawing a Y-Z profile in extrude(axis='y')."""
+    if asymmetry_needed or allows_transverse_asymmetry(part, brief):
+        return None
+    ops = geometry.get("operations") if isinstance(geometry, Mapping) else None
+    base = ops[0] if isinstance(ops, list) and ops and isinstance(ops[0], Mapping) else None
+    if base is None or base.get("op") not in ("extrude", "curve_extrude") or base.get("axis") != "y":
+        return None
+    vertices = _vertices(realized(geometry))
+    margin = asymmetry_margin(vertices, axis=0)
+    if margin <= threshold:
+        return FormCheck(
+            "transverse_symmetry",
+            True,
+            f"left-right X mirror margin is {margin:.4f} (within {threshold:.2f})",
+            route="geometry",
+        )
+    return FormCheck(
+        "transverse_symmetry",
+        False,
+        f"unintended left-right X asymmetry (mirror margin {margin:.4f} > {threshold:.2f}); "
+        "extrude(axis='y') uses outline [u, v] = [Z_height, X_width]; for a front-to-back Y-Z "
+        "side profile use axis='x' with outline [Y_depth, Z_height], otherwise make the X-Z profile symmetric.",
+        route="geometry",
+    )
 
 
 def render_part_views(geometry: Mapping[str, Any], *, size: int = 256) -> bytes:
@@ -158,6 +213,8 @@ def check_primary_form(
             + ("" if margin > 0.01 else f"; {brief or part.get('purpose')!r} needs a shape a box cannot give"),
             route="geometry",
         ))
+    elif (sym_check := check_transverse_symmetry(part, geometry, brief=brief, asymmetry_needed=False)) is not None:
+        checks.append(sym_check)
     return checks
 
 

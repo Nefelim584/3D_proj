@@ -857,11 +857,17 @@ def prepare_assembly_operations(operations: list[dict[str, Any]]) -> list[dict[s
         parsed.append((float(point[0]), float(point[1])))
     u, v = zip(*parsed, strict=True)
     low_u, low_v = min(u), min(v)
-    span = max(max(u) - low_u, max(v) - low_v)
+    span_u, span_v = max(u) - low_u, max(v) - low_v
+    span = max(span_u, span_v)
     if not 0.0 < span < math.inf:
         raise PartOperationsError(
             "extrude.outline must have finite nonzero size; give distinct perimeter corners, "
             "not repeated dimensions. For a rectangle use [[0,0],[1,0],[1,1],[0,1]]"
+        )
+    if span_u <= _EPS or span_v <= _EPS:
+        raise PartOperationsError(
+            "extrude.outline is degenerate (zero span along u or v): every point lies on one line. "
+            "Give >=3 non-collinear 2D corners spanning both u and v (e.g. [[0,0],[1,0],[1,1],[0,1]])"
         )
     outline = [[(x - low_u) / span, (y - low_v) / span] for x, y in parsed]
     return [{**base, "outline": outline}, *operations[1:]]

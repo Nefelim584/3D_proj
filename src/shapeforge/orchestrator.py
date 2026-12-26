@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
@@ -104,6 +106,7 @@ from shapeforge.types import (
 
 logger = logging.getLogger("shapeforge.orchestrator")
 _MAX_ASSEMBLY_REPLANS = 5
+_MAX_PLAN_REPLANS = 3
 
 
 
@@ -1178,6 +1181,65 @@ def _assembly_round(context: ExecutionContext, round_number: int, plan: dict[str
     }
 
 
+def _compact_conflict(conflict: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(conflict, dict):
+        return None
+    keys = ("source", "scope_id", "instances", "diagnostic", "expected", "measured", "tolerance", "geometry_only")
+    return {key: conflict[key] for key in keys if key in conflict}
+
+
+def _compact_node(entry: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "key": entry.get("key"),
+        "node": entry.get("node"),
+        "scope_id": entry.get("scope_id"),
+        "status": entry.get("status"),
+    }
+    if entry.get("outcome"):
+        out["outcome"] = entry["outcome"]
+    if entry.get("duration_s") is not None:
+        out["duration_s"] = round(float(entry["duration_s"]), 3)
+    if entry.get("cost"):
+        out["cost"] = entry["cost"]
+    if entry.get("retry_reason"):
+        out["retry_reason"] = entry["retry_reason"]
+    if entry.get("error"):
+        out["error"] = entry["error"]
+    return out
+
+
+def _compact_round_diagnostics(
+    round_entry: dict[str, Any], conflict: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    nodes = round_entry.get("nodes") or []
+    failed_nodes = [_compact_node(n) for n in nodes if n.get("status") == "failed"]
+    planning = round_entry.get("planning") or {}
+    payload: dict[str, Any] = {
+        "round": round_entry["round"],
+        "model_calls": round_entry["model_calls"],
+        "retries_within_round": round_entry["retries_within_round"],
+        "route": round_entry.get("route"),
+        "steps_count": len(nodes),
+        "validation_errors": list(planning.get("validation_errors") or []),
+    }
+    if compact := _compact_conflict(conflict):
+        payload["conflict"] = compact
+    if failed_nodes:
+        payload["failed_nodes"] = failed_nodes
+    return payload
+
+
+def _write_assembly_diagnostics(path: Path, payload: dict[str, Any]) -> None:
+    """Persist an atomic incremental diagnostic snapshot for live/interrupted runs."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        logger.warning("Failed to write assembly diagnostics to %s: %s", path, exc)
+
+
 def _resume_identity() -> dict[str, Any]:
     """The identities a checkpoint must match to be resumable."""
     identity = code_identity()
@@ -2048,20 +2110,36 @@ class Orchestrator:
             return self._finish_plan(plan, context)
 
         rounds = []
+        round_diagnostics: list[dict[str, Any]] = []
         context = self._execution_context(plan)
         client = self._assembly_client()
         seen_conflicts: dict[str, int] = {}
         accepted: tuple[ExecutionContext, dict[str, Any] | None] | None = None
         last_accepted: dict[str, Any] | None = None
         previous_source: str | None = None
-        for round_number in range(1, _MAX_ASSEMBLY_REPLANS + 2):
+        assembly_stage = plan.metadata.get("assembly_stage")
+        default_replans = _MAX_PLAN_REPLANS if assembly_stage == "plan" else _MAX_ASSEMBLY_REPLANS
+        raw_limit = plan.metadata.get("max_replans")
+        max_replans = default_replans if raw_limit is None else max(0, int(raw_limit))
+        raw_diag = plan.metadata.get("diagnostics_path")
+        diag_path = Path(raw_diag) if raw_diag else None
+        started = time.monotonic()
+        for round_number in range(1, max_replans + 2):
             budget = {
                 "used": round_number - 1,
-                "remaining": _MAX_ASSEMBLY_REPLANS - (round_number - 1),
-                "limit": _MAX_ASSEMBLY_REPLANS,
+                "remaining": max_replans - (round_number - 1),
+                "limit": max_replans,
             }
+            logger.info(
+                "[assembly round %d/%d] start stage=%s remaining_replans=%d",
+                round_number, max_replans + 1, assembly_stage or "plan", budget["remaining"],
+            )
             with observation("Assembly Round", {"round": round_number, "replan_budget": budget}) as span:
                 context.variables["_assembly_client"] = client
+                context.variables["_assembly_round"] = round_number
+                context.variables["_assembly_max_replans"] = max_replans
+                context.variables["_assembly_started"] = started
+                context.variables["_assembly_completed_rounds"] = round_diagnostics
                 before = client.model_calls
                 await self._execute_steps(plan, context)
                 previous = context.artifacts.get(f"{plan.session_id}_planner", {}).get("assembly_plan")
@@ -2187,6 +2265,40 @@ class Orchestrator:
                 current["replan_budget"] = budget
                 current["route"] = route
                 rounds.append(current)
+                round_diagnostics.append(_compact_round_diagnostics(current, conflict))
+                logger.info(
+                    "[assembly round %d/%d] action=%s source=%s target=%s calls=%d retries=%d stop=%s%s",
+                    round_number,
+                    max_replans + 1,
+                    route["action"],
+                    route.get("source") or "-",
+                    route.get("target") or "-",
+                    current["model_calls"],
+                    current["retries_within_round"],
+                    route.get("stop_reason") or "-",
+                    f" reason={str(route['reason'])[:200]}" if route.get("reason") else "",
+                )
+                if diag_path is not None:
+                    diag_status = (
+                        "running" if route["action"] == "replan"
+                        else "ok" if route["action"] == "complete"
+                        else "failed"
+                    )
+                    _write_assembly_diagnostics(diag_path, {
+                        "schema_version": 1,
+                        "status": diag_status,
+                        "session_id": plan.session_id,
+                        "prompt": plan.user_prompt,
+                        "stage": assembly_stage or "plan",
+                        "updated_at": datetime.now().isoformat(timespec="seconds"),
+                        "elapsed_s": round(time.monotonic() - started, 2),
+                        "round": round_number,
+                        "max_replans": max_replans,
+                        "model_calls_total": sum(item["model_calls"] for item in rounds),
+                        "stop_reason": route.get("stop_reason") or route["action"],
+                        "failure_kind": route.get("failure_kind"),
+                        "rounds": list(round_diagnostics),
+                    })
                 if span is not None:
                     span.update(output={
                         "route": route,
@@ -2212,12 +2324,19 @@ class Orchestrator:
             context.variables["_assembly_cache"] = cache
             if intent := review.get("layout_intent"):
                 context.variables["_visual_layout_intent"] = intent
-        context.variables.pop("_assembly_cache", None)
-        context.variables.pop("_visual_layout_intent", None)
+        for key in (
+            "_assembly_cache",
+            "_visual_layout_intent",
+            "_assembly_round",
+            "_assembly_max_replans",
+            "_assembly_started",
+            "_assembly_completed_rounds",
+        ):
+            context.variables.pop(key, None)
         final_route = rounds[-1]["route"]
         context.metadata["assembly_repair"] = {
             "replans": len(rounds) - 1,
-            "max_replans": _MAX_ASSEMBLY_REPLANS,
+            "max_replans": max_replans,
             "model_calls": sum(item["model_calls"] for item in rounds),
             "retry_calls": rounds[0]["retries_within_round"] + sum(item["model_calls"] for item in rounds[1:]),
             "stop_reason": final_route.get("stop_reason") or final_route["action"],
@@ -2329,7 +2448,54 @@ class Orchestrator:
                         context.metadata["unfinished"] = str(exc)
                         sample["status"] = step.status.value
                 self._record_node(plan, step, context, sample)
-                if plan.branch == PipelineBranch.ASSEMBLY and assembly_stage:
+                if plan.branch == PipelineBranch.ASSEMBLY:
+                    round_num = int(context.variables.get("_assembly_round", 1))
+                    err_detail = (
+                        f" err={str(step.error)[:160]}" if step.error
+                        else f" first_err={str(sample['first_error'])[:160]}" if sample.get("first_error")
+                        else ""
+                    )
+                    logger.info(
+                        "[assembly r%d] %s status=%s outcome=%s calls=%d dur=%.1fs%s",
+                        round_num,
+                        step.key or step.name,
+                        step.status.value,
+                        step.outcome or "-",
+                        int(sample.get("model_calls", 0)),
+                        float(sample.get("elapsed_s", 0.0)),
+                        err_detail,
+                    )
+                    if raw_diag := context.variables.get("diagnostics_path"):
+                        nodes_list = context.metadata.get("nodes") or []
+                        started_ts = context.variables.get("_assembly_started")
+                        elapsed_s = round(time.monotonic() - started_ts, 2) if started_ts is not None else None
+                        _write_assembly_diagnostics(Path(raw_diag), {
+                            "schema_version": 1,
+                            "status": "running",
+                            "session_id": plan.session_id,
+                            "prompt": plan.user_prompt,
+                            "stage": assembly_stage or "plan",
+                            "updated_at": datetime.now().isoformat(timespec="seconds"),
+                            "elapsed_s": elapsed_s,
+                            "round": round_num,
+                            "max_replans": int(context.variables.get("_assembly_max_replans", _MAX_ASSEMBLY_REPLANS)),
+                            "model_calls_total": client.model_calls if client is not None else 0,
+                            "rounds": list(context.variables.get("_assembly_completed_rounds") or []),
+                            "current_round": {
+                                "round": round_num,
+                                "steps_completed": settled,
+                                "steps_total": len(plan.steps),
+                                "last_step": _compact_node(nodes_list[-1]) if nodes_list else {
+                                    "key": step.key, "name": step.name, "status": step.status.value,
+                                    "outcome": step.outcome, "error": step.error,
+                                },
+                                "validation_errors": list(
+                                    (context.metadata.get("assembly_planning") or {}).get("validation_errors") or []
+                                ),
+                                "nodes": [_compact_node(n) for n in nodes_list],
+                            },
+                        })
+                if plan.branch == PipelineBranch.ASSEMBLY and assembly_geometry:
                     # Persist a resumable position after every settled node, so a
                     # crash loses at most the node in flight.
                     context.metadata["_completed_steps"] = [

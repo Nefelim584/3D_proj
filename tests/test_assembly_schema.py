@@ -187,3 +187,26 @@ def test_mesh_grammar_keeps_fractional_coordinates_expressible():
     mesh = next(spec["properties"] for spec in _variants() if "vertices" in spec["properties"])
     assert mesh["vertices"]["items"]["items"]["type"] == "number"
     assert mesh["faces"]["items"]["items"]["type"] == "integer"
+
+
+def test_geometry_fragment_and_placements_schemas_support_method_narrowing_and_no_refusal() -> None:
+    """FIX-30: A2/A4 schemas can drop refusal branches and narrow geometry variants to decided_method."""
+    from shapeforge.assembly_schema import fragment_schema, placements_schema
+    from shapeforge.geometry_recipe import Feature
+
+    rev = geometry_schema("handle", revolve_axes=["z"], decided_method="revolve", allow_refusal=False)["anyOf"]
+    assert not any("refusal" in v["properties"] for v in rev)
+    base_ops = {v["properties"]["base"]["properties"]["op"]["const"] for v in rev if "base" in v["properties"]}
+    assert base_ops == {"revolve"}
+    assert any(v["properties"].get("method") == {"const": "features"} for v in rev)
+
+    ext = geometry_schema("head", revolve_axes=["z"], decided_method="extrude", allow_refusal=False)["anyOf"]
+    assert not any("refusal" in v["properties"] for v in ext)
+    ext_ops = {v["properties"]["base"]["properties"]["op"]["const"] for v in ext if "base" in v["properties"]}
+    assert ext_ops == {"extrude", "curve_extrude"}
+
+    frag = fragment_schema(Feature(id="core", op="extrude", inputs={}, result="body"), [], allow_refusal=False)
+    assert "anyOf" not in frag and "params" in frag["properties"]
+
+    place = placements_schema(["handle"], {}, allow_refusal=False)
+    assert "anyOf" not in place and "joints" in place["properties"]

@@ -38,6 +38,7 @@ SCENE_SCHEMA_VERSION = 1
 ASSEMBLY_BLEND_FILENAME = "assembly.blend"
 ASSEMBLY_GLB_FILENAME = "assembly.glb"
 ASSEMBLY_RENDER_FILENAME = "assembly_render.png"
+ASSEMBLY_MATERIALS_FILENAME = "assembly_materials.json"
 
 DEFAULT_RENDER_SETTINGS: dict[str, Any] = {
     "render": {
@@ -47,7 +48,7 @@ DEFAULT_RENDER_SETTINGS: dict[str, Any] = {
         "samples": 128,
         "denoise": True,
     },
-    "camera": {"direction": [0.35, -0.5, 0.95], "focal_length": 50.0},
+    "camera": {"direction": [0.65, -0.85, 0.5], "focal_length": 50.0},
     "lighting": {"rig": "THREE_POINT", "params": {}},
 }
 
@@ -63,6 +64,17 @@ _RECIPE_FLOAT32_TOLERANCE_M = 1e-6
 # record that it regenerates offline.
 _RECIPE_GEOMETRY_KEYS = frozenset({"method", "recipe", "vertices_m", "faces", "surfaces", "costs"})
 _RECIPE_ONLY_GEOMETRY_KEYS = frozenset({"method", "recipe"})
+_F21_OPTIONAL_KEYS = frozenset({
+    "uvs",
+    "bake_uvs",
+    "profile_uvs",
+    "tangents",
+    "normals",
+    "seams",
+    "uv_metadata",
+    "surface_groups",
+    "surface_names",
+})
 
 
 class AssemblySceneError(ValueError):
@@ -74,6 +86,7 @@ class ScenePart:
     part_id: str
     geometry: dict[str, Any]
     material: dict[str, Any]
+    material_graph: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +120,7 @@ class AssemblyScene:
                     "part_id": part.part_id,
                     "geometry": dict(part.geometry),
                     "material": dict(part.material),
+                    **({"material_graph": dict(part.material_graph)} if part.material_graph is not None else {}),
                 }
                 for part in (self.parts[part.id] for part in self.plan.parts)
             ],
@@ -208,7 +222,8 @@ def parse_scene_document(
     declared = {part.id: part for part in plan.parts}
     for index, raw in enumerate(raw_parts):
         part = _object(raw, f"parts[{index}]")
-        _keys(part, f"parts[{index}]", {"part_id", "geometry", "material"})
+        part_keys = {"part_id", "geometry", "material"} | ({"material_graph"} & set(part))
+        _keys(part, f"parts[{index}]", part_keys)
         part_id = part["part_id"]
         if not isinstance(part_id, str) or part_id not in declared:
             raise AssemblySceneError(f"scene part {part_id!r} is not declared by the plan")
@@ -219,7 +234,24 @@ def parse_scene_document(
             material = parse_part_material(part["material"]).to_dict()
         except ValueError as exc:
             raise AssemblySceneError(f"material for part {part_id!r} is invalid: {exc}") from None
-        parts[part_id] = ScenePart(part_id, geometry, material)
+        material_graph: dict[str, Any] | None = None
+        if "material_graph" in part and part["material_graph"] is not None:
+            from .material_graph import (
+                MaterialGraphError,
+                compile_material_recipe,
+                parse_material_graph,
+                parse_material_recipe,
+            )
+
+            raw_mg = part["material_graph"]
+            try:
+                if isinstance(raw_mg, dict) and "nodes" in raw_mg and "links" in raw_mg:
+                    material_graph = parse_material_graph(raw_mg).to_dict()
+                else:
+                    material_graph = compile_material_recipe(parse_material_recipe(raw_mg)).to_dict()
+            except (MaterialGraphError, ValueError) as exc:
+                raise AssemblySceneError(f"material_graph for part {part_id!r} is invalid: {exc}") from None
+        parts[part_id] = ScenePart(part_id, geometry, material, material_graph=material_graph)
     missing = sorted(set(declared) - set(parts))
     if missing:
         raise AssemblySceneError(f"scene is missing part(s): {', '.join(missing)}")
@@ -325,23 +357,78 @@ async def export_scene(
             worker = await client.call("health_check")
             await client.call("clear_scene")
             part_sizes = {part.id: part.size_m for part in scene.plan.parts}
+            max_bake_side = bake_side(scene)
+            part_uv_bundles: dict[str, dict[str, Any]] = {}
+            uv_reports: dict[str, dict[str, Any]] = {}
+            part_resolutions: dict[str, int] = {}
+            for part_id, part in scene.parts.items():
+                has_graph_tex = bool(
+                    part.material_graph
+                    and any(
+                        not ch.get("is_constant", True)
+                        for k, ch in part.material_graph.get("outputs", {}).items()
+                        if k in ("base_color", "roughness", "metallic", "normal")
+                    )
+                )
+                if (part.material.get("texture") is None and not has_graph_tex) or "instances" in part.geometry:
+                    continue
+                meta = part.geometry.get("uv_metadata") or {}
+                if "bake_uvs" in part.geometry or meta.get("layer_name") == "SF_BakeUV":
+                    meta_side = meta.get("atlas_size")
+                    if (
+                        isinstance(meta_side, int)
+                        and not isinstance(meta_side, bool)
+                        and 1 <= meta_side <= max_bake_side
+                    ):
+                        part_uv_bundles[part_id] = {"atlas_size": meta_side}
+                    continue
+                bundle = _prepare_part_uvs(part.geometry, part_id, max_bake_side)
+                if bundle is not None:
+                    part_uv_bundles[part_id] = bundle
+                    uv_reports[part_id] = {
+                        "uv_map": bundle["uv_map"].to_dict(),
+                        "atlas": bundle["atlas"].to_dict(),
+                        "quality": bundle["quality"].to_dict(),
+                        "glb_slots": bundle["glb_slots"].to_dict(),
+                    }
+
             object_names = []
             for instance in scene.instances:
                 part = scene.parts[instance.part]
                 size = part_sizes[instance.part]
-                result = await client.call("add_custom_mesh", {
+                mesh_payload = blender_input(part.geometry, [s / 2 for s in size])
+                bundle = part_uv_bundles.get(instance.part)
+                if bundle is not None and "uv_map" in bundle:
+                    mesh_payload.setdefault(
+                        "bake_uvs", [[u, v] for u, v in bundle["uv_map"].corner_uvs],
+                    )
+                    mesh_payload.setdefault(
+                        "profile_uvs", [[u, v] for u, v in bundle["profile_uvs"]],
+                    )
+                    mesh_payload.setdefault(
+                        "seams", [[a, b] for a, b in bundle["uv_map"].seams],
+                    )
+                custom_mesh_call: dict[str, Any] = {
                     "name": f"inst_{instance.id}",
-                    **blender_input(part.geometry, [s / 2 for s in size]),
+                    **mesh_payload,
                     "smooth_angle": 40.0,
                     "transform": {
                         "location": list(instance.location),
                         "rotation": list(instance.rotation),
                     },
                     "part_material": part.material,
-                })
+                }
+                if part.material_graph is not None:
+                    custom_mesh_call["material_graph"] = part.material_graph
+                result = await client.call("add_custom_mesh", custom_mesh_call)
                 object_names.append(result["object_id"])
+                if bundle is not None:
+                    sized = bundle["atlas"].atlas_size if "atlas" in bundle else bundle.get("atlas_size")
+                    if isinstance(sized, int) and sized < max_bake_side:
+                        part_resolutions[result["object_id"]] = sized
 
             lo, hi = scene.bounds_min, scene.bounds_max
+            ground_scale = min(max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1.0) * 8.0, 5000.0)
             await client.call("add_primitive", {
                 "type": "PLANE",
                 "name": "Ground",
@@ -349,11 +436,7 @@ async def export_scene(
                     "location": [
                         (lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2] - 0.001,
                     ],
-                    "scale": [
-                        max(hi[0] - lo[0], 1.0) / 2 + 1.0,
-                        max(hi[1] - lo[1], 1.0) / 2 + 1.0,
-                        1.0,
-                    ],
+                    "scale": [ground_scale, ground_scale, 1.0],
                 },
             })
 
@@ -377,11 +460,14 @@ async def export_scene(
             check_artifact_size(render_candidate, "preview")
             await client.call("export", {"path": str(blend_candidate), "format": "BLEND"})
             check_artifact_size(blend_candidate, "BLEND")
-            await client.call(
-                "export_part_materials_glb",
-                {"path": str(glb_candidate), "objects": object_names,
-                 "resolution": bake_side(scene)},
-            )
+            glb_export_params: dict[str, Any] = {
+                "path": str(glb_candidate),
+                "objects": object_names,
+                "resolution": max_bake_side,
+            }
+            if part_resolutions:
+                glb_export_params["part_resolutions"] = part_resolutions
+            glb_export_result = await client.call("export_part_materials_glb", glb_export_params)
             check_artifact_size(glb_candidate, "GLB")
         finally:
             await client.stop_daemon()
@@ -407,7 +493,21 @@ async def export_scene(
         glb_candidate.replace(glb)
         render_candidate.replace(render)
 
-    return {
+    materials_sidecar: Path | None = None
+    graph_entries = {
+        part.part_id: part.material_graph
+        for part in scene.parts.values()
+        if part.material_graph is not None
+    }
+    if graph_entries:
+        from .material_graph import parse_material_graph, save_material_sidecar
+
+        materials_sidecar = save_material_sidecar(
+            output_dir / ASSEMBLY_MATERIALS_FILENAME,
+            {pid: parse_material_graph(g) for pid, g in graph_entries.items()},
+        )
+
+    output_record: dict[str, Any] = {
         "blend": str(blend),
         "glb": str(glb),
         "render": str(render),
@@ -419,6 +519,19 @@ async def export_scene(
         "objects": object_names,
         "exported_glb": exported.to_dict(),
     }
+    if materials_sidecar is not None:
+        output_record["materials_sidecar"] = str(materials_sidecar)
+    if uv_reports:
+        output_record["uv_reports"] = uv_reports
+    if isinstance(glb_export_result, dict) and glb_export_result.get("objects"):
+        slots_by_obj = {
+            item["object_id"]: item["glb_slots"]
+            for item in glb_export_result["objects"]
+            if isinstance(item, dict) and item.get("glb_slots")
+        }
+        if slots_by_obj:
+            output_record["glb_slots"] = slots_by_obj
+    return output_record
 
 
 # --- document helpers ------------------------------------------------------
@@ -512,7 +625,7 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
     # ``soft`` records the accepted simulation: solver, frame and the render
     # parameters. The arrays remain the source of truth, so the snapshot is kept
     # as provenance rather than replayed into a different mesh.
-    allowed = {"method", "vertices_m", "faces", "operations", "fit", "tessellation", "soft"}
+    allowed = {"method", "vertices_m", "faces", "operations", "fit", "tessellation", "soft"} | _F21_OPTIONAL_KEYS
     unexpected = set(geometry) - allowed
     if unexpected:
         raise AssemblySceneError(f"geometry for {part_id!r} has unexpected field(s): {', '.join(sorted(unexpected))}")
@@ -567,7 +680,170 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
         cleaned["tessellation"] = _check_tessellation(geometry["tessellation"], part_id)
     if "soft" in geometry:
         cleaned["soft"] = _check_soft(geometry["soft"], part_id)
+    cleaned.update(_check_uv_attributes(geometry, vertices, faces, part_id))
     return cleaned
+
+
+def _prepare_part_uvs(geometry: dict[str, Any], part_id: str, max_side: int) -> dict[str, Any] | None:
+    """Build deterministic metric F21 UVs for a textured part before Blender baking."""
+    from .uv_mapping import build_part_uvs, surface_labels_from_map
+
+    vertices = geometry.get("vertices_m")
+    faces = geometry.get("faces")
+    if not isinstance(vertices, list) or not isinstance(faces, list) or not vertices or not faces:
+        return None
+    if any(not isinstance(face, (list, tuple)) or len(face) != 3 for face in faces):
+        return None
+    surfaces = geometry.get("surfaces") if isinstance(geometry.get("surfaces"), dict) else None
+    labels = surface_labels_from_map(len(faces), surfaces)
+    method = "auto"
+    axis = "z"
+    grid_widths: list[int] | None = None
+    grid_distances: list[float] | None = None
+    grid_closed = False
+
+    if geometry.get("method") == "procedural":
+        ops = geometry.get("operations") or []
+        if ops and isinstance(ops[0], dict):
+            first_op = ops[0].get("op")
+            axis = str(ops[0].get("axis", "z")) if ops[0].get("axis") in ("x", "y", "z") else "z"
+            if first_op == "revolve":
+                method = "revolve"
+            elif first_op == "loft":
+                method = "sweep"
+    elif geometry.get("method") == "recipe":
+        recipe = geometry.get("recipe") or {}
+        ops = recipe.get("operations") or []
+        by_id = {op.get("id"): op for op in ops if isinstance(op, dict)}
+        out_op = by_id.get(recipe.get("output"))
+        if isinstance(out_op, dict):
+            op_name = out_op.get("op")
+            params = out_op.get("params") or {}
+            if params.get("axis") in ("x", "y", "z"):
+                axis = str(params["axis"])
+            if op_name == "revolve":
+                method = "revolve"
+            elif op_name in ("sweep", "advanced_loft"):
+                method = "sweep"
+        if surfaces:
+            wall_outer = surfaces.get("wall:outer")
+            param = wall_outer.get("parameterization") if isinstance(wall_outer, dict) else None
+            if isinstance(param, dict) and isinstance(param.get("s_m"), list):
+                widths: list[int] = []
+                for wall_key in ("wall:outer", *(k for k in sorted(surfaces) if k.startswith("hole:"))):
+                    entry = surfaces.get(wall_key)
+                    p = entry.get("parameterization") if isinstance(entry, dict) else None
+                    rings = p.get("rings") if isinstance(p, dict) else None
+                    if isinstance(rings, list) and rings and isinstance(rings[0], list) and len(rings[0]) >= 4:
+                        widths.append(len(rings[0]) - 1)
+                if widths:
+                    grid_widths = widths
+                    grid_distances = [float(s) for s in param["s_m"]]
+                    grid_closed = bool(param.get("closed", False))
+                    method = "sweep"
+
+    return build_part_uvs(
+        vertices,
+        faces,
+        labels,
+        method=method,
+        axis=axis,
+        grid_widths=grid_widths,
+        grid_distances=grid_distances,
+        grid_closed=grid_closed,
+        max_atlas_side=max_side,
+        enforce_profile_cap=True,
+        base_material_name=f"part_{part_id}",
+    )
+
+
+def _check_uv_attributes(
+    geometry: dict[str, Any],
+    vertices: list[Any],
+    faces: list[Any],
+    part_id: str,
+) -> dict[str, Any]:
+    """Validate optional F21 UV, tangent, normal, seam and surface-group arrays."""
+    present = _F21_OPTIONAL_KEYS & set(geometry)
+    if not present:
+        return {}
+    from .uv_mapping import topology_digest
+
+    out: dict[str, Any] = {}
+    corner_count = len(faces) * 3
+    for key in ("uvs", "bake_uvs", "profile_uvs"):
+        if key not in geometry:
+            continue
+        raw = geometry[key]
+        if not isinstance(raw, list) or len(raw) not in (corner_count, len(vertices)):
+            raise AssemblySceneError(
+                f"{key} for part {part_id!r} must have {corner_count} corner or {len(vertices)} vertex pairs"
+            )
+        cleaned_uvs: list[list[float]] = []
+        for idx, pair in enumerate(raw):
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise AssemblySceneError(f"{key}[{idx}] for part {part_id!r} must be a 2-number [u, v] pair")
+            u, v = pair[0], pair[1]
+            if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in (u, v)):
+                raise AssemblySceneError(f"{key}[{idx}] for part {part_id!r} must contain finite numbers")
+            cleaned_uvs.append([float(u), float(v)])
+        out[key] = cleaned_uvs
+    if "normals" in geometry:
+        raw_n = geometry["normals"]
+        if not isinstance(raw_n, list) or len(raw_n) != len(vertices):
+            raise AssemblySceneError(f"normals for part {part_id!r} must have one triple per vertex")
+        out["normals"] = [list(_vec3(item, f"normals[{idx}]")) for idx, item in enumerate(raw_n)]
+    if "tangents" in geometry:
+        raw_t = geometry["tangents"]
+        if not isinstance(raw_t, list) or len(raw_t) != len(vertices):
+            raise AssemblySceneError(f"tangents for part {part_id!r} must have one 4-vector per vertex")
+        cleaned_t: list[list[float]] = []
+        for idx, vec in enumerate(raw_t):
+            if not isinstance(vec, (list, tuple)) or len(vec) != 4:
+                raise AssemblySceneError(f"tangents[{idx}] for part {part_id!r} must be [tx, ty, tz, sign]")
+            if any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in vec):
+                raise AssemblySceneError(f"tangents[{idx}] for part {part_id!r} must contain finite numbers")
+            tx, ty, tz, w = float(vec[0]), float(vec[1]), float(vec[2]), float(vec[3])
+            if abs(math.sqrt(tx * tx + ty * ty + tz * tz) - 1.0) > 1e-2 or abs(abs(w) - 1.0) > 1e-4:
+                raise AssemblySceneError(f"tangents[{idx}] for part {part_id!r} must be unit-length with sign +/-1")
+            cleaned_t.append([tx, ty, tz, w])
+        out["tangents"] = cleaned_t
+    if "seams" in geometry:
+        raw_s = geometry["seams"]
+        if not isinstance(raw_s, list) or len(raw_s) > corner_count:
+            raise AssemblySceneError(f"seams for part {part_id!r} must be a list of edge index pairs")
+        cleaned_s: list[list[int]] = []
+        for idx, edge in enumerate(raw_s):
+            if (
+                not isinstance(edge, (list, tuple))
+                or len(edge) != 2
+                or any(type(v) is not int or not 0 <= v < len(vertices) for v in edge)
+            ):
+                raise AssemblySceneError(f"seams[{idx}] for part {part_id!r} must reference two valid vertices")
+            cleaned_s.append([edge[0], edge[1]])
+        out["seams"] = cleaned_s
+    if "surface_groups" in geometry or "surface_names" in geometry:
+        groups = geometry.get("surface_groups")
+        names = geometry.get("surface_names")
+        if not isinstance(groups, list) or len(groups) != len(faces) or not isinstance(names, list) or not names:
+            raise AssemblySceneError(f"surface_groups and surface_names for part {part_id!r} are malformed")
+        if any(type(g) is not int or not 0 <= g < len(names) for g in groups):
+            raise AssemblySceneError(f"surface_groups for part {part_id!r} references out-of-range surface_names")
+        if any(not isinstance(n, str) or not n for n in names):
+            raise AssemblySceneError(f"surface_names for part {part_id!r} must contain non-empty strings")
+        out["surface_groups"] = list(groups)
+        out["surface_names"] = list(names)
+    if "uv_metadata" in geometry:
+        meta = _object(geometry["uv_metadata"], f"uv_metadata for part {part_id!r}")
+        expected_digest = topology_digest(vertices, faces)
+        recorded_digest = meta.get("topology_digest")
+        if recorded_digest is not None and recorded_digest != expected_digest:
+            raise AssemblySceneError(
+                f"uv_metadata for part {part_id!r} is stale after topology change "
+                f"(expected {expected_digest[:12]}, got {str(recorded_digest)[:12]})"
+            )
+        out["uv_metadata"] = dict(meta)
+    return out
 
 
 def _check_soft(value: object, part_id: str) -> dict[str, Any]:
@@ -599,10 +875,10 @@ def _parse_recipe_geometry(
     record (``method`` and ``recipe`` alone) is regenerated the same way, which
     is the offline path that needs no cached arrays at all.
     """
-    keys = set(geometry)
-    if keys == _RECIPE_ONLY_GEOMETRY_KEYS:
+    base_keys = set(geometry) - _F21_OPTIONAL_KEYS
+    if base_keys == _RECIPE_ONLY_GEOMETRY_KEYS:
         cached = False
-    elif keys in (_RECIPE_GEOMETRY_KEYS, _RECIPE_GEOMETRY_KEYS | {"instances"}):
+    elif base_keys in (_RECIPE_GEOMETRY_KEYS, _RECIPE_GEOMETRY_KEYS | {"instances"}):
         cached = True
     else:
         raise AssemblySceneError(
@@ -622,9 +898,12 @@ def _parse_recipe_geometry(
     if regenerated.get("method") != "recipe":
         raise AssemblySceneError(f"recipe for part {part_id!r} did not compile to a recipe geometry")
     if cached:
-        if set(regenerated) != keys or regenerated.get("instances") != geometry.get("instances"):
+        if set(regenerated) != base_keys or regenerated.get("instances") != geometry.get("instances"):
             raise AssemblySceneError(f"cached instances for part {part_id!r} are stale")
         _check_cached_recipe(regenerated, geometry, part_id, dense=dense)
+    extra = _check_uv_attributes(geometry, regenerated["vertices_m"], regenerated["faces"], part_id)
+    if extra:
+        regenerated = {**regenerated, **extra}
     # ``build_recipe`` already rejects a bad graph, an unknown or unbounded
     # parameter, a mesh that is not closed and outward-wound, an anchor off the
     # surface, and a body whose origin or size disagrees with the part. Nothing

@@ -411,24 +411,103 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
             mesh.use_auto_smooth = True
             mesh.auto_smooth_angle = angle
 
+    def _assign_uv_layer(layer_name: str, coords: list[Any]) -> Any:
+        uv_layer = mesh.uv_layers.new(name=layer_name)
+        if len(coords) == len(mesh.loops):
+            for loop_idx, uv in enumerate(coords):
+                uv_layer.data[loop_idx].uv = (float(uv[0]), float(uv[1]))
+        else:
+            for face in mesh.polygons:
+                for loop_idx in face.loop_indices:
+                    vert_idx = mesh.loops[loop_idx].vertex_index
+                    if vert_idx < len(coords):
+                        uv_layer.data[loop_idx].uv = (float(coords[vert_idx][0]), float(coords[vert_idx][1]))
+        return uv_layer
+
+    authored_uv_name = params.get("uv_layer") or "UVMap"
     if uvs:
-        uv_layer = mesh.uv_layers.new(name="UVMap")
-        for i, face in enumerate(mesh.polygons):
-            for j, loop_idx in enumerate(face.loop_indices):
-                vert_idx = mesh.loops[loop_idx].vertex_index
-                if vert_idx < len(uvs):
-                    uv_layer.data[loop_idx].uv = uvs[vert_idx]
+        authored_layer = _assign_uv_layer(str(authored_uv_name), uvs)
+        mesh.uv_layers.active = authored_layer
+
+    bake_uvs = params.get("bake_uvs")
+    if bake_uvs:
+        from shapeforge.blender.part_material import BAKE_UV_LAYER_NAME
+
+        _assign_uv_layer(BAKE_UV_LAYER_NAME, bake_uvs)
 
     if normals:
         mesh.normals_split_custom_set_from_vertices(normals)
-        mesh.use_auto_smooth = True
+        if hasattr(mesh, "use_auto_smooth"):
+            mesh.use_auto_smooth = True
 
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
 
+    if params.get("seams"):
+        from shapeforge.blender.part_material import apply_seams
+
+        apply_seams(obj, params["seams"])
+
+    if params.get("profile_uvs"):
+        from shapeforge.blender.part_material import bind_profile_coordinates
+
+        bind_profile_coordinates(obj, params["profile_uvs"])
+
     _apply_transform(obj, transform)
 
-    if part_spec is not None:
+    material_graph_value = params.get("material_graph")
+    region_materials_value = params.get("region_materials")
+    texture_paths_value = params.get("texture_paths")
+
+    if region_materials_value is not None:
+        from shapeforge.blender.material_graph import assign_region_materials, create_graph_material
+        from shapeforge.blender.part_material import material_node_types
+        from shapeforge.material_graph import RegionAssignment
+
+        try:
+            mats_raw = region_materials_value.get("materials", {})
+            assignments_raw = region_materials_value.get("assignments", [])
+            face_labels = region_materials_value.get("face_labels")
+            if face_labels is None:
+                groups = region_materials_value.get("surface_groups", [])
+                s_names = region_materials_value.get("surface_names", [])
+                face_labels = [s_names[idx] for idx in groups]
+            compiled_mats = {
+                str(mid): create_graph_material(spec, reuse_shared=True, texture_paths=texture_paths_value)
+                for mid, spec in mats_raw.items()
+            }
+            default_mat = (
+                create_graph_material(material_graph_value, reuse_shared=True, texture_paths=texture_paths_value)
+                if material_graph_value is not None
+                else None
+            )
+            assignments = [
+                RegionAssignment(region=item["region"], material_id=item["material_id"])
+                for item in assignments_raw
+            ]
+            assign_region_materials(obj, assignments, compiled_mats, face_labels, default_material=default_mat)
+            if obj.data.materials:
+                part_material = obj.data.materials[0]
+                node_types = material_node_types(part_material)
+        except Exception as exc:
+            bpy.data.objects.remove(obj, do_unlink=True)
+            bpy.data.meshes.remove(mesh, do_unlink=True)
+            raise JsonRpcError(EXECUTION_FAILED, f"Failed to build region materials: {exc}") from exc
+    elif material_graph_value is not None:
+        from shapeforge.blender.material_graph import create_graph_material
+        from shapeforge.blender.part_material import assign_part_material, material_node_types
+
+        try:
+            part_material = create_graph_material(
+                material_graph_value, reuse_shared=True, texture_paths=texture_paths_value,
+            )
+            assign_part_material(obj, part_material)
+            node_types = material_node_types(part_material)
+        except Exception as exc:
+            bpy.data.objects.remove(obj, do_unlink=True)
+            bpy.data.meshes.remove(mesh, do_unlink=True)
+            raise JsonRpcError(EXECUTION_FAILED, f"Failed to build material graph: {exc}") from exc
+    elif part_spec is not None:
         from shapeforge.blender.part_material import (
             assign_part_material,
             create_part_material,
@@ -459,10 +538,11 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
 
         attach(obj, params["instances"], params.get("array_tree"))
     result = {"object_id": obj.name, "vertex_count": len(vertices), "face_count": len(faces)}
-    if part_spec is not None and part_material is not None:
+    if part_material is not None:
         result["material"] = part_material.name
-        result["part_material"] = part_spec.to_dict()
         result["material_node_types"] = node_types
+        if part_spec is not None:
+            result["part_material"] = part_spec.to_dict()
     return result
 
 
@@ -929,6 +1009,13 @@ def set_camera(params: dict[str, Any]) -> dict[str, Any]:
     return {"camera": cam.name}
 
 
+def _aim_at_origin(obj: Any) -> None:
+    """Rotate a light so its local -Z emission axis aims from its location toward the origin."""
+    direction = Vector((0.0, 0.0, 0.0)) - Vector(obj.location)
+    if direction.length > 1e-9:
+        obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+
+
 @register_method("set_lighting")
 def set_lighting(params: dict[str, Any]) -> dict[str, Any]:
     """Set up lighting rig."""
@@ -943,26 +1030,33 @@ def set_lighting(params: dict[str, Any]) -> dict[str, Any]:
     lights = []
 
     if rig == "THREE_POINT":
-        # Key light
-        bpy.ops.object.light_add(type="SUN", location=(5, 5, 10))
+        # Key light: directional studio sun from front-left-above (~43° elevation),
+        # casting a diagonal grounding shadow toward back-right.
+        bpy.ops.object.light_add(type="SUN", location=(-4.0, -5.0, 6.0))
         key = bpy.context.active_object
         key.name = "KeyLight"
         key.data.energy = rig_params.get("key_energy", 5.0)
+        key.data.angle = math.radians(5.0)
+        _aim_at_origin(key)
         lights.append(key.name)
 
-        # Fill light
-        bpy.ops.object.light_add(type="AREA", location=(-5, 2, 5))
+        # Fill light: soft broad area from front-right-above, aimed at the subject.
+        bpy.ops.object.light_add(type="AREA", location=(5.0, -3.0, 4.0))
         fill = bpy.context.active_object
         fill.name = "FillLight"
-        fill.data.energy = rig_params.get("fill_energy", 2.0)
-        fill.data.size = 3
+        fill.data.energy = rig_params.get("fill_energy", 150.0)
+        fill.data.size = 4.0
+        _aim_at_origin(fill)
         lights.append(fill.name)
 
-        # Rim light
-        bpy.ops.object.light_add(type="SPOT", location=(0, -8, 5))
+        # Rim light: back-left spot separating the silhouette from the backdrop.
+        bpy.ops.object.light_add(type="SPOT", location=(-2.0, 6.0, 5.0))
         rim = bpy.context.active_object
         rim.name = "RimLight"
-        rim.data.energy = rig_params.get("rim_energy", 3.0)
+        rim.data.energy = rig_params.get("rim_energy", 250.0)
+        rim.data.spot_size = math.radians(60.0)
+        rim.data.spot_blend = 0.5
+        _aim_at_origin(rim)
         lights.append(rim.name)
 
     elif rig == "HDRI":
@@ -1155,8 +1249,11 @@ def export_part_materials_glb_op(params: dict[str, Any]) -> dict[str, Any]:
     resolution = params.get("resolution", 512)
     if isinstance(resolution, bool) or not isinstance(resolution, int):
         raise JsonRpcError(INVALID_PARAMETER, "resolution must be an integer")
+    part_resolutions = params.get("part_resolutions")
     try:
-        result = export_part_materials_glb(path, objects_value, resolution=resolution)
+        result = export_part_materials_glb(
+            path, objects_value, resolution=resolution, part_resolutions=part_resolutions,
+        )
     except ValueError as exc:
         raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
     except Exception as exc:
