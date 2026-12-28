@@ -1357,6 +1357,26 @@ def bake_pbr_job_op(params: dict[str, Any]) -> dict[str, Any]:
         raise JsonRpcError(EXECUTION_FAILED, f"Bake job failed: {exc}") from exc
 
 
+@register_method("render_review_bundle")
+def render_review_bundle_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Execute one F26 multi-pass ReviewBundle render on the live Blender scene."""
+    from shapeforge.blender.review_bundle import execute_review_bundle
+    from shapeforge.review_bundle import ReviewBundleError
+
+    req = params.get("request")
+    output_dir = params.get("output_dir")
+    if not isinstance(req, dict):
+        raise JsonRpcError(INVALID_PARAMETER, "request must be an object")
+    if not isinstance(output_dir, str) or not output_dir:
+        raise JsonRpcError(INVALID_PARAMETER, "output_dir is required")
+    try:
+        return execute_review_bundle(req, output_dir=Path(output_dir))
+    except (ReviewBundleError, ValueError) as exc:
+        raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"ReviewBundle render failed: {exc}") from exc
+
+
 @register_method("health_check")
 def health_check(params: dict[str, Any]) -> dict[str, Any]:
     """Health check endpoint, including the enforced profile when armed."""

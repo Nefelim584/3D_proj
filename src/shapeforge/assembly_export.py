@@ -534,6 +534,148 @@ async def export_scene(
     return output_record
 
 
+async def export_review_bundle(
+    scene: AssemblyScene,
+    output_dir: Path,
+    *,
+    stage: str = "micro",
+    client: BlenderDaemonClient | None = None,
+    blender_executable: str | None = None,
+    camera_lock: Any | None = None,
+    baked_glb_path: Path | None = None,
+    baked_maps: dict[str, Path] | None = None,
+    baked_maps_by_part: dict[str, dict[str, Path]] | None = None,
+    detail_ledger: dict[str, Any] | None = None,
+    changed_regions: list[dict[str, Any]] | None = None,
+    include_back: bool = False,
+    include_bottom: bool = False,
+    budget: Any | None = None,
+    vlm_profile: Any | None = None,
+    resolution: tuple[int, int] | None = None,
+    samples: int | None = None,
+    bundle_id: str | None = None,
+    workspace_root: Path | None = None,
+) -> dict[str, Any]:
+    """Produce a stage-appropriate F26 ReviewBundle for ``scene`` using final solved poses & materials.
+
+    ``stage="blockout"`` executes cheaply via the pure-Python software
+    projection renderer; ``"primary"``, ``"secondary"``, and ``"micro"`` build
+    the exact ``AssemblyScene`` inside a confined Blender daemon and render all
+    required passes atomically.
+    """
+    from .review_bundle import (
+        CameraLock,
+        ReviewStage,
+        ViewBudget,
+        VlmProfile,
+        render_blockout_bundle,
+    )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    typed_stage: ReviewStage = stage  # type: ignore[assignment]
+    if typed_stage == "blockout":
+        lock_obj = (
+            CameraLock.from_dict(camera_lock)
+            if isinstance(camera_lock, dict)
+            else camera_lock
+        )
+        budget_obj = ViewBudget(**budget) if isinstance(budget, dict) else budget
+        vlm_obj = VlmProfile(**vlm_profile) if isinstance(vlm_profile, dict) else vlm_profile
+        bundle = render_blockout_bundle(
+            scene.to_document(),
+            output_dir,
+            bundle_id=bundle_id or "blockout_review",
+            camera_lock=lock_obj,
+            budget=budget_obj,
+            vlm_profile=vlm_obj,
+            include_back=include_back,
+            include_bottom=include_bottom,
+            detail_ledger=detail_ledger,
+            resolution=resolution or (256, 256),
+        )
+        return bundle.to_dict()
+
+    if client is None:
+        client = BlenderDaemonClient()
+    if client.is_running:
+        raise AssemblySceneError("refusing to clear an already-running Blender scene")
+
+    # Confine the Blender worker to workspace_root (defaulting to output_dir).
+    effective_root = workspace_root.resolve() if workspace_root is not None else output_dir.resolve()
+    try:
+        if blender_executable is not None:
+            await client.start_daemon(blender_executable=blender_executable, assembly_workspace=effective_root)
+        else:
+            await client.start_daemon(assembly_workspace=effective_root)
+        await client.call("clear_scene")
+        part_sizes = {part.id: part.size_m for part in scene.plan.parts}
+        object_names: list[str] = []
+        instance_to_part: dict[str, str] = {}
+        material_specs: dict[str, dict[str, Any]] = {}
+        for part_id, part in scene.parts.items():
+            material_specs[part_id] = dict(part.material)
+
+        for instance in scene.instances:
+            part = scene.parts[instance.part]
+            size = part_sizes[instance.part]
+            mesh_payload = blender_input(part.geometry, [s / 2 for s in size])
+            custom_mesh_call: dict[str, Any] = {
+                "name": f"inst_{instance.id}",
+                **mesh_payload,
+                "smooth_angle": 40.0,
+                "transform": {
+                    "location": list(instance.location),
+                    "rotation": list(instance.rotation),
+                },
+                "part_material": part.material,
+            }
+            if part.material_graph is not None:
+                custom_mesh_call["material_graph"] = part.material_graph
+            result = await client.call("add_custom_mesh", custom_mesh_call)
+            oid = result["object_id"]
+            object_names.append(oid)
+            instance_to_part[oid] = instance.part
+
+        req: dict[str, Any] = {
+            "bundle_id": bundle_id or f"review_{typed_stage}",
+            "stage": typed_stage,
+            "object_names": object_names,
+            "instance_to_part": instance_to_part,
+            "material_specs": material_specs,
+            "include_back": include_back,
+            "include_bottom": include_bottom,
+        }
+        if camera_lock is not None:
+            req["camera_lock"] = camera_lock.to_dict() if hasattr(camera_lock, "to_dict") else dict(camera_lock)
+        if baked_glb_path is not None:
+            req["baked_glb_path"] = str(baked_glb_path)
+        if baked_maps:
+            req["baked_maps"] = {k: str(v) for k, v in baked_maps.items()}
+        if baked_maps_by_part:
+            req["baked_maps_by_part"] = {
+                pid: {ch: str(p) for ch, p in mp.items()} for pid, mp in baked_maps_by_part.items()
+            }
+        if detail_ledger is not None:
+            req["detail_ledger"] = detail_ledger
+        if changed_regions:
+            req["changed_regions"] = list(changed_regions)
+        if budget is not None:
+            req["budget"] = budget.to_dict() if hasattr(budget, "to_dict") else dict(budget)
+        if vlm_profile is not None:
+            req["vlm_profile"] = vlm_profile.to_dict() if hasattr(vlm_profile, "to_dict") else dict(vlm_profile)
+        if resolution is not None:
+            req["resolution"] = [int(resolution[0]), int(resolution[1])]
+        if samples is not None:
+            req["samples"] = int(samples)
+
+        return await client.call(
+            "render_review_bundle",
+            {"request": req, "output_dir": str(output_dir.resolve())},
+        )
+    finally:
+        await client.stop_daemon()
+
+
 # --- document helpers ------------------------------------------------------
 
 

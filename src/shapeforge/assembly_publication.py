@@ -123,10 +123,17 @@ def _publication_status(report: dict[str, Any]) -> PublicationStatus:
     # not accepted, because an unrun check is not evidence of correctness. A run that
     # never asked for a scene verdict carries no claim to make, so it keeps the
     # technical outcome.
-    scene = (report.get("scene") or {}).get("status")
+    scene_block = report.get("scene") or {}
+    scene = scene_block.get("status")
+    scene_diag = scene_block.get("diagnostic") or {}
     if scene == "rejected":
         return "rejected"
-    if scene == "unverified" and (report.get("scene") or {}).get("requested"):
+    if scene_block.get("requested") and (scene == "unverified" or scene_diag.get("status") == "unavailable"):
+        return "unverified"
+    combined = report.get("combined_review") or {}
+    if combined.get("overall_status") == "fail":
+        return "rejected"
+    if combined.get("overall_status") == "unverified":
         return "unverified"
     return "accepted"
 
@@ -191,6 +198,8 @@ class AssemblyAttempt:
             # absence of one is "unverified", never a silent approval.
             "visual": (report.get("scene") or {}).get("status", "unverified"),
         }
+        if (diag := (report.get("scene") or {}).get("diagnostic")) is not None:
+            report["verdicts"]["visual_diagnostic"] = diag
         if strict and status != "accepted" and report["status"] == "ok":
             detail = ", ".join(
                 f"{key}={report[key]['status']}"

@@ -30,6 +30,52 @@ HexColor = Annotated[str, StringConstraints(pattern=r"^#[0-9a-fA-F]{6}$")]
 CheckStatus = Literal["ok", "failed", "unverified"]
 _CONTACT_TOL_M = 1e-6
 
+#: F27 explicit verification method per check kind; methods are never auto-substituted.
+CHECK_VERIFICATION_METHODS: dict[str, str] = {
+    "size": "mesh_measurement",
+    "exact": "mesh_measurement",
+    "range": "mesh_measurement",
+    "relative": "mesh_measurement",
+    "thin_axis": "mesh_measurement",
+    "support": "mesh_measurement",
+    "joint": "mesh_measurement",
+    "round": "mesh_measurement",
+    "section_span": "mesh_measurement",
+    "clearance": "mesh_measurement",
+    "count": "analytic",
+    "surface": "analytic",
+    "forbidden": "analytic",
+    "texture": "map_analysis",
+    "unverified": "vlm_observation",
+    "preference": "vlm_observation",
+    "binding": "analytic",
+}
+
+CHECK_REPAIR_STAGES: dict[str, str] = {
+    "size": "blockout",
+    "exact": "blockout",
+    "range": "blockout",
+    "relative": "blockout",
+    "count": "blockout",
+    "thin_axis": "blockout",
+    "support": "blockout",
+    "joint": "blockout",
+    "round": "primary",
+    "clearance": "primary",
+    "section_span": "secondary",
+    "surface": "micro",
+    "forbidden": "micro",
+    "texture": "micro",
+    "unverified": "secondary",
+    "preference": "micro",
+    "binding": "blockout",
+}
+
+
+def verification_method_for(kind: str) -> str:
+    """Return the explicit verification method bound to ``kind``."""
+    return CHECK_VERIFICATION_METHODS.get(kind, "vlm_observation")
+
 
 class _Size(Check):
     kind: Literal["size"]
@@ -552,8 +598,14 @@ def _evaluate(
         result["available_designs"] = available
         for role, design in role_map.items():
             if design not in available or (role != design and role in available):
-                checks.append({"id": f"binding:{role}", "kind": "binding", "status": "failed",
-                               "detail": f"missing or ambiguous role {role!r} -> {design!r}; available: {available}"})
+                checks.append({
+                    "id": f"binding:{role}",
+                    "kind": "binding",
+                    "method": CHECK_VERIFICATION_METHODS["binding"],
+                    "repair_stage": CHECK_REPAIR_STAGES["binding"],
+                    "status": "failed",
+                    "detail": f"missing or ambiguous role {role!r} -> {design!r}; available: {available}",
+                })
     if requirements is None:
         result["reason"] = "no requirements supplied"
         if checks:
@@ -562,7 +614,14 @@ def _evaluate(
         mapped = bind_roles(requirements, role_map)
         for item in mapped.checks:
             status, detail, size = evidence.check(item) if evidence else ("unverified", "no assembled scene", None)
-            check: dict[str, Any] = {"id": item.id, "kind": item.kind, "status": status, "detail": detail}
+            check: dict[str, Any] = {
+                "id": item.id,
+                "kind": item.kind,
+                "method": verification_method_for(item.kind),
+                "repair_stage": CHECK_REPAIR_STAGES.get(item.kind, "primary"),
+                "status": status,
+                "detail": detail,
+            }
             if size is not None:
                 check["measurement"] = size
             checks.append(check)

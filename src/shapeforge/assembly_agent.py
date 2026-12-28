@@ -301,6 +301,7 @@ _LAYOUT_REVIEW_SCHEMA = with_refusal(_LayoutReview.model_json_schema())
 async def _ask(
     client: LLMClient | None, name: str, prompt: str, request: dict[str, Any], max_bytes: int,
     *, correction: list[dict[str, Any]] | None = None, image: str | None = None,
+    images: Sequence[str] | None = None,
     schema: dict[str, Any] | None = None, seed_offset: int = 0, thinking: bool | None = None,
 ) -> dict[str, Any]:
     if client is None:
@@ -308,9 +309,17 @@ async def _ask(
     if "prompt" in request:
         check_prompt_budget(request["prompt"])
     text = json.dumps(request, ensure_ascii=False, allow_nan=False)
-    user_content = text if image is None else [
+    attached: list[str] = []
+    if image is not None:
+        attached.append(image)
+    if images:
+        attached.extend(images)
+    user_content: Any = text if not attached else [
         {"type": "text", "text": text},
-        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}},
+        *(
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}}
+            for img in attached
+        ),
     ]
     response_format = None
     if schema is not None and getattr(client, "supports_json_schema", False):

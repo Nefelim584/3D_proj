@@ -123,3 +123,60 @@ def preview_layout(
         png = data.getvalue()
     size = (np.max(highs, axis=0) - np.min(lows, axis=0)).round(6).tolist()
     return png, {"zero_roll_size_m": size, "mesh_instances": labels}
+
+
+def preview_review_bundle(
+    plan: AssemblyPlan,
+    geometries: Mapping[str, Mapping[str, Any]],
+    output_dir: Any,
+    *,
+    solved_instances: list[dict[str, Any]] | None = None,
+    camera_lock: Any | None = None,
+    detail_ledger: Mapping[str, Any] | None = None,
+    resolution: tuple[int, int] = (256, 256),
+    bundle_id: str = "blockout_preview",
+) -> Any:
+    """Build an F26 Blockout ReviewBundle with locked cameras and separate passes (zero Blender)."""
+    from pathlib import Path
+
+    from .review_bundle import render_blockout_bundle
+
+    check_triangle_budget({part: triangle_count(mesh) for part, mesh in geometries.items()}, plan.instances)
+    parts_doc = []
+    for part in plan.parts:
+        mesh = realized(geometries[part.id])
+        parts_doc.append({
+            "part_id": part.id,
+            "geometry": {
+                "vertices_m": mesh["vertices_m"],
+                "faces": mesh["faces"],
+                **({"seams": geometries[part.id]["seams"]} if "seams" in geometries[part.id] else {}),
+            },
+            "material": {},
+        })
+    if solved_instances is not None:
+        instances_doc = list(solved_instances)
+    else:
+        poses = draft_poses(plan)
+        instances_doc = []
+        for instance in plan.instances:
+            pose = poses[instance.id]
+            instances_doc.append({
+                "id": instance.id,
+                "part": pose.part,
+                "location": [float(c) for c in pose.center],
+                "rotation": [0.0, 0.0, 0.0],
+            })
+    scene_doc = {
+        "plan": plan.model_dump(mode="json"),
+        "parts": parts_doc,
+        "instances": instances_doc,
+    }
+    return render_blockout_bundle(
+        scene_doc,
+        Path(output_dir),
+        bundle_id=bundle_id,
+        camera_lock=camera_lock,
+        detail_ledger=detail_ledger,
+        resolution=resolution,
+    )

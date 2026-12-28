@@ -66,6 +66,7 @@ ASSEMBLY_METHODS = frozenset({
     "export",
     "export_part_materials_glb",
     "bake_pbr_job",
+    "render_review_bundle",
     "health_check",
 })
 ASSEMBLY_PRIMITIVES = frozenset({"PLANE"})
@@ -623,6 +624,29 @@ def _validate_bake_pbr_job(params: dict[str, Any], *, assembly: bool, root: Path
         _boolean(params["validate_maps"], "validate_maps")
 
 
+def _validate_render_review_bundle(params: dict[str, Any], *, assembly: bool, root: Path | None) -> None:
+    _keys(params, "render_review_bundle", {"request", "output_dir"})
+    req = _object(params.get("request"), "request")
+    confined_path(params.get("output_dir"), "output_dir", root)
+    if req.get("baked_glb_path") is not None:
+        confined_path(req.get("baked_glb_path"), "request.baked_glb_path", root)
+    if req.get("baked_maps") is not None:
+        bmaps = _object(req.get("baked_maps"), "request.baked_maps")
+        for key, path_val in bmaps.items():
+            confined_path(path_val, f"request.baked_maps[{key!r}]", root)
+    if req.get("baked_maps_by_part") is not None:
+        bpart = _object(req.get("baked_maps_by_part"), "request.baked_maps_by_part")
+        for pid, ch_map in bpart.items():
+            sub = _object(ch_map, f"request.baked_maps_by_part[{pid!r}]")
+            for ch, path_val in sub.items():
+                confined_path(path_val, f"request.baked_maps_by_part[{pid!r}][{ch!r}]", root)
+    if req.get("resolution") is not None:
+        res = req["resolution"]
+        if not isinstance(res, list) or len(res) != 2:
+            raise ProfileError("request.resolution must be [width, height]")
+        check_render_budget(res[0], res[1], req.get("samples", 1))
+
+
 def _validate_procedural_material(params: dict[str, Any], *, assembly: bool) -> None:
     _keys(params, "add_procedural_material", {"material", "object_name"})
     material = params.get("material")
@@ -727,6 +751,13 @@ def _validate_core(
         return 0
     if method == "bake_pbr_job":
         _validate_bake_pbr_job(
+            params,
+            assembly=assembly is not None,
+            root=assembly.root if assembly is not None else None,
+        )
+        return 0
+    if method == "render_review_bundle":
+        _validate_render_review_bundle(
             params,
             assembly=assembly is not None,
             root=assembly.root if assembly is not None else None,

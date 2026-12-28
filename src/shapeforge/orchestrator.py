@@ -537,6 +537,17 @@ class GenerativeAgent(ToolAgent):
                 )
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
+            from .visual_critic import VisualReviewDiagnostic, classify_visual_call_error
+
+            if (unavail := classify_visual_call_error(exc)) is not None:
+                trace.setdefault("scene_status", "unverified")
+                trace["visual_diagnostic"] = VisualReviewDiagnostic(
+                    requested=True,
+                    available=False,
+                    status="unavailable",
+                    reason=unavail,
+                    detail=str(exc),
+                ).to_dict()
             raise
         return {"layout_review": result}
 

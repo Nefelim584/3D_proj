@@ -1022,9 +1022,14 @@ def _build_assembly_report(
         "status": review.get("scene_status", "unverified"),
         # Whether this run asked for a scene verdict at all: an unrequested check is
         # not a failed one, but a requested and unrun check is unverified.
-        "requested": bool(metadata.get("visual_review")),
+        "requested": bool(metadata.get("visual_review") or metadata.get("visual_review_requested")),
         "reading": review.get("reading"),
         "verdict": review.get("scene_verdict"),
+        **(
+            {"diagnostic": review["visual_diagnostic"]}
+            if "visual_diagnostic" in review
+            else {}
+        ),
     }
     if geometry:
         report["geometry"] = metadata.get("geometry", {})
