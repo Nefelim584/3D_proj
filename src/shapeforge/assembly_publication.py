@@ -135,6 +135,29 @@ def _publication_status(report: dict[str, Any]) -> PublicationStatus:
         return "rejected"
     if combined.get("overall_status") == "unverified":
         return "unverified"
+    # F28: never transfer an older accepted model's status onto an unresolved
+    # or failed local-repair attempt.
+    local_repair = report.get("local_repair") or {}
+    lr_status = local_repair.get("status")
+    unresolved_mand = local_repair.get("unresolved_mandatory") or ()
+    if lr_status == "failed":
+        return "failed"
+    if lr_status == "rejected" or any(
+        isinstance(item, dict) and item.get("status") == "fail" for item in unresolved_mand
+    ):
+        return "rejected"
+    if lr_status == "unverified" or unresolved_mand:
+        return "unverified"
+    # F29: reject publication if attached LOD verification failed mandatory
+    # geometry/contact/opening checks or substituted a collision proxy.
+    lod_block = report.get("lod") or {}
+    lod_status = lod_block.get("status")
+    if lod_status == "failed":
+        return "failed"
+    if lod_status == "rejected":
+        return "rejected"
+    if lod_status == "unverified":
+        return "unverified"
     return "accepted"
 
 
