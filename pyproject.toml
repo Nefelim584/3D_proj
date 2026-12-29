@@ -39,7 +39,7 @@ packages = ["src/shapeforge", "src/photo_to_3d"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 addopts = "--cov=photo_to_3d --cov=shapeforge --cov-report=term-missing --cov-fail-under=70"
 markers = [
     "blender: requires a real Blender installation",

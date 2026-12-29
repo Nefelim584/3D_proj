@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import heapq
+import itertools
 import json
 import math
 import os
@@ -223,7 +224,10 @@ def sanitize_for_context_or_log(
     max_list_items: int = 48,
     max_str_chars: int = 2048,
 ) -> Any:
-    """Return a lightweight copy free of dense mesh/pixel payloads for ExecutionContext/logs/IPC."""
+    """Return a payload free of dense mesh/pixel arrays for ExecutionContext/logs/IPC.
+
+    Uses copy-on-write so clean dicts/lists are returned without redundant allocation.
+    """
     if isinstance(value, np.ndarray):
         return _summarize_dense_array("array", value)
     if isinstance(value, (bytes, bytearray)):
@@ -233,27 +237,39 @@ def sanitize_for_context_or_log(
             return value[:max_str_chars] + f"... [truncated {len(value) - max_str_chars} chars]"
         return value
     if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            ks = str(k)
+        out: dict[str, Any] | None = None if type(value) is dict else {}
+        for idx, (k, v) in enumerate(value.items()):
+            ks = k if isinstance(k, str) else str(k)
             if ks in _DENSE_ARRAY_KEYS and (
                 isinstance(v, np.ndarray)
                 or (isinstance(v, (list, tuple)) and len(v) > 8)
                 or (isinstance(v, (str, bytes, bytearray)) and len(v) > 256)
             ):
-                out[ks] = _summarize_dense_array(ks, v)
+                new_v: Any = _summarize_dense_array(ks, v)
+                changed = True
             else:
-                out[ks] = sanitize_for_context_or_log(
+                new_v = sanitize_for_context_or_log(
                     v, max_list_items=max_list_items, max_str_chars=max_str_chars,
                 )
-        return out
+                changed = (new_v is not v) or (ks is not k)
+            if out is None and changed:
+                out = {str(pk): pv for pk, pv in itertools.islice(value.items(), idx)}
+            if out is not None:
+                out[ks] = new_v
+        return value if out is None else out
     if isinstance(value, (list, tuple)):
         if len(value) > max_list_items and value and isinstance(value[0], (int, float, list, tuple)):
             return _summarize_dense_array("list", value)
-        return [
-            sanitize_for_context_or_log(item, max_list_items=max_list_items, max_str_chars=max_str_chars)
-            for item in value
-        ]
+        out_list: list[Any] | None = None if type(value) is list else []
+        for idx, item in enumerate(value):
+            new_item = sanitize_for_context_or_log(
+                item, max_list_items=max_list_items, max_str_chars=max_str_chars,
+            )
+            if out_list is None and new_item is not item:
+                out_list = list(value[:idx])
+            if out_list is not None:
+                out_list.append(new_item)
+        return value if out_list is None else out_list
     return value
 
 
