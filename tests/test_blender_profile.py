@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
 
 import pytest
@@ -276,16 +275,25 @@ def test_plan_without_workspace_never_claims_isolation() -> None:
     assert plan.status()["enforced"] is False
 
 
-def test_macos_profile_confines_writes_and_denies_network(tmp_path: Path) -> None:
+def test_macos_profile_confines_writes_and_denies_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shapeforge.blender import confinement
+
+    monkeypatch.setattr(confinement, "MACOS", True)
+    monkeypatch.setattr(confinement, "LINUX", False)
+    monkeypatch.setattr(
+        confinement.shutil, "which", lambda name: "/usr/bin/sandbox-exec" if name == "sandbox-exec" else None
+    )
     plan = plan_launch(["blender", "--background"], root=tmp_path)
     profile = (tmp_path / "sandbox.sb").read_text(encoding="utf-8")
     assert "(deny network*)" in profile
     assert "(deny file-write*)" in profile
     assert str(tmp_path) in profile
-    if os.uname().sysname == "Darwin" and plan.confinement == "macos-sandbox-exec":
-        assert plan.command[:3] == ["sandbox-exec", "-f", str(tmp_path / "sandbox.sb")]
-        assert plan.confined is True
-        assert plan.status()["enforced"] is True
+    assert plan.confinement == "macos-sandbox-exec"
+    assert plan.command[:3] == ["sandbox-exec", "-f", str(tmp_path / "sandbox.sb")]
+    assert plan.confined is True
+    assert plan.status()["enforced"] is True
 
 
 def test_profile_escapes_quotes_and_backslashes(tmp_path: Path) -> None:
@@ -311,6 +319,7 @@ def test_unsafe_profile_path_reports_unconfined_or_fails_closed(
     from shapeforge.blender import confinement
 
     monkeypatch.setattr(confinement, "MACOS", True)
+    monkeypatch.setattr(confinement, "LINUX", True)
     monkeypatch.setattr(confinement.shutil, "which", lambda name: "/usr/bin/sandbox-exec")
     evil = tmp_path / "bad\npath"
     evil.mkdir()
@@ -321,6 +330,57 @@ def test_unsafe_profile_path_reports_unconfined_or_fails_closed(
     assert not (evil / "sandbox.sb").exists()
     with pytest.raises(confinement.IsolationUnavailable, match="written safely"):
         plan_launch(["blender"], root=evil, require_isolation=True)
+
+
+def test_linux_bwrap_binds_portable_executable_dir_and_forwards_libgl_software(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shapeforge.blender import confinement
+
+    monkeypatch.setattr(confinement, "MACOS", False)
+    monkeypatch.setattr(confinement, "LINUX", True)
+    monkeypatch.setattr(confinement.shutil, "which", lambda name: "/usr/bin/bwrap" if name == "bwrap" else None)
+    monkeypatch.setenv("LIBGL_ALWAYS_SOFTWARE", "1")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "do-not-leak")
+
+    portable_dir = tmp_path / "portable-blender"
+    portable_dir.mkdir()
+    portable_bin = portable_dir / "blender"
+    portable_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    link_dir = tmp_path / "bin-links"
+    link_dir.mkdir()
+    linked_bin = link_dir / "blender"
+    linked_bin.symlink_to(portable_bin)
+
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+
+    plan = plan_launch([str(linked_bin), "--background"], root=attempt)
+    assert plan.confinement == "bwrap"
+    assert plan.confined is True
+    assert plan.env["LIBGL_ALWAYS_SOFTWARE"] == "1"
+    assert "AWS_SECRET_ACCESS_KEY" not in plan.env
+
+    ro_binds = [
+        (plan.command[i + 1], plan.command[i + 2])
+        for i in range(len(plan.command) - 2)
+        if plan.command[i] == "--ro-bind"
+    ]
+    assert (str(portable_dir.resolve()), str(portable_dir.resolve())) in ro_binds
+    assert (str(link_dir), str(link_dir)) in ro_binds
+    assert plan.command[-2:] == [str(linked_bin), "--background"]
+    assert "--bind" in plan.command
+
+    # A system executable under /usr/bin must not emit a duplicate /usr/bin bind when /usr is mounted.
+    sys_plan = plan_launch(["/usr/bin/env", "true"], root=attempt)
+    sys_ro_binds = [
+        sys_plan.command[i + 1]
+        for i in range(len(sys_plan.command) - 1)
+        if sys_plan.command[i] == "--ro-bind"
+    ]
+    assert "/usr" in sys_ro_binds
+    assert "/usr/bin" not in sys_ro_binds
 
 
 def test_strict_isolation_fails_closed_when_no_mechanism_exists(

@@ -30,6 +30,7 @@ environment and resource limits, and the caller must report it as
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -62,6 +63,14 @@ _MACOS_SYSTEM_READ = (
 # shader and kernel caches). Allowing only that subtree keeps the home
 # directory and other users' data unreadable while avoiding a crash.
 _MACOS_TEMP_READ = ("/private/var/folders",)
+_LINUX_SYSTEM_READ = (
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
+)
+# Never expose an entire shared root directory just because an executable sits
+# directly inside it; fall back to binding only the executable file itself.
+_LINUX_NEVER_BIND_DIR = frozenset({
+    Path("/"), Path("/home"), Path("/root"), Path("/tmp"), Path("/var"), Path("/var/tmp"),
+})
 
 
 class IsolationUnavailable(RuntimeError):
@@ -132,6 +141,50 @@ def _project_source_roots() -> tuple[Path, ...]:
     return (here.parents[2],)
 
 
+def _executable_read_roots(command: list[str]) -> tuple[Path, ...]:
+    """Read-only install directories needed to execute ``command[0]``.
+
+    Portable Blender installs (e.g. extracted tarballs under CI temp dirs or a
+    user folder) live outside ``/usr`` and ``/opt`` and carry bundled ``lib/``
+    and versioned data directories beside the binary.
+    """
+    if not command:
+        return ()
+    raw = command[0]
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        found = shutil.which(raw)
+        if not found:
+            return ()
+        candidate = Path(found)
+    try:
+        home_dir: Path | None = Path.home().resolve()
+    except RuntimeError:
+        home_dir = None
+    never_bind = set(_LINUX_NEVER_BIND_DIR)
+    for blocked in _LINUX_NEVER_BIND_DIR:
+        if blocked.exists():
+            never_bind.add(blocked.resolve())
+    if home_dir is not None:
+        never_bind.add(home_dir)
+    roots: list[Path] = []
+    for target in (candidate, candidate.resolve()):
+        parent = target.parent
+        if not parent.exists():
+            continue
+        if parent in never_bind or parent.resolve() in never_bind:
+            if target.exists():
+                roots.append(target)
+        else:
+            roots.append(parent)
+    return tuple(dict.fromkeys(roots))
+
+
+def _path_is_covered(path: Path, roots: tuple[Path, ...]) -> bool:
+    """Return True when ``path`` equals or lies inside any already-bound root."""
+    return any(path == base or path.is_relative_to(base) for base in roots)
+
+
 def clean_environment(*, home: Path | None, temp: Path | None, project_src: Path | None) -> dict[str, str]:
     """Rebuild the worker environment instead of inheriting caller secrets."""
     env = {
@@ -151,6 +204,9 @@ def clean_environment(*, home: Path | None, temp: Path | None, project_src: Path
         env["TEMP"] = str(temp)
     if project_src is not None:
         env["PYTHONPATH"] = str(project_src)
+    libgl_software = os.environ.get("LIBGL_ALWAYS_SOFTWARE")
+    if libgl_software is not None and libgl_software.strip().lower() in {"0", "1", "true", "false"}:
+        env["LIBGL_ALWAYS_SOFTWARE"] = libgl_software.strip()
     return env
 
 
@@ -232,45 +288,62 @@ def plan_launch(
     read_roots = _project_source_roots()
     temp = root / "tmp"
     profile_error: str | None = None
-    if MACOS and shutil.which("sandbox-exec") is not None:
-        try:
-            profile_text = macos_profile(root, read_roots, temp)
-        except UnsafeProfilePath as exc:
-            # A profile we cannot write safely is not a profile: never fall
-            # through to a weaker sandbox silently. Record why and let the
-            # strict check below decide whether to fail closed.
-            profile_error = f"sandbox profile could not be written safely: {exc}"
-            logger.warning("%s", profile_error)
-        else:
-            profile_path = root / "sandbox.sb"
-            profile_path.write_text(profile_text, encoding="utf-8")
-            return LaunchPlan(
-                command=["sandbox-exec", "-f", str(profile_path), *command],
-                env=env, limits=limits, mode="assembly",
-                confinement="macos-sandbox-exec", confined=True, partial=False,
-                detail=(
-                    "sandbox-exec: network denied; writes allowed only under the attempt root "
-                    "and its private TMPDIR; reads limited to system/Blender paths, shared "
-                    "per-user caches under /private/var/folders, project source and the "
-                    "attempt root, so the home directory and other users' data are unreadable"
-                ),
-                root=root, profile_file=profile_path, read_roots=read_roots,
-            )
-
-    if LINUX:
+    if MACOS:
+        if shutil.which("sandbox-exec") is not None:
+            try:
+                profile_text = macos_profile(root, read_roots, temp)
+            except UnsafeProfilePath as exc:
+                # A profile we cannot write safely is not a profile: never fall
+                # through to a weaker sandbox silently. Record why and let the
+                # strict check below decide whether to fail closed.
+                profile_error = f"sandbox profile could not be written safely: {exc}"
+                logger.warning("%s", profile_error)
+            else:
+                profile_path = root / "sandbox.sb"
+                profile_path.write_text(profile_text, encoding="utf-8")
+                return LaunchPlan(
+                    command=["sandbox-exec", "-f", str(profile_path), *command],
+                    env=env, limits=limits, mode="assembly",
+                    confinement="macos-sandbox-exec", confined=True, partial=False,
+                    detail=(
+                        "sandbox-exec: network denied; writes allowed only under the attempt root "
+                        "and its private TMPDIR; reads limited to system/Blender paths, shared "
+                        "per-user caches under /private/var/folders, project source and the "
+                        "attempt root, so the home directory and other users' data are unreadable"
+                    ),
+                    root=root, profile_file=profile_path, read_roots=read_roots,
+                )
+    elif LINUX:
         if shutil.which("bwrap") is not None:
             bwrap = ["bwrap", "--unshare-all", "--die-with-parent", "--dev", "/dev", "--proc", "/proc"]
-            for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"):
-                if Path(path).exists():
-                    bwrap.extend(["--ro-bind", path, path])
-            for root_path in read_roots:
+            bound: list[Path] = []
+            for sys_path in _LINUX_SYSTEM_READ:
+                p = Path(sys_path)
+                if p.exists():
+                    bwrap.extend(["--ro-bind", sys_path, sys_path])
+                    bound.append(p)
+            exe_roots = _executable_read_roots(command)
+            extra_bound: list[Path] = []
+            for root_path in (*read_roots, *exe_roots):
+                if root_path == root or root_path.is_relative_to(root):
+                    continue
+                if _path_is_covered(root_path, tuple(bound)):
+                    continue
                 bwrap.extend(["--ro-bind", str(root_path), str(root_path)])
+                bound.append(root_path)
+                extra_bound.append(root_path)
             bwrap.extend(["--bind", str(root), str(root), "--chdir", str(root)])
+            if command and not Path(command[0]).is_absolute() and exe_roots:
+                exe_dir = str(exe_roots[0] if exe_roots[0].is_dir() else exe_roots[0].parent)
+                path_entries = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
+                if exe_dir not in path_entries:
+                    env = {**env, "PATH": os.pathsep.join([*path_entries, exe_dir])}
+            mounted_read_roots = tuple(dict.fromkeys((*read_roots, *extra_bound)))
             return LaunchPlan(
                 command=[*bwrap, *command], env=env, limits=limits, mode="assembly",
                 confinement="bwrap", confined=True, partial=False,
                 detail="bwrap: new network/user/mount namespaces, read-only system, writable attempt root",
-                root=root, read_roots=read_roots,
+                root=root, read_roots=mounted_read_roots,
             )
         if shutil.which("unshare") is not None:
             return LaunchPlan(

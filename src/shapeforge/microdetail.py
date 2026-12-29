@@ -2891,11 +2891,17 @@ def save_png_gray(path: Path, width: int, height: int, pixels: Sequence[int]) ->
 
 
 def load_png_rgb(path: Path) -> tuple[int, int, list[tuple[int, int, int]]]:
-    """Read an 8-bit PNG (RGB/RGBA/Grayscale) into ``(width, height, rgb_pixels)``."""
+    """Read an 8-bit or 16-bit PNG (Grayscale/RGB/Gray+Alpha/RGBA) into ``(width, height, rgb_pixels)``."""
     try:
         from PIL import Image
 
         with Image.open(path) as img:
+            if img.mode in ("I;16", "I;16B", "I;16L", "I;16N"):
+                w, h = img.size
+                raw16: list[Any] = (
+                    list(img.get_flattened_data()) if hasattr(img, "get_flattened_data") else list(img.getdata())
+                )
+                return w, h, [(int(v) >> 8, int(v) >> 8, int(v) >> 8) for v in raw16]
             rgb = img.convert("RGB")
             w, h = rgb.size
             raw_pixels: list[Any] = (
@@ -2905,7 +2911,7 @@ def load_png_rgb(path: Path) -> tuple[int, int, list[tuple[int, int, int]]]:
     except ImportError:
         pass
 
-    # Pure-stdlib fallback for uncompressed/filter-0 RGB/RGBA PNGs written by save_png_rgb.
+    # Pure-stdlib fallback when Pillow is absent (e.g. Blender's bundled Python).
     raw_bytes = path.read_bytes()
     if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         raise MicroDetailError(f"{path} is not a PNG file")
@@ -2923,9 +2929,11 @@ def load_png_rgb(path: Path) -> tuple[int, int, list[tuple[int, int, int]]]:
             idat.extend(chunk)
         elif ctype == b"IEND":
             break
-    if bit_depth != 8 or color_type not in (0, 2, 6):
+    if bit_depth not in (8, 16) or color_type not in (0, 2, 4, 6):
         raise MicroDetailError(f"unsupported PNG format bit_depth={bit_depth}, color_type={color_type}")
-    bpp = {0: 1, 2: 3, 6: 4}[color_type]
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
+    sample_bytes = bit_depth // 8
+    bpp = channels * sample_bytes
     decompressed = zlib.decompress(bytes(idat))
     stride = width * bpp
     pixels: list[tuple[int, int, int]] = []
@@ -2955,13 +2963,16 @@ def load_png_rgb(path: Path) -> tuple[int, int, list[tuple[int, int, int]]]:
                 pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
                 row[i] = (row[i] + pr) & 0xFF
         prev_row = row
-        for x in range(width):
-            o = x * bpp
-            if bpp == 1:
-                v = row[o]
+        # PNG stores 16-bit samples big-endian, so byte 0 of each sample is sample >> 8.
+        if color_type in (0, 4):
+            for x in range(width):
+                v = row[x * bpp]
                 pixels.append((v, v, v))
-            else:
-                pixels.append((row[o], row[o + 1], row[o + 2]))
+        else:
+            s2 = 2 * sample_bytes
+            for x in range(width):
+                o = x * bpp
+                pixels.append((row[o], row[o + sample_bytes], row[o + s2]))
     return width, height, pixels
 
 

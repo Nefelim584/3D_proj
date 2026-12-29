@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import struct
+import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -35,7 +38,7 @@ from shapeforge.bake import (
     verify_normal_green_convention,
 )
 from shapeforge.blender.profile import AssemblyProfile, ProfileError, validate_request
-from shapeforge.microdetail import NeighborMesh, ScalarMap, height_to_normal_map, save_png_rgb
+from shapeforge.microdetail import NeighborMesh, ScalarMap, height_to_normal_map, load_png_rgb, save_png_rgb
 from tests.test_microdetail import _make_box_mesh, _make_uv_patch
 
 # ---------------------------------------------------------- 1. BakeJob, 2K/4K & Budget Batching
@@ -291,6 +294,47 @@ def test_orm_packing_ao_double_bake_guard_and_normal_green_calibration(tmp_path:
     raw = p16.read_bytes()
     assert raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[24] == 16  # IHDR bit depth byte == 16!
     assert height_to_normal_map(ScalarMap(w, h, tuple(dome_vals), (0.1, 0.1))).width == w
+
+
+def test_load_png_rgb_decodes_16bit_pngs_with_and_without_pillow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """load_png_rgb decodes 16-bit grayscale and RGB PNGs identically with or without Pillow."""
+    # 1. 16-bit grayscale PNG written by save_png_gray16 (bit_depth=16, color_type=0).
+    p16 = save_png_gray16(tmp_path / "gray16.png", 4, 1, [0.0, 0.25, 0.5, 1.0])
+    w_pil, h_pil, px_pil = load_png_rgb(p16)
+    assert (w_pil, h_pil) == (4, 1)
+    assert px_pil == [(0, 0, 0), (64, 64, 64), (128, 128, 128), (255, 255, 255)]
+
+    # 2. 16-bit RGB PNG with filter=1 (Sub) to exercise multi-byte bpp unfiltering in stdlib fallback.
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    raw_row = struct.pack(">HHHHHH", 0x1020, 0x4080, 0xC000, 0x2010, 0x8040, 0xFF00)
+    bpp = 6
+    sub_row = bytes([1]) + bytes(
+        raw_row[i] if i < bpp else ((raw_row[i] - raw_row[i - bpp]) & 0xFF)
+        for i in range(len(raw_row))
+    )
+    rgb16 = tmp_path / "rgb16.png"
+    rgb16.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 16, 2, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(sub_row))
+        + _chunk(b"IEND", b"")
+    )
+
+    # Force pure-stdlib fallback (same path taken inside Blender 5.2.5 LTS without Pillow).
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    monkeypatch.setitem(sys.modules, "PIL.Image", None)
+
+    w_std, h_std, px_std = load_png_rgb(p16)
+    assert (w_std, h_std) == (4, 1)
+    assert px_std == px_pil
+
+    w_rgb, h_rgb, px_rgb = load_png_rgb(rgb16)
+    assert (w_rgb, h_rgb) == (2, 1)
+    assert px_rgb == [(0x10, 0x40, 0xC0), (0x20, 0x80, 0xFF)]
 
 
 # ---------------------------------------------------------- 7. Map Audits (Coverage, Bleed, Constant Guard)
