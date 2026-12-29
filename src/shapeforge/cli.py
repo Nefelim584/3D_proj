@@ -36,7 +36,7 @@ from .assembly_limits import MAX_SCENE_BYTES, check_artifact_size, check_prompt_
 from .assembly_measurements import REPLAY_NAME, MeasuredAssemblyClient, ReplayAssemblyClient, assembly_configuration
 from .assembly_publication import AssemblyAttempt, stage_assembly_attempt
 from .assembly_quality import AssemblyRequirements, bind_roles, evaluate_design, evaluate_requirements
-from .assembly_scene_file import read_scene_file, write_scene
+from .assembly_scene_file import write_scene
 from .assets import AssetDatabase, AssetError
 from .core import REGISTRY, StructureError
 from .instance_geometry import blender_input, points, triangle_count
@@ -912,7 +912,10 @@ def _mark_diagnostics_interrupted(path: Path) -> None:
 
 
 def _assembly_decoding(args: argparse.Namespace) -> dict[str, Any]:
-    return {**ASSEMBLY_COMPLETION_OPTIONS, "seed": getattr(args, "seed", ASSEMBLY_COMPLETION_OPTIONS["seed"])}
+    seed = getattr(args, "seed", None)
+    if seed is None:
+        seed = ASSEMBLY_COMPLETION_OPTIONS["seed"]
+    return {**ASSEMBLY_COMPLETION_OPTIONS, "seed": seed}
 
 
 def _build_assembly_orchestrator(args: argparse.Namespace) -> Orchestrator:
@@ -1080,7 +1083,22 @@ async def _run_assembly(
         orch_logger.addHandler(progress_handler)
     with trace_pipeline(prompt, secrets=secrets) as span:
         try:
+            from .cli_control import (
+                ExitCode,
+                TerminalProgressReporter,
+                build_failure_continuations,
+                extract_four_verdicts,
+                format_user_error,
+                generate_offline_user_report,
+                resolve_exit_code,
+                save_interrupt_checkpoint,
+                stop_pass_to_dag_pass,
+            )
+
+            stop_after_user = getattr(args, "stop_after", None)
             context: dict[str, Any] = {"assembly_stage": stage, "quality_profile": quality.effective.name}
+            if stop_after_user:
+                context["stop_after"] = stop_pass_to_dag_pass(stop_after_user)
             if diag_path is not None:
                 context["diagnostics_path"] = str(diag_path)
                 if getattr(args, "max_replans", None) is not None:
@@ -1095,6 +1113,32 @@ async def _run_assembly(
             if isinstance(replay, ReplayAssemblyClient) and not execution.metadata.get("error"):
                 replay.require_complete()
         except (KeyboardInterrupt, asyncio.CancelledError):
+            # Stop any Blender child cleanly & persist confirmed steps outside accepted/.
+            daemon = getattr(orchestrator, "daemon_client", None)
+            if daemon is not None and getattr(daemon, "is_running", False):
+                try:
+                    await daemon.stop_daemon()
+                except Exception:
+                    pass
+            ckpt_root = attempt.root if attempt is not None else output_dir
+            run_cfg = getattr(args, "run_config", None)
+            try:
+                ckpt = save_interrupt_checkpoint(
+                    ckpt_root,
+                    prompt=prompt,
+                    session_id=attempt.attempt_id if attempt is not None else None,
+                    completed_steps=(),
+                    stopped_stage=stage,
+                    reason="interrupted",
+                    saved_settings=run_cfg.to_dict() if run_cfg is not None else {},
+                )
+                print(
+                    f"Interrupted. Checkpoint saved: {ckpt.checkpoint_path}\n"
+                    f"Resume with: {ckpt.resume_command}",
+                    file=sys.stderr,
+                )
+            except OSError:
+                pass
             if diag_path is not None:
                 _mark_diagnostics_interrupted(diag_path)
                 if diag_path.is_file():
@@ -1113,6 +1157,14 @@ async def _run_assembly(
                 setup_error = setup_error or f"failed to close the LLM client: {exc}"
         report = _build_assembly_report(prompt, execution, output_dir, setup_error=setup_error, stage=stage)
         report["quality"] = scene_quality_report(quality)
+        if getattr(args, "run_config", None) is not None:
+            report["run_config"] = args.run_config.to_dict()
+        halted_after = execution.metadata.get("halted_after") if execution is not None else None
+        stopped_pass = getattr(args, "stop_after", None)
+        if halted_after or (stopped_pass and report["status"] == "ok"):
+            report["stopped_after_pass"] = stopped_pass or str(halted_after)
+            if halted_after:
+                report["halted_after"] = halted_after
         for item in report.get("repair", {}).get("rounds", []):
             if (review := item.get("visual_review")) and (preview := review.pop("preview_png", None)):
                 output_dir.mkdir(parents=True, exist_ok=True)
@@ -1136,7 +1188,10 @@ async def _run_assembly(
                     },
                 ))
         scene = None
-        if geometry and report["status"] == "ok":
+        deliberate_stop = bool(report.get("stopped_after_pass")) and stage == "compose"
+        if deliberate_stop:
+            report["export"] = {"status": "skipped", "reason": f"stopped after {report['stopped_after_pass']}"}
+        elif geometry and report["status"] == "ok":
             if stage == "compose":
                 # Instancing multiplies the placed cost even though the mesh is stored once.
                 faces = {part["part_id"]: triangle_count(part["geometry"]) for part in report["part_geometries"]}
@@ -1206,7 +1261,18 @@ async def _run_assembly(
             report = redact_content(report, secrets=secrets)
             report_path = _write_report(output_dir, "assembly_report.json", report)
         else:
+            if not getattr(args, "no_html_report", False):
+                html_rep = generate_offline_user_report(report, output_dir)
+                report["outputs"]["user_report"] = html_rep.html_path
             report, report_path = attempt.publish(report, strict=args.strict_acceptance, secrets=secrets)
+            # Re-render HTML report inside destination so links & final verdicts match published state!
+            if not getattr(args, "no_html_report", False) and (report_path.parent / "user_report.html").is_file():
+                try:
+                    # Update only when diagnostic (accepted manifest hash covers user_report.html).
+                    if report["publication"]["status"] != "accepted":
+                        generate_offline_user_report(report, report_path.parent)
+                except OSError:
+                    pass
         if span is not None:
             span.update(output={
                 "status": report["status"],
@@ -1232,17 +1298,87 @@ async def _run_assembly(
         problems = ", ".join(item["id"] for item in conformance["checks"] if item["status"] != "ok")
         export_reason = f" ({export['reason']})" if "reason" in export else ""
         reason = problems or conformance.get("reason")
-        print(f"Assembly: {report['assembly']['status']}")
-        print(f"Export: {export['status']}{export_reason}")
+        four = extract_four_verdicts(report)
+        plan_parts = (report.get("plan") or {}).get("parts") or []
+        geom_parts = report.get("part_geometries") or []
+        last_part = (
+            str(geom_parts[-1]["part_id"])
+            if geom_parts and isinstance(geom_parts[-1], dict) and geom_parts[-1].get("part_id")
+            else (str(plan_parts[-1]["id"]) if plan_parts and isinstance(plan_parts[-1], dict) else None)
+        )
+        repair_raw = report.get("repair")
+        repair_block: dict[str, Any] = repair_raw if isinstance(repair_raw, dict) else {}
+        budget_raw = report.get("budget")
+        budget_used_raw = budget_raw.get("used") if isinstance(budget_raw, dict) else None
+        budget_used: dict[str, Any] = budget_used_raw if isinstance(budget_used_raw, dict) else {}
+        metrics_raw = report.get("metrics")
+        metrics_block: dict[str, Any] = metrics_raw if isinstance(metrics_raw, dict) else {}
+        retry_limit = int(
+            repair_block.get("max_replans")
+            or getattr(quality.effective.budget, "retries", 3)
+            or 3
+        )
+        retries_used = int(repair_block.get("retry_calls") or budget_used.get("retries") or 0)
+        model_calls = int(
+            repair_block.get("model_calls")
+            or metrics_block.get("model_calls")
+            or budget_used.get("model_calls")
+            or 0
+        )
+        elapsed_s = float(budget_used.get("seconds") or 0.0)
+        glb_meas = export.get("glb_measurement") if isinstance(export, dict) else None
+        glb_tris = glb_meas.get("triangles") if isinstance(glb_meas, dict) else 0
+        tris_used = int(glb_tris or budget_used.get("triangles") or 0)
+        first_fail = (
+            report.get("error")
+            or (
+                next(
+                    (
+                        f"{c.get('id')}: {c.get('detail')}"
+                        for c in conformance.get("checks", [])
+                        if isinstance(c, dict) and c.get("status") != "ok"
+                    ),
+                    None,
+                )
+            )
+            or (export.get("error") if isinstance(export, dict) else None)
+        )
+        progress_pass = str(
+            report.get("stopped_after_pass")
+            or ("export" if export.get("status") == "ok" else "micro")
+        )
+        reporter = TerminalProgressReporter(retry_limit=retry_limit)
+        print(
+            reporter.update(
+                current_pass=progress_pass,
+                part_name=last_part,
+                completed_branches=len(geom_parts),
+                total_branches=len(plan_parts),
+                retries_used=retries_used,
+                model_calls=model_calls,
+                elapsed_seconds=elapsed_s,
+                triangles_used=tris_used,
+                failure_reason=str(first_fail) if first_fail else None,
+            ),
+            file=sys.stderr,
+        )
+        print(f"Assembly: {four['built']}")
+        print(f"Export: {four['exported']}{export_reason}")
         print(f"Pipeline checks: {report['acceptance']['status']}")
         print(f"Design brief: {report['brief_validation']['status']}")
-        print(f"Final visual assessment: {report['verdicts']['visual']}")
+        print(f"Final visual assessment: {four['visually_evaluated']}")
         for verdict in (report["brief_validation"], conformance):
             for item in verdict["checks"]:
                 if item["status"] == "failed":
                     print(f"{item['id']}: {item['detail']}")
-        print(f"Requirements: {conformance['status']}" + (f" ({reason})" if reason else ""))
+        print(f"Requirements: {four['requirements_verified']}" + (f" ({reason})" if reason else ""))
         print(f"Publication: {report['publication']['status']}")
+        for fc in build_failure_continuations(report, report_dir=report_path.parent):
+            part_hint = f" part={fc.part_id}" if fc.part_id else ""
+            print(
+                f"Failure [{fc.check_id}]{part_hint}: measured={fc.measured} target={fc.target} "
+                f"-> continue: {fc.continue_command}"
+            )
         if "repair" in report:
             repair = report["repair"]
             print(
@@ -1257,15 +1393,42 @@ async def _run_assembly(
                         print(f"Visual layout review: {review['verdict']}{detail}")
                     break
 
+    exit_code = resolve_exit_code(report, strict=getattr(args, "strict_acceptance", False))
+    if exit_code == ExitCode.STOPPED_AT_PASS:
+        ckpt_root = attempt.root if attempt is not None else output_dir
+        ckpt = save_interrupt_checkpoint(
+            ckpt_root,
+            prompt=prompt,
+            session_id=report.get("session_id") or (attempt.attempt_id if attempt is not None else None),
+            completed_steps=[
+                str(s.get("id") or s.get("name"))
+                for s in (report.get("steps") or [])
+                if isinstance(s, dict) and s.get("status") == "completed"
+            ],
+            stopped_stage=str(report.get("stopped_after_pass")),
+            reason="stop_after_pass",
+            saved_settings=args.run_config.to_dict() if getattr(args, "run_config", None) is not None else {},
+            plan=report.get("plan") or None,
+            scene_path=report["outputs"].get("scene"),
+        )
+        print(f"Stopped after pass: {report['stopped_after_pass']}")
+        print(f"Checkpoint: {ckpt.checkpoint_path}")
+        print(f"Continue with: {ckpt.resume_command}")
+        print(f"Report: {report_path}")
+        return int(ExitCode.STOPPED_AT_PASS)
+
     if report["status"] != "ok":
         print(
-            f"Assembly pipeline failed at {report.get('failed_step')}: {report.get('error')}",
+            format_user_error(
+                f"Assembly pipeline failed at {report.get('failed_step')}: {report.get('error')}",
+                stage=str(report.get("failed_step") or stage),
+            ),
             file=sys.stderr,
         )
-        for label, key in (("Report", "report"), *specs, *artifacts):
+        for label, key in (("Report", "report"), *specs, *artifacts, ("User report", "user_report")):
             if path := report["outputs"].get(key):
                 print(f"{label}: {path}", file=sys.stderr)
-        return 1
+        return int(exit_code)
 
     if geometry:
         print(f"Designed geometry for {len(report['part_geometries'])} part(s)")
@@ -1287,11 +1450,11 @@ async def _run_assembly(
             f"Planned {len(report['plan'].get('parts') or [])} unique part(s); "
             f"designed {len(report['part_designs'])} part(s)"
         )
-    for label, key in (*specs, *artifacts):
+    for label, key in (*specs, *artifacts, ("User report", "user_report")):
         if path := report["outputs"].get(key):
             print(f"  {label}: {path}")
     print(f"  Report: {report_path}")
-    return 0
+    return int(exit_code)
 
 
 def _assembly_report_secrets(args: argparse.Namespace) -> tuple[str, ...]:
@@ -1299,22 +1462,179 @@ def _assembly_report_secrets(args: argparse.Namespace) -> tuple[str, ...]:
 
 
 def _cmd_assembly(args: argparse.Namespace, *, stage: _AssemblyStage) -> int:
+    from .cli_control import (
+        ExitCode,
+        apply_budget_overrides,
+        apply_local_scene_edit,
+        compute_revision_diff,
+        discover_revisions,
+        format_edit_impact_preview,
+        format_revisions_table,
+        generate_offline_user_report,
+        load_resume_state,
+        parse_set_assignments,
+        preview_edit_impact,
+        resolve_run_config,
+        run_dry_run,
+    )
+
     output_dir = _assembly_output_dir(args.output)
+    if getattr(args, "list_revisions", False):
+        target_dir = Path(args.resume) if getattr(args, "resume", None) else output_dir
+        revs = discover_revisions(target_dir)
+        if getattr(args, "json", False):
+            print(json.dumps([r.to_dict() for r in revs], indent=2, ensure_ascii=False))
+        else:
+            print(format_revisions_table(revs))
+        return int(ExitCode.OK)
+
     try:
+        resume_state: dict[str, Any] | None = None
+        resume_arg = getattr(args, "resume", None)
+        if resume_arg:
+            resume_state = load_resume_state(resume_arg)
+
+        saved_settings = resume_state.get("saved_settings") if isinstance(resume_state, dict) else None
+        cli_cfg = {
+            "quality": getattr(args, "quality", None),
+            "stop_after": getattr(args, "stop_after", None),
+            "resume": resume_arg,
+            "seed": getattr(args, "seed", None),
+            "max_seconds": getattr(args, "max_seconds", None),
+            "max_triangles": getattr(args, "max_triangles", None),
+            "max_map_size": getattr(args, "max_map_size", None),
+            "max_texels": getattr(args, "max_texels", None),
+        }
+        run_config = resolve_run_config(
+            cli_values=cli_cfg,
+            saved=saved_settings,
+            default_seed=ASSEMBLY_COMPLETION_OPTIONS["seed"],
+        )
+        args.run_config = run_config
+        args.quality = run_config.quality
+        args.seed = run_config.seed
+        args.stop_after = run_config.stop_after
+
+        if not getattr(args, "prompt", None):
+            if resume_state and resume_state.get("prompt"):
+                args.prompt = str(resume_state["prompt"])
+            else:
+                raise ValueError(
+                    "prompt is required unless --resume provides a saved prompt or --list-revisions is set"
+                )
         check_prompt_budget(args.prompt)
-        quality = resolve_profile(getattr(args, "quality", "preview"))
+
+        quality = resolve_profile(run_config.quality)
+        quality, budget_caps = apply_budget_overrides(quality, run_config)
+        args.resolved_quality = quality
+
+        targets = list(getattr(args, "target", None) or ())
+        edit_scope = getattr(args, "edit_scope", None)
+        set_updates = parse_set_assignments(getattr(args, "set_values", None))
+        edit_impact = None
+        if targets or edit_scope or set_updates:
+            if not (resume_state and isinstance(resume_state.get("scene"), dict)):
+                raise ValueError(
+                    "Targeted edits (--target/--edit-scope/--set) require --resume pointing to a saved scene"
+                )
+            has_shape = bool(set(set_updates) & {"size_m", "width", "depth", "height", "scale"})
+            scope_val = edit_scope or ("material-only" if set_updates and not has_shape else "all-copies")
+            edit_impact = preview_edit_impact(resume_state["scene"], targets, scope_val, set_updates)
+
+        if getattr(args, "dry_run", False):
+            plan_out = run_dry_run(
+                prompt=args.prompt,
+                config=run_config,
+                resume_state=resume_state,
+                blender_executable=getattr(args, "blender", None),
+                no_blender=bool(getattr(args, "no_blender", False)),
+                provider=getattr(args, "provider", "llamacpp") or "llamacpp",
+                model=getattr(args, "model", None),
+                base_url=getattr(args, "base_url", None),
+                brief_path=getattr(args, "brief", None),
+                requirements_path=Path(args.requirements) if getattr(args, "requirements", None) else None,
+                replay_path=Path(args.replay) if getattr(args, "replay", None) else None,
+                edit_impact=edit_impact,
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(plan_out.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(plan_out.format_terminal())
+            return int(ExitCode.OK)
+
+        # Deterministic local edit or quality upgrade on resumed scene: ZERO LLM calls!
+        if (
+            stage == "compose"
+            and resume_state is not None
+            and isinstance(resume_state.get("scene"), dict)
+            and run_config.stop_after is None
+            and getattr(args, "replay", None) is None
+        ):
+            if edit_impact is not None:
+                print(format_edit_impact_preview(edit_impact))
+                edited_doc, impact = apply_local_scene_edit(
+                    resume_state["scene"], targets, edit_impact.scope, set_updates,
+                )
+            else:
+                edited_doc = dict(resume_state["scene"])
+                impact = None
+            edited_doc["quality"] = scene_quality_report(quality)
+            rev_diff = compute_revision_diff(resume_state["scene"], edited_doc)
+            parsed = parse_scene_document(edited_doc)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            scene_out = _write_scene_file(output_dir, edited_doc)
+            export_block: dict[str, Any]
+            if getattr(args, "no_blender", False):
+                export_block = {"status": "skipped", "reason": "--no-blender"}
+            else:
+                blender = getattr(args, "blender", None) or find_blender()
+                with use_profile(quality):
+                    exp_res = asyncio.run(export_scene(parsed, output_dir, blender))
+                export_block = {"status": "ok", **exp_res}
+            edit_report: dict[str, Any] = {
+                "status": "ok",
+                "prompt": edited_doc["prompt"],
+                "assembly": {"status": "ok"},
+                "acceptance": {"status": "ok"},
+                "conformance": {"status": "unverified", "checks": []},
+                "verdicts": {"technical": "ok", "independent": "unverified", "visual": "unverified"},
+                "quality": edited_doc["quality"],
+                "run_config": run_config.to_dict(),
+                **({"edit_impact": impact.to_dict()} if impact is not None else {}),
+                "revision_diff": rev_diff,
+                "llm_calls": 0,
+                "export": export_block,
+                "outputs": {
+                    "scene": str(scene_out),
+                    **({k: export_block[k] for k in ("blend", "glb", "render") if k in export_block}),
+                    "report": str(output_dir / "assembly_report.json"),
+                },
+            }
+            if not getattr(args, "no_html_report", False):
+                html_rep = generate_offline_user_report(
+                    edit_report,
+                    output_dir,
+                    revisions=discover_revisions(Path(resume_arg).parent if resume_arg else output_dir),
+                    revision_diff=rev_diff,
+                )
+                edit_report["outputs"]["user_report"] = html_rep.html_path
+            rep_path = _write_report(output_dir, "assembly_report.json", edit_report)
+            print(f"Scene: {scene_out}")
+            print(f"Report: {rep_path}")
+            return int(ExitCode.OK)
+
         if stage == "compose":
             # One ledger spans every model call, retry, replan and export of this attempt.
-            args.budget = RunBudget(quality.effective.budget)
+            args.budget = RunBudget(budget_caps)
         context = stage_assembly_attempt(output_dir) if stage == "compose" else nullcontext()
         with context as attempt:
             return _start_assembly(args, attempt.staging if attempt else output_dir, stage, attempt)
     except BudgetExceeded as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
-    except (OSError, ValueError) as exc:
+        return int(ExitCode.INVALID_INPUT)
+    except (OSError, ValueError, AssemblySceneError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
+        return int(ExitCode.INVALID_INPUT)
 
 
 def _start_assembly(
@@ -1322,7 +1642,7 @@ def _start_assembly(
 ) -> int:
     requirements = None
     brief = None
-    quality = resolve_profile(getattr(args, "quality", "preview"))
+    quality = getattr(args, "resolved_quality", None) or resolve_profile(getattr(args, "quality", None) or "preview")
     try:
         if attempt is not None:
             brief = build_design_brief(args.prompt, read_project(args.brief))
@@ -1426,9 +1746,19 @@ async def _export_assembly_composition(
                     "blender_version": result["blender_version"],
                     "isolation": result["isolation"],
                     "exported_glb": result["exported_glb"],
+                    **({"glb_verification": result["glb_verification"]} if result.get("glb_verification") else {}),
+                    **({"blend_hierarchy": result["blend_hierarchy"]} if result.get("blend_hierarchy") else {}),
+                    **(
+                        {"format_compatibility": result["format_compatibility"]}
+                        if result.get("format_compatibility")
+                        else {}
+                    ),
+                    **({"round_trip": result["round_trip"]} if result.get("round_trip") else {}),
                     **({"uv_reports": result["uv_reports"]} if result.get("uv_reports") else {}),
                     **({"glb_slots": result["glb_slots"]} if result.get("glb_slots") else {}),
                 }
+                if result.get("format_compatibility"):
+                    report["format_compatibility"] = result["format_compatibility"]
             if span is not None:
                 span.update(output=report["export"])
                 if report["status"] != "ok":
@@ -1441,36 +1771,168 @@ def cmd_assembly_compose(args: argparse.Namespace) -> int:
 
 
 def cmd_assembly_rebuild(args: argparse.Namespace) -> int:
+    from .cli_control import (
+        ExitCode,
+        apply_budget_overrides,
+        apply_local_scene_edit,
+        compute_revision_diff,
+        discover_revisions,
+        format_edit_impact_preview,
+        format_revisions_table,
+        format_user_error,
+        generate_offline_user_report,
+        parse_set_assignments,
+        preview_edit_impact,
+        resolve_run_config,
+        run_dry_run,
+    )
+    from .export_contract import (
+        ExecutorCompatibilityError,
+        RebuildMode,
+        SnapshotIsolationGuard,
+        load_scene_for_rebuild,
+    )
+
     output_dir = _assembly_output_dir(args.output)
+    if getattr(args, "list_revisions", False):
+        revs = discover_revisions(Path(args.scene) if args.scene else output_dir)
+        if getattr(args, "json", False):
+            print(json.dumps([r.to_dict() for r in revs], indent=2, ensure_ascii=False))
+        else:
+            print(format_revisions_table(revs))
+        return int(ExitCode.OK)
+
+    mode = getattr(args, "mode", RebuildMode.AUTO.value)
+    allow_mismatch = bool(getattr(args, "allow_executor_mismatch", False))
+    verify_rt = bool(getattr(args, "verify_round_trip", False))
     try:
-        document, dense = read_scene_file(Path(args.scene))
-        scene = parse_scene_document(document, dense=dense)
-        resolution = resolution_from_scene(scene.quality) if scene.quality else resolve_profile("preview")
+        if not args.scene:
+            raise ValueError("scene path is required unless --list-revisions is set")
+        prepared = load_scene_for_rebuild(
+            Path(args.scene),
+            mode=mode,
+            allow_executor_mismatch=allow_mismatch,
+        )
+        scene = prepared.scene
+        orig_doc = scene.to_document()
+        saved_q = (scene.quality or {}).get("requested") or (scene.quality or {}).get("profile")
+        run_config = resolve_run_config(
+            cli_values={
+                "quality": getattr(args, "quality", None),
+                "max_seconds": getattr(args, "max_seconds", None),
+                "max_triangles": getattr(args, "max_triangles", None),
+                "max_map_size": getattr(args, "max_map_size", None),
+                "max_texels": getattr(args, "max_texels", None),
+            },
+            saved={"quality": saved_q} if saved_q else None,
+        )
+        resolution = (
+            resolve_profile(run_config.quality)
+            if getattr(args, "quality", None)
+            else (resolution_from_scene(scene.quality) if scene.quality else resolve_profile(run_config.quality))
+        )
+        resolution, _ = apply_budget_overrides(resolution, run_config)
+
+        targets = list(getattr(args, "target", None) or ())
+        edit_scope = getattr(args, "edit_scope", None)
+        set_updates = parse_set_assignments(getattr(args, "set_values", None))
+        edit_impact = None
+        rev_diff = None
+        if targets or edit_scope or set_updates:
+            scope_val = edit_scope or (
+                "material-only"
+                if set_updates and not (set(set_updates) & {"size_m", "width", "depth", "height", "scale"})
+                else "all-copies"
+            )
+            edit_impact = preview_edit_impact(orig_doc, targets, scope_val, set_updates)
+
+        if getattr(args, "dry_run", False):
+            plan_out = run_dry_run(
+                prompt=scene.prompt,
+                config=run_config,
+                resume_state={"plan": orig_doc["plan"], "scene": orig_doc, "completed_steps": ["plan", "materials"]},
+                blender_executable=getattr(args, "blender", None),
+                no_blender=False,
+                edit_impact=edit_impact,
+                rebuild_mode=prepared.resolved_mode,
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(plan_out.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(plan_out.format_terminal())
+            return int(ExitCode.OK)
+
+        if edit_impact is not None:
+            print(format_edit_impact_preview(edit_impact))
+            edited_doc, edit_impact = apply_local_scene_edit(orig_doc, targets, edit_impact.scope, set_updates)
+            if getattr(args, "quality", None):
+                edited_doc["quality"] = scene_quality_report(resolution)
+            rev_diff = compute_revision_diff(orig_doc, edited_doc)
+            scene = parse_scene_document(edited_doc, recompute_recipes=(prepared.resolved_mode == "recipe"))
+            output_dir.mkdir(parents=True, exist_ok=True)
+            _write_scene_file(output_dir, edited_doc)
         blender = args.blender or find_blender()
-    except (AssemblySceneError, OSError, ValueError, SystemExit) as exc:
+    except (AssemblySceneError, ExecutorCompatibilityError, OSError, ValueError, SystemExit) as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
+        return int(ExitCode.INVALID_INPUT)
     try:
-        with use_profile(resolution):
-            result = asyncio.run(export_scene(scene, output_dir, blender))
+        guard = SnapshotIsolationGuard() if prepared.resolved_mode == "snapshot" else nullcontext()
+        with guard, use_profile(resolution):
+            result = asyncio.run(
+                export_scene(
+                    scene,
+                    output_dir,
+                    blender,
+                    verify_round_trip=verify_rt,
+                    test_relocation=verify_rt,
+                )
+            )
     except Exception as exc:
         path = _write_report(output_dir, "assembly_rebuild_report.json", {
             "status": "failed",
             "scene": str(Path(args.scene).resolve()),
+            **prepared.to_report_block(),
             "error": str(exc),
         })
-        print(f"Assembly rebuild failed: {exc}\nReport: {path}", file=sys.stderr)
-        return 1
-    path = _write_report(output_dir, "assembly_rebuild_report.json", {
-        "status": "ok",
+        print(format_user_error(f"Assembly rebuild failed: {exc}", stage="rebuild"), file=sys.stderr)
+        print(f"Report: {path}", file=sys.stderr)
+        return int(ExitCode.TECHNICAL_FAILURE)
+    rt_block = result.get("round_trip")
+    rebuild_ok = rt_block is None or rt_block.get("passed", False)
+    rebuild_report: dict[str, Any] = {
+        "status": "ok" if rebuild_ok else "failed",
+        "prompt": scene.prompt,
         "scene": str(Path(args.scene).resolve()),
+        "assembly": {"status": "ok"},
+        "export": {"status": "ok", **result},
+        "conformance": {"status": "unverified", "checks": []},
+        "verdicts": {"technical": "ok", "independent": "unverified", "visual": "unverified"},
+        "quality": scene.quality or scene_quality_report(resolution),
+        "outputs": {
+            "scene": str(Path(args.scene).resolve()),
+            "blend": result["blend"],
+            "glb": result["glb"],
+            "render": result["render"],
+            "report": str(output_dir / "assembly_rebuild_report.json"),
+        },
+        **prepared.to_report_block(),
+        **({"edit_impact": edit_impact.to_dict()} if edit_impact is not None else {}),
+        **({"revision_diff": rev_diff} if rev_diff is not None else {}),
         **result,
-    })
+    }
+    if not getattr(args, "no_html_report", False):
+        html_rep = generate_offline_user_report(
+            rebuild_report, output_dir, revision_diff=rev_diff,
+        )
+        rebuild_report["outputs"]["user_report"] = html_rep.html_path
+    path = _write_report(output_dir, "assembly_rebuild_report.json", rebuild_report)
     print(f"Blend: {result['blend']}")
     print(f"GLB: {result['glb']}")
     print(f"Render: {result['render']}")
+    if html_out := rebuild_report["outputs"].get("user_report"):
+        print(f"User report: {html_out}")
     print(f"Report: {path}")
-    return 0
+    return int(ExitCode.OK if rebuild_ok else ExitCode.SCENE_REJECTED)
 
 
 def _assembly_geometry_document(report: dict[str, Any]) -> dict[str, Any]:
@@ -2268,22 +2730,56 @@ def main(argv: list[str] | None = None) -> int:
             epilog=f'Example: shapeforge {command} "oak writing desk" --provider llamacpp '
                    "--base-url http://127.0.0.1:8080/v1 --model qwen3.5-4b -o out/desk",
         )
-        p.add_argument("prompt", help="Text description of the object")
+        if command == "assembly-compose":
+            p.add_argument(
+                "prompt", nargs="?",
+                help="Text description of the object (optional with --resume/--list-revisions)",
+            )
+        else:
+            p.add_argument("prompt", help="Text description of the object")
         p.add_argument("-o", "--output", help="Output directory (default: out/assembly/<timestamp>)")
         p.add_argument("--provider", choices=["local", "ollama", "openai", "llamacpp", "gemini"],
                        default="llamacpp", help="LLM provider (default: llamacpp)")
         p.add_argument("--model", help="LLM model name (default: qwen2.5-coder:7b)")
         p.add_argument("--base-url", help="Custom API base URL for --provider")
         p.add_argument("--api-key", help="API key for cloud providers")
-        p.add_argument("--seed", type=_assembly_seed, default=ASSEMBLY_COMPLETION_OPTIONS["seed"],
-                       help="llama.cpp decoding seed (default: %(default)s)")
+        p.add_argument("--seed", type=_assembly_seed, default=None,
+                       help=f"llama.cpp decoding seed (CLI > env > saved > {ASSEMBLY_COMPLETION_OPTIONS['seed']})")
         blender = p.add_mutually_exclusive_group()
         blender.add_argument("--blender", help="Blender executable for preview exports (default: autodetect)")
         blender.add_argument("--no-blender", action="store_true", help="Write JSON only, without preview exports")
         if command == "assembly-compose":
             p.add_argument("--brief", type=Path, metavar="JSON", help="User design inputs shared with the planner")
-            p.add_argument("--quality", choices=("preview", "standard", "high"), default="preview",
-                           help="Enforced tessellation and baking caps (default: preview)")
+            p.add_argument("--quality", choices=("preview", "standard", "high"), default=None,
+                           help="Quality profile (precedence: CLI > env > saved > preview)")
+            p.add_argument(
+                "--stop-after", choices=("blockout", "primary", "secondary", "micro"), default=None,
+                help="Stop cleanly after the chosen pass and write a resumable checkpoint (exit code 4)",
+            )
+            p.add_argument("--resume", metavar="PATH", help="Resume from an attempt dir, report, scene, or checkpoint")
+            p.add_argument("--max-seconds", type=float, default=None, help="Wall-clock time limit in seconds")
+            p.add_argument("--max-triangles", type=int, default=None, help="Maximum total triangle budget")
+            p.add_argument("--max-map-size", type=int, default=None, help="Maximum texture map side in pixels")
+            p.add_argument("--max-texels", type=int, default=None, help="Maximum total baked texel budget")
+            p.add_argument(
+                "--dry-run", action="store_true",
+                help="Show upcoming nodes, cache hits, cost range & missing resources",
+            )
+            p.add_argument("--list-revisions", action="store_true", help="List revisions and stable part/instance IDs")
+            p.add_argument(
+                "--target", action="append", metavar="ID",
+                help="Target stable part or instance ID (repeatable)",
+            )
+            p.add_argument(
+                "--edit-scope",
+                choices=("all-copies", "this-instance", "preserve-shape", "material-only"),
+                default=None,
+                help="Edit scope: all-copies, this-instance, preserve-shape, or material-only",
+            )
+            p.add_argument("--set", dest="set_values", action="append", metavar="KEY=VAL",
+                           help="Parameter edit (e.g. width=0.8, size_m=0.8,0.4,0.05, base_color=#2b4c7e)")
+            p.add_argument("--no-html-report", action="store_true", help="Skip generating user_report.html")
+            p.add_argument("--json", action="store_true", help="Emit JSON for --dry-run or --list-revisions")
             p.add_argument(
                 "--visual-review", action="store_true",
                 help="Review renders of the generated meshes with a vision-capable model before composition",
@@ -2307,9 +2803,47 @@ def main(argv: list[str] | None = None) -> int:
         description="Load assembly_scene.json and export .blend, baked .glb and a preview with no model calls.",
         epilog="Example: shapeforge assembly-rebuild out/desk/assembly_scene.json -o out/desk/rebuilt",
     )
-    p.add_argument("scene", help="Path to assembly_scene.json")
+    p.add_argument("scene", nargs="?", help="Path to assembly_scene.json or assembly_scene.sfsc")
     p.add_argument("-o", "--output", help="Output directory (default: out/assembly/<timestamp>)")
     p.add_argument("--blender", help="Blender executable (default: autodetect)")
+    p.add_argument("--quality", choices=("preview", "standard", "high"), default=None,
+                   help="Override quality profile for offline rebuild")
+    p.add_argument("--max-seconds", type=float, default=None, help="Wall-clock time limit in seconds")
+    p.add_argument("--max-triangles", type=int, default=None, help="Maximum triangle cap")
+    p.add_argument("--max-map-size", type=int, default=None, help="Maximum texture map side in pixels")
+    p.add_argument("--max-texels", type=int, default=None, help="Maximum total baked texel cap")
+    p.add_argument(
+        "--dry-run", action="store_true",
+        help="Preview rebuild nodes, cache hits & edit impact without running",
+    )
+    p.add_argument("--list-revisions", action="store_true", help="List revisions under the given path")
+    p.add_argument("--target", action="append", metavar="ID", help="Target stable part or instance ID for local edit")
+    p.add_argument(
+        "--edit-scope",
+        choices=("all-copies", "this-instance", "preserve-shape", "material-only"),
+        default=None,
+        help="Edit scope: all-copies, this-instance, preserve-shape, or material-only",
+    )
+    p.add_argument("--set", dest="set_values", action="append", metavar="KEY=VAL",
+                   help="Local edit assignment (e.g. height=0.8, base_color=#2b4c7e, roughness=0.3)")
+    p.add_argument("--no-html-report", action="store_true", help="Skip generating user_report.html")
+    p.add_argument("--json", action="store_true", help="Emit JSON for --dry-run or --list-revisions")
+    p.add_argument(
+        "--mode",
+        choices=("auto", "snapshot", "recipe"),
+        default="auto",
+        help="Replay frozen snapshot arrays (snapshot) or recompute from recipe with executor check (recipe)",
+    )
+    p.add_argument(
+        "--allow-executor-mismatch",
+        action="store_true",
+        help="Allow recipe recomputation when recorded executor versions differ",
+    )
+    p.add_argument(
+        "--verify-round-trip",
+        action="store_true",
+        help="Open exported BLEND and re-import GLB in clean relocated Blender processes to verify fidelity",
+    )
     p.set_defaults(func=cmd_assembly_rebuild)
     p = sub.add_parser("asset", help="Manage the asset catalog")
     asset_sub = p.add_subparsers(dest="asset_command", required=True)
@@ -2458,4 +2992,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

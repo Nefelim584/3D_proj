@@ -16,7 +16,7 @@ from typing import Any
 
 from .assembly import AssemblyPlan
 from .assembly_budget import DIRECT_LIMIT, check_triangle_budget, procedural_limit
-from .assembly_glb import GlbError, measure_glb
+from .assembly_glb import GlbError, measure_glb, verify_glb_against_scene
 from .assembly_limits import (
     ASSEMBLY_RENDER_ENGINES,
     MAX_ASSEMBLY_COORDINATE_M,
@@ -109,6 +109,7 @@ class AssemblyScene:
     warnings: tuple[str, ...]
     settings: dict[str, Any]
     quality: dict[str, Any] | None = None
+    executors: dict[str, Any] | None = None
 
     def to_document(self) -> dict[str, Any]:
         return {
@@ -138,6 +139,7 @@ class AssemblyScene:
             "warnings": list(self.warnings),
             "render_settings": self.settings,
             **({"quality": self.quality} if self.quality is not None else {}),
+            **({"executors": dict(self.executors)} if self.executors is not None else {}),
         }
 
 
@@ -183,7 +185,11 @@ def build_scene_document(
 
 
 def parse_scene_document(
-    value: object, settings: dict[str, Any] | None = None, *, dense: bool = False,
+    value: object,
+    settings: dict[str, Any] | None = None,
+    *,
+    dense: bool = False,
+    recompute_recipes: bool = True,
 ) -> AssemblyScene:
     """Validate a saved scene document or a freshly built one.
 
@@ -192,11 +198,15 @@ def parse_scene_document(
     assembly triangle budget instead of the frozen 128/252 reply cell. The
     total is still enforced by :func:`check_triangle_budget`, so this never
     raises the profile ceiling. A v1 JSON scene keeps the reply cell.
+
+    ``recompute_recipes=False`` is used by F30 snapshot replay: stored verified
+    mesh arrays are validated and replayed directly without re-running recipe
+    compilers or simulators.
     """
     data = _object(value, "scene")
     allowed = {
         "schema_version", "prompt", "plan", "parts", "instances", "bounds", "size_m",
-        "warnings", "render_settings", "quality",
+        "warnings", "render_settings", "quality", "executors",
     }
     unexpected = set(data) - allowed
     if unexpected:
@@ -229,7 +239,9 @@ def parse_scene_document(
             raise AssemblySceneError(f"scene part {part_id!r} is not declared by the plan")
         if part_id in parts:
             raise AssemblySceneError(f"scene has two entries for part {part_id!r}")
-        geometry = _parse_geometry(part["geometry"], declared[part_id], part_id, dense=dense)
+        geometry = _parse_geometry(
+            part["geometry"], declared[part_id], part_id, dense=dense, recompute_recipes=recompute_recipes,
+        )
         try:
             material = parse_part_material(part["material"]).to_dict()
         except ValueError as exc:
@@ -306,6 +318,9 @@ def parse_scene_document(
         quality = validate_scene_quality(data["quality"]) if "quality" in data else None
     except ValueError as exc:
         raise AssemblySceneError(str(exc)) from None
+    executors: dict[str, Any] | None = None
+    if "executors" in data and data["executors"] is not None:
+        executors = dict(_object(data["executors"], "scene.executors"))
     return AssemblyScene(
         prompt=prompt,
         plan=plan,
@@ -317,6 +332,7 @@ def parse_scene_document(
         warnings=tuple(raw_warnings),
         settings=merged,
         quality=quality,
+        executors=executors,
     )
 
 
@@ -331,8 +347,17 @@ async def export_scene(
     output_dir: str | Path,
     blender_executable: str,
     daemon: Any = None,
+    *,
+    verify_round_trip: bool = False,
+    test_relocation: bool = False,
 ) -> dict[str, Any]:
     """Build the scene in Blender, render a preview and export BLEND + baked GLB."""
+    from .export_contract import (
+        build_blend_hierarchy_plan,
+        build_format_compatibility_report,
+        verify_round_trip_in_blender,
+    )
+
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     client = daemon or BlenderDaemonClient()
@@ -341,6 +366,7 @@ async def export_scene(
     blend = output_dir / ASSEMBLY_BLEND_FILENAME
     glb = output_dir / ASSEMBLY_GLB_FILENAME
     render = output_dir / ASSEMBLY_RENDER_FILENAME
+    blend_plan = build_blend_hierarchy_plan(scene)
 
     with TemporaryDirectory(dir=output_dir, prefix=".assembly-") as directory:
         temporary = Path(directory)
@@ -396,6 +422,7 @@ async def export_scene(
             for instance in scene.instances:
                 part = scene.parts[instance.part]
                 size = part_sizes[instance.part]
+                inst_plan = blend_plan.instances[instance.id]
                 mesh_payload = blender_input(part.geometry, [s / 2 for s in size])
                 bundle = part_uv_bundles.get(instance.part)
                 if bundle is not None and "uv_map" in bundle:
@@ -417,7 +444,13 @@ async def export_scene(
                         "rotation": list(instance.rotation),
                     },
                     "part_material": part.material,
+                    "part_id": inst_plan.part_id,
+                    "collection": inst_plan.collection,
+                    "share_mesh": inst_plan.share_mesh,
+                    "sf_metadata": inst_plan.sf_metadata,
                 }
+                if inst_plan.curves:
+                    custom_mesh_call["curves"] = list(inst_plan.curves)
                 if part.material_graph is not None:
                     custom_mesh_call["material_graph"] = part.material_graph
                 result = await client.call("add_custom_mesh", custom_mesh_call)
@@ -489,6 +522,21 @@ async def export_scene(
                 f"exported GLB spans {[round(value, 6) for value in exported.size]} m, "
                 f"but the scene declares {[round(value, 6) for value in declared]} m"
             )
+        has_real_glb_export = isinstance(glb_export_result, dict) and bool(glb_export_result.get("objects"))
+        try:
+            glb_match = verify_glb_against_scene(
+                glb_candidate,
+                scene,
+                strict_materials=has_real_glb_export,
+                strict_normals=has_real_glb_export,
+                strict_indices=has_real_glb_export,
+            )
+        except GlbError as exc:
+            raise AssemblySceneError(f"exported GLB failed inspection: {exc}") from None
+        if not glb_match.passed:
+            raise AssemblySceneError(
+                "exported GLB failed F30 verification: " + "; ".join(glb_match.errors)
+            )
         blend_candidate.replace(blend)
         glb_candidate.replace(glb)
         render_candidate.replace(render)
@@ -507,6 +555,34 @@ async def export_scene(
             {pid: parse_material_graph(g) for pid, g in graph_entries.items()},
         )
 
+    slots_by_obj: dict[str, Any] = {}
+    if isinstance(glb_export_result, dict) and glb_export_result.get("objects"):
+        slots_by_obj = {
+            item["object_id"]: item["glb_slots"]
+            for item in glb_export_result["objects"]
+            if isinstance(item, dict) and item.get("glb_slots")
+        }
+
+    round_trip_report = None
+    if verify_round_trip:
+        round_trip_report = verify_round_trip_in_blender(
+            scene,
+            blend,
+            glb,
+            blender_executable,
+            test_relocation=test_relocation,
+        )
+
+    compat_report = build_format_compatibility_report(
+        scene,
+        blend_plan=blend_plan,
+        glb_inspection=glb_match.inspection,
+        glb_match=glb_match,
+        round_trip=round_trip_report,
+        glb_slots=slots_by_obj or None,
+        materials_sidecar=str(materials_sidecar) if materials_sidecar is not None else None,
+    )
+
     output_record: dict[str, Any] = {
         "blend": str(blend),
         "glb": str(glb),
@@ -518,19 +594,18 @@ async def export_scene(
         "isolation": client.isolation_status,
         "objects": object_names,
         "exported_glb": exported.to_dict(),
+        "glb_verification": glb_match.to_dict(),
+        "blend_hierarchy": blend_plan.to_dict(),
+        "format_compatibility": compat_report.to_dict(),
     }
+    if round_trip_report is not None:
+        output_record["round_trip"] = round_trip_report.to_dict()
     if materials_sidecar is not None:
         output_record["materials_sidecar"] = str(materials_sidecar)
     if uv_reports:
         output_record["uv_reports"] = uv_reports
-    if isinstance(glb_export_result, dict) and glb_export_result.get("objects"):
-        slots_by_obj = {
-            item["object_id"]: item["glb_slots"]
-            for item in glb_export_result["objects"]
-            if isinstance(item, dict) and item.get("glb_slots")
-        }
-        if slots_by_obj:
-            output_record["glb_slots"] = slots_by_obj
+    if slots_by_obj:
+        output_record["glb_slots"] = slots_by_obj
     return output_record
 
 
@@ -732,9 +807,13 @@ def _camera(scene: AssemblyScene, config: dict[str, Any], aspect: float) -> dict
     return {"location": list(location), "rotation": list(rotation), "focal_length": focal}
 
 
-def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = False) -> dict[str, Any]:
+def _parse_geometry(
+    value: object, part: Any, part_id: str, *, dense: bool = False, recompute_recipes: bool = True,
+) -> dict[str, Any]:
     geometry = _object(value, f"geometry for part {part_id!r}")
     if "details" in geometry:
+        if not recompute_recipes and "vertices_m" in geometry and "faces" in geometry:
+            return _parse_snapshot_geometry(geometry, part, part_id)
         from .detail_mesh import rebuild
 
         details = _object(geometry["details"], "details")
@@ -746,7 +825,7 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
             source = _object(details["primary"], "primary")
             if "details" in source or source.get("method") not in ("mesh", "procedural"):
                 raise AssemblySceneError("invalid detail source")
-        base = _parse_geometry(source, part, part_id)
+        base = _parse_geometry(source, part, part_id, recompute_recipes=recompute_recipes)
         try:
             regenerated = rebuild(base, part, details["plans"])
         except ValueError as exc:
@@ -759,6 +838,8 @@ def _parse_geometry(value: object, part: Any, part_id: str, *, dense: bool = Fal
         _check_cached_recipe(regenerated, geometry, part_id, dense=dense)
         return regenerated
     if geometry.get("method") == "recipe":
+        if not recompute_recipes:
+            return _parse_snapshot_geometry(geometry, part, part_id)
         return _parse_recipe_geometry(geometry, part, part_id, dense=dense)
     # ``fit`` is optional because interpretation of ``vertices_m`` did not
     # change: those metres remain the single source of truth. When recorded it
@@ -1004,6 +1085,24 @@ def _check_soft(value: object, part_id: str) -> dict[str, Any]:
                              or value[key] < 0):
             raise AssemblySceneError(f"soft record for {part_id!r} has an invalid {key}")
     return dict(value)
+
+
+def _parse_snapshot_geometry(geometry: dict[str, Any], part: Any, part_id: str) -> dict[str, Any]:
+    """Validate stored frozen mesh arrays directly for F30 snapshot replay without re-running recipes."""
+    vertices = geometry.get("vertices_m")
+    faces = geometry.get("faces")
+    if not isinstance(vertices, list) or not isinstance(faces, list) or not vertices or not faces:
+        raise AssemblySceneError(
+            f"snapshot replay for part {part_id!r} requires stored vertices_m and faces"
+        )
+    ceiling = active_profile().assembly.triangles
+    if len(vertices) > ceiling or len(faces) > ceiling:
+        raise AssemblySceneError(f"snapshot geometry for {part_id!r} exceeds {ceiling} vertices/triangles")
+    if "instances" not in geometry:
+        _metric_extents(vertices, part, part_id)
+    cleaned = dict(geometry)
+    cleaned.update(_check_uv_attributes(geometry, vertices, faces, part_id))
+    return cleaned
 
 
 def _parse_recipe_geometry(

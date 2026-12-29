@@ -798,6 +798,9 @@ async def run(spec: SoftSpec, colliders: Sequence[Collider], blender: str, *,
     spec.check_budget()
     if previous is not None and not needs_resimulation(previous, spec, colliders, settings):
         return previous, {"reused": True, "frames": 0, "solver": previous.solver}
+    from .export_contract import assert_snapshot_allows
+
+    assert_snapshot_allows("soft_body_simulator")
     # A private Blender process: the shared daemon must stay free for health
     # checks, and a runaway bake must be killable.
     from .soft_worker import simulate_isolated

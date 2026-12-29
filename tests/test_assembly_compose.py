@@ -1407,10 +1407,10 @@ def test_compose_cli_writes_the_offline_scene_without_blender(
 
 @pytest.mark.parametrize(("width", "export", "strict", "status", "publication", "code"), [
     (0.6, True, True, "ok", "accepted", 0),
-    (0.7, True, True, "failed", "rejected", 1),
+    (0.7, True, True, "failed", "rejected", 3),
     (0.7, True, False, "failed", "rejected", 0),
     (None, True, False, "unverified", "unverified", 0),
-    (0.6, False, True, "ok", "unverified", 1),
+    (0.6, False, True, "ok", "unverified", 3),
 ])
 def test_compose_cli_distinguishes_export_from_strict_conformance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -1470,7 +1470,7 @@ def test_user_brief_and_independent_file_gate_publication_separately(
     output = tmp_path / "attempts"
     code = cli.main(["assembly-compose", "plaque", "-o", str(output), "--blender", "/fake/blender",
                      "--brief", str(project), "--strict-acceptance", "--requirements", str(reference)])
-    assert code == (0 if success else 1)
+    assert code == (0 if success else 3)
     sent = orchestrator.calls[0][0]
     assert "Art Deco" in sent and "private-answer" not in sent and "0.00321" not in sent
     report = _published_report(output, "accepted" if success else "diagnostics")

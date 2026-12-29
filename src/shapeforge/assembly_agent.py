@@ -50,7 +50,7 @@ from .geometry_recipe import (
     validate_fragment,
 )
 from .instance_geometry import points, triangle_count
-from .llm_clients import LLMClient, llm_seed_offset, llm_thinking
+from .llm_clients import LLMClient, llm_max_tokens, llm_seed_offset, llm_thinking
 from .mesh_spec import fit_solid_to_unit_box, validate_part_anchors, validate_solid_mesh
 from .part_materials import (
     has_explicit_material,
@@ -303,11 +303,19 @@ async def _ask(
     *, correction: list[dict[str, Any]] | None = None, image: str | None = None,
     images: Sequence[str] | None = None,
     schema: dict[str, Any] | None = None, seed_offset: int = 0, thinking: bool | None = None,
+    role: str | None = None,
 ) -> dict[str, Any]:
     if client is None:
         raise GenerativeError("assembly requires an LLM provider")
+    from .runtime_perf import (
+        assert_no_dense_mesh_in_llm_payload,
+        infer_llm_role,
+        resolve_role_max_tokens,
+    )
+
     if "prompt" in request:
         check_prompt_budget(request["prompt"])
+    assert_no_dense_mesh_in_llm_payload(request)
     text = json.dumps(request, ensure_ascii=False, allow_nan=False)
     attached: list[str] = []
     if image is not None:
@@ -333,7 +341,14 @@ async def _ask(
     decision_scope = (
         client.decision(max_bytes, retry=retry) if isinstance(client, MeasuredAssemblyClient) else nullcontext()
     )
-    with decision_scope, llm_seed_offset(effective_seed_offset), llm_thinking(effective_thinking):
+    resolved_role = role or infer_llm_role(name)
+    role_token_cap = resolve_role_max_tokens(resolved_role, thinking=effective_thinking)
+    with (
+        decision_scope,
+        llm_seed_offset(effective_seed_offset),
+        llm_thinking(effective_thinking),
+        llm_max_tokens(role_token_cap),
+    ):
         response = await trace_completion(client, name, [
             {"role": "system", "content": prompt},
             {"role": "user", "content": user_content},
@@ -399,6 +414,7 @@ async def review_assembly_layout(
         trace["model_calls"] += 1
         intent = await _ask(
             client, "A4 Layout Intent", _LAYOUT_INTENT, {"prompt": prompt}, 4096, schema=_LAYOUT_INTENT_SCHEMA,
+            role="critic",
         )
         try:
             trace["layout_intent"] = _LayoutIntent.model_validate(intent).model_dump(mode="json")
@@ -483,7 +499,7 @@ async def read_scene(
     """First independent pass: what is in the picture, with no intent supplied."""
     payload = await _ask(
         client, "A4 Scene Reading", _SCENE_READING, {}, 2048, image=image,
-        schema=with_refusal(_SceneReading.model_json_schema()),
+        schema=with_refusal(_SceneReading.model_json_schema()), role="critic",
     )
     try:
         reading = _SceneReading.model_validate(payload)
@@ -505,7 +521,7 @@ async def verify_scene(
     payload = await _ask(
         client, "A4 Scene Verdict", _SCENE_VERDICT,
         {"intent": intent, "recognised": reading}, 2048,
-        schema=with_refusal(_SceneVerdict.model_json_schema()),
+        schema=with_refusal(_SceneVerdict.model_json_schema()), role="critic",
     )
     try:
         verdict = _SceneVerdict.model_validate(payload)
@@ -899,7 +915,9 @@ def _geometry_input(plan: dict[str, Any], part_id: str) -> dict[str, Any]:
 
 async def design_assembly_part(client: LLMClient | None, plan: dict[str, Any], part_id: str) -> dict[str, Any]:
     request = _part_input(plan, part_id)
-    payload = await _ask(client, f"A1 Part {part_id}", _PART, request, 8192, schema=_PART_SCHEMA, thinking=False)
+    payload = await _ask(
+        client, f"A1 Part {part_id}", _PART, request, 8192, schema=_PART_SCHEMA, thinking=False, role="operation",
+    )
     try:
         brief = _PartDesign.model_validate(payload)
     except ValidationError as exc:
@@ -1552,7 +1570,7 @@ async def _surface_decision(
     client: LLMClient | None, name: str, prompt: str, request: dict[str, Any], schema: dict[str, Any],
     validate: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> dict[str, Any]:
-    payload = await _ask(client, name, prompt, request, 1024, schema=schema, thinking=False)
+    payload = await _ask(client, name, prompt, request, 1024, schema=schema, thinking=False, role="material")
     return validate(payload)
 
 
@@ -1952,9 +1970,14 @@ async def _generate_part_artifact(
         trace["attempts"] = attempt
         payload = None
         try:
+            kind_role = (
+                "material" if kind == "material"
+                else "critic" if kind in ("review", "layout review")
+                else "operation"
+            )
             payload = await _ask(
                 client, f"{name} attempt {attempt}", system_prompt, request, max_bytes,
-                correction=correction, image=image, schema=schema, thinking=thinking,
+                correction=correction, image=image, schema=schema, thinking=thinking, role=kind_role,
             )
             return validate(payload)
         except (_AssemblyRefusal, BudgetExceeded):

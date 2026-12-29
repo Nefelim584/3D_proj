@@ -1,4 +1,4 @@
-.PHONY: t3d t3d-traced a1 a1-traced a2 a2-traced a3 a3-traced a4 a4-traced langfuse-up
+.PHONY: t3d t3d-traced a1 a1-traced a2 a2-traced a3 a3-traced a4 a4-traced a4-rebuild langfuse-up
 
 BRIEF ?=
 QUALITY ?=
@@ -6,9 +6,21 @@ REQUIREMENTS ?=
 STRICT_ACCEPTANCE ?=
 SEED ?=
 OUTPUT ?=
+STOP_AFTER ?=
+RESUME ?=
+MAX_SECONDS ?=
+MAX_TRIANGLES ?=
+MAX_MAP_SIZE ?=
+DRY_RUN ?=
+TARGET ?=
+EDIT_SCOPE ?=
+SET ?=
+SCENE ?=
+MODE ?=
+VERIFY_ROUND_TRIP ?=
 # Keep the raw values out of the recipe shell; each a4 target exports them
 # verbatim into the launcher's environment instead.
-unexport BRIEF QUALITY REQUIREMENTS STRICT_ACCEPTANCE SEED OUTPUT
+unexport BRIEF QUALITY REQUIREMENTS STRICT_ACCEPTANCE SEED OUTPUT STOP_AFTER RESUME MAX_SECONDS MAX_TRIANGLES MAX_MAP_SIZE DRY_RUN TARGET EDIT_SCOPE SET SCENE MODE VERIFY_ROUND_TRIP
 
 t3d:
 	@exec uv run --locked --python 3.12 python scripts/t3d.py
@@ -46,6 +58,15 @@ a4: export T3D_REQUIREMENTS := $(value REQUIREMENTS)
 a4: export T3D_STRICT_ACCEPTANCE := $(value STRICT_ACCEPTANCE)
 a4: export T3D_SEED := $(value SEED)
 a4: export T3D_OUTPUT := $(value OUTPUT)
+a4: export T3D_STOP_AFTER := $(value STOP_AFTER)
+a4: export T3D_RESUME := $(value RESUME)
+a4: export T3D_MAX_SECONDS := $(value MAX_SECONDS)
+a4: export T3D_MAX_TRIANGLES := $(value MAX_TRIANGLES)
+a4: export T3D_MAX_MAP_SIZE := $(value MAX_MAP_SIZE)
+a4: export T3D_DRY_RUN := $(value DRY_RUN)
+a4: export T3D_TARGET := $(value TARGET)
+a4: export T3D_EDIT_SCOPE := $(value EDIT_SCOPE)
+a4: export T3D_SET := $(value SET)
 a4:
 	@exec uv run --locked --python 3.12 python scripts/t3d.py a4
 
@@ -55,8 +76,29 @@ a4-traced: export T3D_REQUIREMENTS := $(value REQUIREMENTS)
 a4-traced: export T3D_STRICT_ACCEPTANCE := $(value STRICT_ACCEPTANCE)
 a4-traced: export T3D_SEED := $(value SEED)
 a4-traced: export T3D_OUTPUT := $(value OUTPUT)
+a4-traced: export T3D_STOP_AFTER := $(value STOP_AFTER)
+a4-traced: export T3D_RESUME := $(value RESUME)
+a4-traced: export T3D_MAX_SECONDS := $(value MAX_SECONDS)
+a4-traced: export T3D_MAX_TRIANGLES := $(value MAX_TRIANGLES)
+a4-traced: export T3D_MAX_MAP_SIZE := $(value MAX_MAP_SIZE)
+a4-traced: export T3D_DRY_RUN := $(value DRY_RUN)
+a4-traced: export T3D_TARGET := $(value TARGET)
+a4-traced: export T3D_EDIT_SCOPE := $(value EDIT_SCOPE)
+a4-traced: export T3D_SET := $(value SET)
 a4-traced:
 	@exec uv run --locked --python 3.12 --extra tracing --env-file out/langfuse/client.env python scripts/t3d.py a4
+
+a4-rebuild: export T3D_SCENE := $(value SCENE)
+a4-rebuild: export T3D_MODE := $(value MODE)
+a4-rebuild: export T3D_OUTPUT := $(value OUTPUT)
+a4-rebuild: export T3D_QUALITY := $(value QUALITY)
+a4-rebuild: export T3D_VERIFY_ROUND_TRIP := $(value VERIFY_ROUND_TRIP)
+a4-rebuild: export T3D_TARGET := $(value TARGET)
+a4-rebuild: export T3D_EDIT_SCOPE := $(value EDIT_SCOPE)
+a4-rebuild: export T3D_SET := $(value SET)
+a4-rebuild: export T3D_DRY_RUN := $(value DRY_RUN)
+a4-rebuild:
+	@exec uv run --locked --python 3.12 python -c 'import os, sys; from shapeforge.cli import main; argv=["assembly-rebuild"]; (argv.append(os.environ["T3D_SCENE"]) if os.environ.get("T3D_SCENE") else None); (argv.extend(["-o", os.environ["T3D_OUTPUT"]]) if os.environ.get("T3D_OUTPUT") else None); (argv.extend(["--mode", os.environ["T3D_MODE"]]) if os.environ.get("T3D_MODE") else None); (argv.extend(["--quality", os.environ["T3D_QUALITY"]]) if os.environ.get("T3D_QUALITY") else None); (argv.append("--verify-round-trip") if os.environ.get("T3D_VERIFY_ROUND_TRIP") in ("1","true","yes") else None); (argv.append("--dry-run") if os.environ.get("T3D_DRY_RUN") in ("1","true","yes") else None); [argv.extend(["--target", t.strip()]) for t in os.environ.get("T3D_TARGET","").split(",") if t.strip()]; (argv.extend(["--edit-scope", os.environ["T3D_EDIT_SCOPE"]]) if os.environ.get("T3D_EDIT_SCOPE") else None); [argv.extend(["--set", s.strip()]) for s in os.environ.get("T3D_SET","").split(";") if s.strip()]; raise SystemExit(main(argv))'
 
 langfuse-up:
 	@sh scripts/langfuse.sh

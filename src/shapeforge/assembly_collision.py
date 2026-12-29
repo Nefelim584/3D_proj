@@ -33,7 +33,6 @@ import subprocess
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +51,7 @@ from .assembly_collision_ipc import (
 )
 from .assembly_collision_sandbox import isolation_profile, log_isolation, worker_command
 from .instance_geometry import realized
+from .runtime_perf import SpatialIndex3D
 
 __all__ = [
     "Mat3",
@@ -129,7 +129,11 @@ def mesh_bounds_and_overlaps(
     designs: dict[str, _Design] = {}
     affines: dict[str, np.ndarray] = {}
     bounds: dict[str, tuple[Vec3, Vec3]] = {}
-    for instance_id, pose in poses.items():
+    instance_ids = list(poses)
+    mins_arr = np.empty((len(instance_ids), 3), dtype=np.float64)
+    maxs_arr = np.empty((len(instance_ids), 3), dtype=np.float64)
+    for idx, instance_id in enumerate(instance_ids):
+        pose = poses[instance_id]
         design = designs.get(pose.part)
         if design is None:
             design = _design(pose.part, sizes, geometries)
@@ -142,24 +146,30 @@ def mesh_bounds_and_overlaps(
             raise MeshCollisionError(f"instance {instance_id!r} has a non-finite placement")
         affines[instance_id] = np.column_stack((matrix, center))
         world = design.vertices @ matrix.T + center
+        wmin = world.min(axis=0)
+        wmax = world.max(axis=0)
+        mins_arr[idx] = wmin
+        maxs_arr[idx] = wmax
         bounds[instance_id] = (
-            (float(world[:, 0].min()), float(world[:, 1].min()), float(world[:, 2].min())),
-            (float(world[:, 0].max()), float(world[:, 1].max()), float(world[:, 2].max())),
+            (float(wmin[0]), float(wmin[1]), float(wmin[2])),
+            (float(wmax[0]), float(wmax[1]), float(wmax[2])),
         )
 
+    # Vectorized O(N log N) sweep-and-prune spatial index replaces quadratic pair scans.
+    spatial = SpatialIndex3D(mins_arr, maxs_arr)
     pairs = [
-        (first, second)
-        for first, second in combinations(poses, 2)
-        if _boxes_overlap(bounds[first], bounds[second])
+        (instance_ids[i], instance_ids[j])
+        for i, j in spatial.overlapping_pairs(tolerance=0.0)
+        if _boxes_overlap(bounds[instance_ids[i]], bounds[instance_ids[j]])
     ]
     if pairs:
         _check_overlaps(poses, designs, affines, bounds, pairs)
 
-    lows = [box[0] for box in bounds.values()]
-    highs = [box[1] for box in bounds.values()]
+    gmin = mins_arr.min(axis=0)
+    gmax = maxs_arr.max(axis=0)
     return (
-        (min(point[0] for point in lows), min(point[1] for point in lows), min(point[2] for point in lows)),
-        (max(point[0] for point in highs), max(point[1] for point in highs), max(point[2] for point in highs)),
+        (float(gmin[0]), float(gmin[1]), float(gmin[2])),
+        (float(gmax[0]), float(gmax[1]), float(gmax[2])),
     )
 
 

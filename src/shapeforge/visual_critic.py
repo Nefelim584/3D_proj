@@ -2741,6 +2741,7 @@ async def extract_expected_observables_llm(
         {"prompt": prompt.strip()},
         4096,
         schema=_PydanticExpectationList.model_json_schema(),
+        role="critic",
     )
     parsed = _PydanticExpectationList.model_validate(payload)
     if trace is not None:
@@ -2836,6 +2837,7 @@ async def observe_views_blind(
         8192,
         images=images_b64,
         schema=_PydanticBlindObservationResponse.model_json_schema(),
+        role="critic",
     )
     report = validate_blind_observations(
         payload,
@@ -2875,6 +2877,7 @@ async def reconcile_observations_llm(
         request,
         4096,
         schema=_PydanticReconcileResponse.model_json_schema(),
+        role="critic",
     )
     parsed = _PydanticReconcileResponse.model_validate(payload)
     if trace is not None:

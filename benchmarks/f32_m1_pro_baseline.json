@@ -1,0 +1,657 @@
+{
+  "schema_version": 1,
+  "phase": "F32",
+  "measured_at": "2026-12-29T16:45:46",
+  "hardware": {
+    "total_bytes": 17179869184,
+    "available_estimate_bytes": 5765529600,
+    "platform": "macOS-26.7.3-arm64-arm-64bit",
+    "cpu_brand": "Apple M1 Pro",
+    "logical_cpus": 8,
+    "unified_memory": true,
+    "metal_probe_initial": {
+      "available": true,
+      "device_name": "Apple M1 Pro",
+      "alloc_system_bytes": 6806274048,
+      "in_use_system_bytes": 2332721152,
+      "driver_in_use_bytes": 0,
+      "device_utilization_pct": 39,
+      "renderer_utilization_pct": 38,
+      "tiler_utilization_pct": 39,
+      "note": "system-wide Metal IOAccelerator counters (shared unified memory; not attributable to one PID alone)"
+    }
+  },
+  "sequential_qwen_single_slot": {
+    "available": true,
+    "model": "Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q6_K.gguf",
+    "context_tokens": 30000,
+    "exclusive_single_slot": true,
+    "server_cold_boot_s": 2.9057,
+    "cold_total_first_reply_s": 3.7133,
+    "cold_first_completion_s": 0.8076,
+    "warm_completion_latency": {
+      "count": 3,
+      "min_s": 0.8139,
+      "median_s": 1.2831,
+      "p95_s": 1.528,
+      "max_s": 1.5552
+    },
+    "gen_tok_per_s_median": 29.94,
+    "prompt_tok_per_s_median": 145.07,
+    "slot_stats": {
+      "exclusive_slot": true,
+      "max_concurrent_observed": 1,
+      "completions": 4,
+      "confirmed_erases": 4,
+      "last_completion_s": 1.551842,
+      "last_erase_s": 0.003243,
+      "total_erase_s": 0.006674,
+      "last_timings": {
+        "cache_n": 0,
+        "prompt_n": 45,
+        "prompt_ms": 302.029,
+        "prompt_per_token_ms": 6.7117555555555555,
+        "prompt_per_second": 148.99231530747048,
+        "predicted_n": 38,
+        "predicted_ms": 1235.169,
+        "predicted_per_token_ms": 33.38294594594595,
+        "predicted_per_second": 29.95541500798676
+      },
+      "poisoned": null
+    },
+    "calls": [
+      {
+        "label": "cold_planner",
+        "role": "planner",
+        "max_tokens_cap": 2048,
+        "wall_s": 0.8076,
+        "prompt_tokens": 45,
+        "completion_tokens": 13,
+        "prompt_tok_per_s": 141.16,
+        "gen_tok_per_s": 29.23,
+        "erase_s": 0.0012
+      },
+      {
+        "label": "warm_operation",
+        "role": "operation",
+        "max_tokens_cap": 4096,
+        "wall_s": 0.8139,
+        "prompt_tokens": 47,
+        "completion_tokens": 16,
+        "prompt_tok_per_s": 153.32,
+        "gen_tok_per_s": 29.92,
+        "erase_s": 0.0014
+      },
+      {
+        "label": "warm_material",
+        "role": "material",
+        "max_tokens_cap": 1024,
+        "wall_s": 1.2831,
+        "prompt_tokens": 53,
+        "completion_tokens": 28,
+        "prompt_tok_per_s": 139.37,
+        "gen_tok_per_s": 30.08,
+        "erase_s": 0.0009
+      },
+      {
+        "label": "warm_critic",
+        "role": "critic",
+        "max_tokens_cap": 2048,
+        "wall_s": 1.5552,
+        "prompt_tokens": 45,
+        "completion_tokens": 38,
+        "prompt_tok_per_s": 148.99,
+        "gen_tok_per_s": 29.96,
+        "erase_s": 0.0032
+      }
+    ]
+  },
+  "local_pipeline_stages": {
+    "collision_24_instances_broad_s": 0.002,
+    "collision_manifold3d_worker_s": 0.3978,
+    "spatial_index_500_boxes_s": 0.00331,
+    "spatial_index_500_pairs": 26,
+    "soft_simulation_s": 1.6943,
+    "soft_simulation_ok": true,
+    "soft_simulation_frames": 8,
+    "soft_simulation_error": null
+  },
+  "cpu_vs_metal_comparison": {
+    "cycles_cpu_with_resident_llm": {
+      "tag": "cmp_cycles_cpu_with_llm",
+      "engine": "CYCLES",
+      "device_requested": "CPU",
+      "bake_device": {
+        "requested": "CPU",
+        "actual": "CPU",
+        "backend": "CPU"
+      },
+      "render_device": {
+        "requested": "CPU",
+        "actual": "CPU",
+        "backend": "CPU",
+        "metal_devices": [],
+        "fallback_reason": null,
+        "setup_s": 7.5e-05
+      },
+      "build_s": 0.0004,
+      "bake_and_glb_s": 0.3911,
+      "render_s": 1.9403,
+      "render_internal_s": 1.935912,
+      "blend_export_s": 0.0148,
+      "total_s": 2.3466,
+      "unpacked_texture_bytes": 3145728,
+      "glb_triangles": 128,
+      "glb_size_m": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "glb_bytes": 955528,
+      "render_size": [
+        640,
+        480
+      ],
+      "render_mean_luma": 60.47,
+      "render_std_luma": 16.48,
+      "checks_passed": true,
+      "clear_remaining": {
+        "objects": 0,
+        "meshes": 0,
+        "materials": 0,
+        "images": 0,
+        "node_groups": 0
+      }
+    },
+    "eevee_metal_with_resident_llm_cold": {
+      "tag": "cmp_eevee_metal_with_llm_cold",
+      "engine": "EEVEE",
+      "device_requested": "METAL",
+      "bake_device": {
+        "requested": "CPU",
+        "actual": "CPU",
+        "backend": "CPU"
+      },
+      "render_device": {
+        "requested": "AUTO",
+        "actual": "GPU",
+        "backend": "METAL",
+        "renderer": "Metal API",
+        "vendor": "Apple M1 Pro"
+      },
+      "build_s": 0.0003,
+      "bake_and_glb_s": 0.2156,
+      "render_s": 1.4504,
+      "render_internal_s": 1.439675,
+      "blend_export_s": 0.0369,
+      "total_s": 1.7033,
+      "unpacked_texture_bytes": 3145728,
+      "glb_triangles": 128,
+      "glb_size_m": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "glb_bytes": 955528,
+      "render_size": [
+        640,
+        480
+      ],
+      "render_mean_luma": 59.83,
+      "render_std_luma": 16.42,
+      "checks_passed": true,
+      "clear_remaining": {
+        "objects": 0,
+        "meshes": 0,
+        "materials": 0,
+        "images": 0,
+        "node_groups": 0
+      }
+    },
+    "eevee_metal_with_resident_llm_warm": {
+      "tag": "cmp_eevee_metal_with_llm_warm",
+      "engine": "EEVEE",
+      "device_requested": "METAL",
+      "bake_device": {
+        "requested": "CPU",
+        "actual": "CPU",
+        "backend": "CPU"
+      },
+      "render_device": {
+        "requested": "AUTO",
+        "actual": "GPU",
+        "backend": "METAL",
+        "renderer": "Metal API",
+        "vendor": "Apple M1 Pro"
+      },
+      "build_s": 0.0004,
+      "bake_and_glb_s": 0.2298,
+      "render_s": 1.0725,
+      "render_internal_s": 1.070251,
+      "blend_export_s": 0.0106,
+      "total_s": 1.3132,
+      "unpacked_texture_bytes": 3145728,
+      "glb_triangles": 128,
+      "glb_size_m": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "glb_bytes": 955528,
+      "render_size": [
+        640,
+        480
+      ],
+      "render_mean_luma": 59.83,
+      "render_std_luma": 16.42,
+      "checks_passed": true,
+      "clear_remaining": {
+        "objects": 0,
+        "meshes": 0,
+        "materials": 0,
+        "images": 0,
+        "node_groups": 0
+      }
+    },
+    "memory_pressure_eviction": {
+      "phase": "heavy_bake_and_metal_render",
+      "required_bytes": 2147483648,
+      "safety_headroom_bytes": 4294967296,
+      "available_before_bytes": 1073741824,
+      "available_after_bytes": 5368709120,
+      "evictions": [
+        {
+          "component": "llm_server",
+          "priority": 40,
+          "estimated_freed_bytes": 4294967296,
+          "succeeded": true,
+          "phase": "heavy_bake_and_metal_render",
+          "reason": "available 1024 MiB < needed 6144 MiB before heavy_bake_and_metal_render",
+          "detail": null
+        }
+      ],
+      "headroom_ok": false
+    },
+    "cycles_cpu_after_llm_eviction": {
+      "tag": "cmp_cycles_cpu_after_evict",
+      "engine": "CYCLES",
+      "device_requested": "CPU",
+      "bake_device": {
+        "requested": "CPU",
+        "actual": "CPU",
+        "backend": "CPU"
+      },
+      "render_device": {
+        "requested": "CPU",
+        "actual": "CPU",
+        "backend": "CPU",
+        "metal_devices": [],
+        "fallback_reason": null,
+        "setup_s": 6.5e-05
+      },
+      "build_s": 0.0002,
+      "bake_and_glb_s": 0.1816,
+      "render_s": 1.471,
+      "render_internal_s": 1.469334,
+      "blend_export_s": 0.0058,
+      "total_s": 1.6585,
+      "unpacked_texture_bytes": 3145728,
+      "glb_triangles": 128,
+      "glb_size_m": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "glb_bytes": 955528,
+      "render_size": [
+        640,
+        480
+      ],
+      "render_mean_luma": 60.47,
+      "render_std_luma": 16.48,
+      "checks_passed": true,
+      "clear_remaining": {
+        "objects": 0,
+        "meshes": 0,
+        "materials": 0,
+        "images": 0,
+        "node_groups": 0
+      }
+    },
+    "eevee_metal_after_llm_eviction": {
+      "tag": "cmp_eevee_metal_after_evict",
+      "engine": "EEVEE",
+      "device_requested": "METAL",
+      "bake_device": {
+        "requested": "CPU",
+        "actual": "CPU",
+        "backend": "CPU"
+      },
+      "render_device": {
+        "requested": "AUTO",
+        "actual": "GPU",
+        "backend": "METAL",
+        "renderer": "Metal API",
+        "vendor": "Apple M1 Pro"
+      },
+      "build_s": 0.0004,
+      "bake_and_glb_s": 0.1809,
+      "render_s": 1.3506,
+      "render_internal_s": 1.349461,
+      "blend_export_s": 0.0117,
+      "total_s": 1.5436,
+      "unpacked_texture_bytes": 3145728,
+      "glb_triangles": 128,
+      "glb_size_m": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "glb_bytes": 955528,
+      "render_size": [
+        640,
+        480
+      ],
+      "render_mean_luma": 59.83,
+      "render_std_luma": 16.42,
+      "checks_passed": true,
+      "clear_remaining": {
+        "objects": 0,
+        "meshes": 0,
+        "materials": 0,
+        "images": 0,
+        "node_groups": 0
+      }
+    },
+    "cycles_metal_gpu_probe": {
+      "completed_within_15s": false,
+      "elapsed_s": 15.023,
+      "reason": "Cycles Metal GPU stalled >15s (observed >300s earlier) in Apple com.apple.MTLCompilerConnectionQueue kernel compilation on Blender 5.3.0 / macOS 26.7.3; production AUTO policy keeps Cycles on CPU and uses EEVEE Metal GPU for fast renders"
+    },
+    "render_speedup_eevee_metal_vs_cycles_cpu": 1.09,
+    "checks_preserved_both_backends": true
+  },
+  "profiles": {
+    "preview": {
+      "requested_f03_target": {
+        "assembly_triangles": 8192,
+        "procedural_triangles": 1020,
+        "bake_side": 512,
+        "designs": 12,
+        "operations": 3
+      },
+      "enforced_executor_caps": {
+        "assembly_triangles": 8192,
+        "procedural_triangles": 1020,
+        "bake_side": 512,
+        "deferred_ceilings": []
+      },
+      "blender_cycle_latency": {
+        "count": 3,
+        "min_s": 1.7284,
+        "median_s": 1.7838,
+        "p95_s": 1.8412,
+        "max_s": 1.8476
+      },
+      "estimated_accepted_result_cost": {
+        "estimated_llm_calls": 12,
+        "estimated_llm_seconds_warm": 15.4,
+        "estimated_total_seconds": 17.18,
+        "unpacked_3map_rgba8_bytes_at_target_bake": 3145728
+      },
+      "boundary_size_measurement": {
+        "profile": "preview",
+        "target_triangles": 8192,
+        "tested_triangles": 8276,
+        "tested_vertices": 4140,
+        "bake_side": 512,
+        "unpacked_3map_rgba8_bytes": 3145728,
+        "mesh_gen_s": 0.0044,
+        "sfsc_bytes": 150589,
+        "sfsc_pack_s": 0.0185,
+        "sfsc_lazy_header_s": 0.00035,
+        "sfsc_lazy_load_mesh_s": 0.0011,
+        "blender_ok": true,
+        "blender_wall_s": 1.1347,
+        "blender_detail": {
+          "triangles": 7920,
+          "mesh_build_s": 0.0415,
+          "bake_1ch_s": 0.0669,
+          "blender_peak_rss_bytes": 301842432,
+          "images_left": 0
+        }
+      },
+      "checks_preserved": true,
+      "f03_target_fully_enforced": true,
+      "f03_measured_limit_and_reason": null,
+      "available_configurations": [
+        "16 GiB unified RAM: Qwen3.5-4B Q6_K + Blender Metal concurrent"
+      ]
+    },
+    "standard": {
+      "requested_f03_target": {
+        "assembly_triangles": 100000,
+        "procedural_triangles": 12000,
+        "bake_side": 2048,
+        "designs": 32,
+        "operations": 16
+      },
+      "enforced_executor_caps": {
+        "assembly_triangles": 8192,
+        "procedural_triangles": 1020,
+        "bake_side": 512,
+        "deferred_ceilings": [
+          "recipe.procedural",
+          "recipe.revolve",
+          "recipe.segments",
+          "recipe.max_operations",
+          "assembly.triangles",
+          "assembly.designs",
+          "bake.side"
+        ]
+      },
+      "blender_cycle_latency": {
+        "count": 3,
+        "min_s": 4.9876,
+        "median_s": 5.0688,
+        "p95_s": 5.1598,
+        "max_s": 5.1699
+      },
+      "estimated_accepted_result_cost": {
+        "estimated_llm_calls": 20,
+        "estimated_llm_seconds_warm": 25.66,
+        "estimated_total_seconds": 30.73,
+        "unpacked_3map_rgba8_bytes_at_target_bake": 50331648
+      },
+      "boundary_size_measurement": {
+        "profile": "standard",
+        "target_triangles": 100000,
+        "tested_triangles": 100484,
+        "tested_vertices": 50244,
+        "bake_side": 2048,
+        "unpacked_3map_rgba8_bytes": 50331648,
+        "mesh_gen_s": 0.0159,
+        "sfsc_bytes": 1810340,
+        "sfsc_pack_s": 0.0678,
+        "sfsc_lazy_header_s": 0.00032,
+        "sfsc_lazy_load_mesh_s": 0.0014,
+        "blender_ok": true,
+        "blender_wall_s": 2.3835,
+        "blender_detail": {
+          "triangles": 99224,
+          "mesh_build_s": 0.1184,
+          "bake_1ch_s": 0.962,
+          "blender_peak_rss_bytes": 1161838592,
+          "images_left": 0
+        }
+      },
+      "checks_preserved": true,
+      "f03_target_fully_enforced": false,
+      "f03_measured_limit_and_reason": "F03 target (100k tris, 2048^2 bake) is validated at the binary v2 container and standalone Blender boundary on 16 GiB M1 Pro, but executor JSON v1 / RPC hard caps remain at 8192 tris / 512^2 until coordinated multi-consumer cutover; concurrent Qwen + 2048^2 multi-map baking benefits from sequential LLM eviction.",
+      "available_configurations": [
+        "enforced preview-ceiling JSON v1 + densified tessellation (default)",
+        "dense v2 .sfsc container + 2048^2 offline bake with sequential LLM eviction"
+      ]
+    },
+    "high": {
+      "requested_f03_target": {
+        "assembly_triangles": 500000,
+        "procedural_triangles": 50000,
+        "bake_side": 512,
+        "designs": 64,
+        "operations": 32
+      },
+      "enforced_executor_caps": {
+        "assembly_triangles": 8192,
+        "procedural_triangles": 1020,
+        "bake_side": 512,
+        "deferred_ceilings": [
+          "recipe.procedural",
+          "recipe.revolve",
+          "recipe.segments",
+          "recipe.max_operations",
+          "assembly.triangles",
+          "assembly.designs"
+        ]
+      },
+      "blender_cycle_latency": {
+        "count": 3,
+        "min_s": 10.0849,
+        "median_s": 10.1299,
+        "p95_s": 10.968,
+        "max_s": 11.0611
+      },
+      "estimated_accepted_result_cost": {
+        "estimated_llm_calls": 30,
+        "estimated_llm_seconds_warm": 38.49,
+        "estimated_total_seconds": 48.62,
+        "unpacked_3map_rgba8_bytes_at_target_bake": 201326592
+      },
+      "boundary_size_measurement": {
+        "profile": "high",
+        "target_triangles": 500000,
+        "tested_triangles": 501260,
+        "tested_vertices": 250632,
+        "bake_side": 4096,
+        "unpacked_3map_rgba8_bytes": 201326592,
+        "mesh_gen_s": 0.0797,
+        "sfsc_bytes": 9024303,
+        "sfsc_pack_s": 0.3543,
+        "sfsc_lazy_header_s": 0.00033,
+        "sfsc_lazy_load_mesh_s": 0.0084,
+        "blender_ok": true,
+        "blender_wall_s": 10.045,
+        "blender_detail": {
+          "triangles": 498436,
+          "mesh_build_s": 0.4831,
+          "bake_1ch_s": 6.2997,
+          "blender_peak_rss_bytes": 3940253696,
+          "images_left": 0
+        }
+      },
+      "checks_preserved": true,
+      "f03_target_fully_enforced": false,
+      "f03_measured_limit_and_reason": "F03 target (500k tris, 4096^2 bake) succeeds at the v2 container & standalone Blender boundary ONLY with sequential LLM eviction on 16 GiB unified RAM (4096^2 x 3 RGBA8 maps = 192 MiB raw plus Cycles BVH/shader buffers alongside ~4 GiB Qwen weights leaves tight unified headroom); executor JSON v1 / RPC hard caps remain at 8192 tris / 512^2 until coordinated cutover.",
+      "available_configurations": [
+        "enforced preview-ceiling JSON v1 + finest chord tessellation (default)",
+        "dense v2 .sfsc container + 4096^2 offline bake after evicting Qwen llama-server (16 GiB RAM)",
+        "32+ GiB Apple Silicon for concurrent Qwen + High 4096^2 bake without eviction"
+      ]
+    }
+  },
+  "memory_accounting": {
+    "accounting_policy": {
+      "asynchronous_maxima_summed": false,
+      "single_process_rss_equals_system_usage": false,
+      "note": "Synchronous peak comes from one instant-in-time snapshot of main + live workers. Per-component high-water marks occur at different instants and MUST NOT be summed. Metal IOAccelerator counters are host-wide unified GPU counters, reported separately."
+    },
+    "host_memory": {
+      "total_bytes": 17179869184,
+      "available_estimate_bytes": 6273990656,
+      "platform": "macOS-26.7.3-arm64-arm-64bit",
+      "cpu_brand": "Apple M1 Pro",
+      "logical_cpus": 8,
+      "unified_memory": true
+    },
+    "synchronous_peak": {
+      "timestamp_s": 13.391148,
+      "phase": "after_render_cmp_cycles_cpu_with_llm_CPU",
+      "scope": "synchronous_snapshot",
+      "main_rss_bytes": 23855104,
+      "workers": [
+        {
+          "pid": 93866,
+          "role": "llama_server",
+          "rss_bytes": 4460445696
+        },
+        {
+          "pid": 93895,
+          "role": "blender_daemon",
+          "rss_bytes": 734838784
+        }
+      ],
+      "workers_rss_bytes": 5195284480,
+      "synchronous_process_tree_rss_bytes": 5219139584,
+      "temp_buffer_bytes": 0,
+      "texture_bytes": 0,
+      "metal": {
+        "available": true,
+        "device_name": "Apple M1 Pro",
+        "alloc_system_bytes": 12397756416,
+        "in_use_system_bytes": 7461879808,
+        "driver_in_use_bytes": 0,
+        "device_utilization_pct": 97,
+        "renderer_utilization_pct": 91,
+        "tiler_utilization_pct": 91,
+        "note": "system-wide Metal IOAccelerator counters (shared unified memory; not attributable to one PID alone)"
+      }
+    },
+    "non_additive_high_water_marks": {
+      "additive": false,
+      "main_process_live_rss_peak_bytes": 339197952,
+      "main_process_ru_maxrss_bytes": 339197952,
+      "largest_reaped_child_ru_maxrss_bytes": 4702961664,
+      "workers_peak_rss_by_role_bytes": {
+        "llama_server": 4701536256,
+        "blender_daemon": 2524807168
+      },
+      "temp_buffers_peak_bytes": 12030288,
+      "unpacked_textures_peak_bytes": 201326592,
+      "metal_system_in_use_peak_bytes": 8123564032,
+      "metal_system_alloc_peak_bytes": 13894123520
+    },
+    "timeline_sample_count": 42,
+    "leaks_at_end": {
+      "live_temp_buffers": {},
+      "live_textures": {},
+      "registered_workers": {}
+    }
+  },
+  "resilience_soak": {
+    "passed": true,
+    "initial_pid": 94063,
+    "pid_after_cancel_replace": 94064,
+    "pid_after_sigkill_restart": 94066,
+    "cancelled_mid_flight": true,
+    "unconfirmed_reason": "cancelled mid-flight during 'render'",
+    "replace_report": {
+      "replaced": true,
+      "reason": "cancelled mid-flight during 'render'",
+      "pid": 94064,
+      "scene_lost": true
+    },
+    "initial_images_count": 2,
+    "post_crash_status": "healthy",
+    "leaked_old_pids": {},
+    "worker_state": {
+      "pid": 94066,
+      "is_running": true,
+      "scene_generation": 3,
+      "scene_lost": false,
+      "state_unconfirmed": null,
+      "unconfirmed_replacements": 1,
+      "restarts_total": 2,
+      "inflight_count": 0
+    }
+  }
+}

@@ -253,6 +253,15 @@ def run_command(
     strict: bool = False,
     seed: int | None = None,
     record_replay: bool = False,
+    stop_after: str | None = None,
+    resume: Path | None = None,
+    max_seconds: float | None = None,
+    max_triangles: int | None = None,
+    max_map_size: int | None = None,
+    dry_run: bool = False,
+    targets: list[str] | None = None,
+    edit_scope: str | None = None,
+    set_values: list[str] | None = None,
     runtime: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     if mode in ASSEMBLY_COMMANDS:
@@ -283,6 +292,24 @@ def run_command(
                 command.append("--record-replay")
             if quality is not None:
                 command += ["--quality", quality]
+            if stop_after is not None:
+                command += ["--stop-after", stop_after]
+            if resume is not None:
+                command += ["--resume", str(resume)]
+            if max_seconds is not None:
+                command += ["--max-seconds", str(max_seconds)]
+            if max_triangles is not None:
+                command += ["--max-triangles", str(max_triangles)]
+            if max_map_size is not None:
+                command += ["--max-map-size", str(max_map_size)]
+            if dry_run:
+                command.append("--dry-run")
+            for target_id in targets or ():
+                command += ["--target", target_id]
+            if edit_scope is not None:
+                command += ["--edit-scope", edit_scope]
+            for assign in set_values or ():
+                command += ["--set", assign]
         if mode == "a4" and os.environ.get("ASSEMBLY_VISUAL_REVIEW") == "1":
             command.append("--visual-review")
     else:
@@ -348,6 +375,7 @@ def print_a4_output(output: Path) -> None:
         ("Превью", "render"),
         ("Blender", "blend"),
         ("GLB", "glb"),
+        ("Отчёт HTML", "user_report"),
     ):
         if path := outputs.get(key):
             print(f"{label}: {Path(path).resolve()}")
@@ -438,7 +466,21 @@ def env_controls() -> argparse.Namespace:
     bare names before exporting them, so they cannot carry a literal ``$(...)``.
     """
     options = argparse.Namespace(
-        brief=None, requirements=None, strict=False, seed=None, output=None, quality="preview",
+        brief=None,
+        requirements=None,
+        strict=False,
+        seed=None,
+        output=None,
+        quality="preview",
+        stop_after=None,
+        resume=None,
+        max_seconds=None,
+        max_triangles=None,
+        max_map_size=None,
+        dry_run=False,
+        targets=[],
+        edit_scope=None,
+        set_values=[],
     )
     if raw := _env("T3D_BRIEF", "BRIEF"):
         options.brief = Path(raw)
@@ -454,6 +496,36 @@ def env_controls() -> argparse.Namespace:
             raise SystemExit(f"SEED: {exc}") from None
     if raw := os.environ.get("T3D_OUTPUT", "").strip():
         options.output = Path(raw)
+    if raw := _env("T3D_STOP_AFTER", "STOP_AFTER").strip():
+        if raw not in ("blockout", "primary", "secondary", "micro"):
+            raise SystemExit(f"STOP_AFTER должен быть blockout|primary|secondary|micro, получено: {raw!r}")
+        options.stop_after = raw
+    if raw := _env("T3D_RESUME", "RESUME"):
+        options.resume = Path(raw)
+    if raw := _env("T3D_MAX_SECONDS", "MAX_SECONDS").strip():
+        try:
+            options.max_seconds = float(raw)
+        except ValueError:
+            raise SystemExit(f"MAX_SECONDS должен быть числом: {raw!r}") from None
+    if raw := _env("T3D_MAX_TRIANGLES", "MAX_TRIANGLES").strip():
+        try:
+            options.max_triangles = int(raw)
+        except ValueError:
+            raise SystemExit(f"MAX_TRIANGLES должен быть целым числом: {raw!r}") from None
+    if raw := _env("T3D_MAX_MAP_SIZE", "MAX_MAP_SIZE").strip():
+        try:
+            options.max_map_size = int(raw)
+        except ValueError:
+            raise SystemExit(f"MAX_MAP_SIZE должен быть целым числом: {raw!r}") from None
+    options.dry_run = _flag(_env("T3D_DRY_RUN", "DRY_RUN"), "DRY_RUN")
+    if raw := _env("T3D_TARGET", "TARGET").strip():
+        options.targets = [item.strip() for item in raw.split(",") if item.strip()]
+    if raw := _env("T3D_EDIT_SCOPE", "EDIT_SCOPE").strip():
+        if raw not in ("all-copies", "this-instance", "preserve-shape", "material-only"):
+            raise SystemExit(f"EDIT_SCOPE: неподдерживаемое значение {raw!r}")
+        options.edit_scope = raw
+    if raw := _env("T3D_SET", "SET").strip():
+        options.set_values = [item.strip() for item in raw.split(";") if item.strip()]
     return options
 
 
@@ -483,6 +555,25 @@ def parse_launcher_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
     )
     parser.add_argument("--quality", choices=("preview", "standard", "high"), default=None,
                         help="Enforced tessellation and baking caps")
+    parser.add_argument(
+        "--stop-after", choices=("blockout", "primary", "secondary", "micro"), default=None,
+        help="Stop cleanly after the chosen pass (exit code 4)",
+    )
+    parser.add_argument(
+        "--resume", type=Path, metavar="PATH", help="Resume from attempt dir, report, scene, or checkpoint",
+    )
+    parser.add_argument("--max-seconds", type=float, default=None, help="Wall-clock budget in seconds")
+    parser.add_argument("--max-triangles", type=int, default=None, help="Maximum triangle cap")
+    parser.add_argument("--max-map-size", type=int, default=None, help="Maximum texture map side in pixels")
+    parser.add_argument("--dry-run", action="store_true", help="Preflight upcoming nodes, cache hits & cost range")
+    parser.add_argument(
+        "--target", dest="targets", action="append", metavar="ID", help="Target stable part/instance ID",
+    )
+    parser.add_argument(
+        "--edit-scope", choices=("all-copies", "this-instance", "preserve-shape", "material-only"), default=None,
+        help="Edit scope for targeted changes",
+    )
+    parser.add_argument("--set", dest="set_values", action="append", metavar="KEY=VAL", help="Targeted parameter edit")
     parser.add_argument("--seed", type=seed_value, help="llama.cpp decoding seed (default: CLI default)")
     parser.add_argument(
         "--record-replay", action="store_true", help="Save model replies inside the private attempt for offline replay"
@@ -496,6 +587,15 @@ def parse_launcher_args(argv: list[str]) -> tuple[str, argparse.Namespace]:
     options.strict = options.strict or defaults.strict
     options.seed = defaults.seed if options.seed is None else options.seed
     options.output = Path(options.output) if options.output is not None else defaults.output
+    options.stop_after = options.stop_after or defaults.stop_after
+    options.resume = options.resume or defaults.resume
+    options.max_seconds = options.max_seconds if options.max_seconds is not None else defaults.max_seconds
+    options.max_triangles = options.max_triangles if options.max_triangles is not None else defaults.max_triangles
+    options.max_map_size = options.max_map_size if options.max_map_size is not None else defaults.max_map_size
+    options.dry_run = bool(options.dry_run or defaults.dry_run)
+    options.targets = list(options.targets or defaults.targets)
+    options.edit_scope = options.edit_scope or defaults.edit_scope
+    options.set_values = list(options.set_values or defaults.set_values)
     return mode, options
 
 
@@ -636,6 +736,15 @@ def main(argv: list[str] | None = None) -> int:
             seed=options.seed,
             record_replay=options.record_replay,
             quality=options.quality,
+            stop_after=getattr(options, "stop_after", None),
+            resume=getattr(options, "resume", None),
+            max_seconds=getattr(options, "max_seconds", None),
+            max_triangles=getattr(options, "max_triangles", None),
+            max_map_size=getattr(options, "max_map_size", None),
+            dry_run=bool(getattr(options, "dry_run", False)),
+            targets=getattr(options, "targets", None),
+            edit_scope=getattr(options, "edit_scope", None),
+            set_values=getattr(options, "set_values", None),
             runtime=runtime,
         )
         if mode == "a4":

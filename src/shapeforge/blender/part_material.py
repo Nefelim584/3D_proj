@@ -1187,12 +1187,45 @@ def _gltf_image_format() -> str:
     return "AUTO"
 
 
+def _gltf_supports_prop(name: str) -> bool:
+    try:
+        return bpy.ops.export_scene.gltf.get_rna_type().properties.get(name) is not None
+    except Exception:
+        return False
+
+
+_GLB_EXCLUDED_ROLES = frozenset({
+    "cutter", "control", "control_curve", "frame_carrier",
+    "proxy", "collision", "cage", "diagnostic", "stage",
+})
+
+
+def _is_excluded_from_glb(obj: bpy.types.Object) -> tuple[bool, str]:
+    if bool(obj.get("sf_exclude_glb", False)):
+        return True, "sf_exclude_glb=True"
+    role = str(obj.get("sf_role", "")).strip().lower()
+    if role in _GLB_EXCLUDED_ROLES:
+        return True, f"non-visual sf_role={role!r}"
+    low = obj.name.strip().lower()
+    if low in ("ground", "camera", "keylight", "filllight", "rimlight"):
+        return True, f"stage object {obj.name!r}"
+    if low.startswith((
+        "cutter_", "bool_tool_", "sf_cutter_", "sf_curve_", "col_",
+        "collision_", "proxy_", "cage_", "diag_", "debug_", "anchor_", "gizmo_",
+    )):
+        return True, f"non-visual prefix on {obj.name!r}"
+    if low.endswith(("_frames", "_cutter", "_proxy", "_cage", "_control", "_curve")):
+        return True, f"non-visual suffix on {obj.name!r}"
+    return False, ""
+
+
 def export_part_materials_glb(
     path: str | Path,
     object_names: Sequence[str],
     *,
     resolution: int = BAKE_RESOLUTION,
     part_resolutions: Mapping[str, int] | None = None,
+    device: str = "CPU",
 ) -> dict[str, Any]:
     """Export a selected set of part meshes as a self-contained preview GLB.
 
@@ -1230,24 +1263,29 @@ def export_part_materials_glb(
             raise ValueError(f"object not found: {name}")
         if obj.type != "MESH" or obj.data is None:
             raise ValueError(f"object is not a mesh: {name}")
+        excluded, excl_reason = _is_excluded_from_glb(obj)
+        if excluded:
+            raise ValueError(f"refusing to export non-visual object {name!r} to GLB ({excl_reason})")
         materials = [material for material in obj.data.materials if material is not None]
         if len(materials) != 1:
             raise ValueError(f"object {name!r} must have exactly one part material")
         objects.append(obj)
         parts.append(_part_spec(materials[0]))
 
-    originals = {obj.name: list(obj.data.materials) for obj in objects}
-    original_poly_slots = {obj.name: [poly.material_index for poly in obj.data.polygons] for obj in objects}
+    originals_by_mesh: dict[str, list[bpy.types.Material | None]] = {}
+    original_poly_slots_by_mesh: dict[str, list[int]] = {}
     previews: list[bpy.types.Material] = []
     created_images: list[bpy.types.Image] = []
-    uv_cleanup: dict[str, tuple[list[str], str | None]] = {}
-    udim_restore: dict[str, tuple[str, list[tuple[float, float]]]] = {}
+    uv_cleanup_by_mesh: dict[str, tuple[list[str], str | None]] = {}
+    udim_restore_by_mesh: dict[str, tuple[str, list[tuple[float, float]]]] = {}
+    baked_mesh_summary: dict[str, tuple[str | None, list[dict[str, Any]], int]] = {}
     reported_uv_layer: dict[str, str | None] = {}
     reported_slots: dict[str, list[dict[str, Any]]] = {}
     used_resolutions: dict[str, int] = {}
     needs_bake = any(part.texture is not None for part in parts)
     state = _save_scene_state(bake=needs_bake)
     prototypes = {}
+    bake_device_info: dict[str, Any] = {"requested": str(device or "CPU").upper(), "actual": "CPU", "backend": "CPU"}
 
     try:
         from .array_nodes import for_export, restore
@@ -1255,10 +1293,48 @@ def export_part_materials_glb(
         for obj in objects:
             if (prototype := for_export(obj)) is not None:
                 prototypes[obj.name] = prototype
+        # Snapshot originals keyed by mesh datablock AFTER for_export (which may swap in
+        # a realized mesh for GN arrays) and BEFORE any bake mutates shared meshes.
+        for obj in objects:
+            mname = obj.data.name
+            if mname not in originals_by_mesh:
+                originals_by_mesh[mname] = list(obj.data.materials)
+                original_poly_slots_by_mesh[mname] = [poly.material_index for poly in obj.data.polygons]
         if needs_bake:
             scene = bpy.context.scene
             scene.render.engine = "CYCLES"
-            scene.cycles.device = "CPU"
+            req_dev = str(device or "CPU").upper()
+            if req_dev in {"METAL", "AUTO"}:
+                try:
+                    addon = bpy.context.preferences.addons.get("cycles")
+                    if addon is None:
+                        raise RuntimeError("cycles addon unavailable")
+                    prefs = addon.preferences
+                    prefs.compute_device_type = "METAL"
+                    prefs.get_devices()
+                    metal_devs = [d for d in prefs.devices if str(d.type) == "METAL"]
+                    if not metal_devs:
+                        raise RuntimeError("no Metal devices exposed")
+                    for d in prefs.devices:
+                        d.use = str(d.type) == "METAL"
+                    scene.cycles.device = "GPU"
+                    bake_device_info = {
+                        "requested": req_dev,
+                        "actual": "GPU",
+                        "backend": "METAL",
+                        "metal_devices": [str(d.name) for d in metal_devs],
+                    }
+                except Exception as exc:
+                    scene.cycles.device = "CPU"
+                    bake_device_info = {
+                        "requested": req_dev,
+                        "actual": "CPU",
+                        "backend": "CPU",
+                        "fallback_reason": str(exc),
+                    }
+            else:
+                scene.cycles.device = "CPU"
+                bake_device_info = {"requested": "CPU", "actual": "CPU", "backend": "CPU"}
             scene.cycles.samples = 1
             scene.cycles.use_denoising = False
             scene.render.bake.margin = BAKE_MARGIN_PX
@@ -1269,21 +1345,31 @@ def export_part_materials_glb(
         for obj, part in zip(objects, parts):
             obj_res = res_overrides.get(obj.name, resolution)
             used_resolutions[obj.name] = obj_res
-            source = next(material for material in obj.data.materials if material is not None)
+            mname = obj.data.name
+            if mname in baked_mesh_summary:
+                prev_uv, prev_slots, prev_res = baked_mesh_summary[mname]
+                reported_uv_layer[obj.name] = prev_uv
+                reported_slots[obj.name] = prev_slots
+                used_resolutions[obj.name] = prev_res
+                continue
+            source = next(material for material in originals_by_mesh[mname] if material is not None)
             obj_previews, images, temp_layers, previous_active, slot_summary, saved_udim = _bake_preview_material(
                 obj, source, part, obj_res,
             )
             previews.extend(obj_previews)
             created_images.extend(images)
-            uv_cleanup[obj.name] = (temp_layers, previous_active)
+            uv_cleanup_by_mesh[mname] = (temp_layers, previous_active)
             if saved_udim is not None:
-                udim_restore[obj.name] = saved_udim
-            reported_uv_layer[obj.name] = (
+                udim_restore_by_mesh[mname] = saved_udim
+            uv_name = (
                 obj.data.uv_layers.active.name if (part.texture is not None and obj.data.uv_layers.active) else None
             )
-            reported_slots[obj.name] = [
+            clean_slots = [
                 {k: v for k, v in entry.items() if k != "polygons"} for entry in slot_summary
             ]
+            reported_uv_layer[obj.name] = uv_name
+            reported_slots[obj.name] = clean_slots
+            baked_mesh_summary[mname] = (uv_name, clean_slots, obj_res)
             obj.data.materials.clear()
             for preview in obj_previews:
                 obj.data.materials.append(preview)
@@ -1291,19 +1377,22 @@ def export_part_materials_glb(
                 _assign_slot_polygons(obj, slot_summary)
 
         _select_only(objects)
-        bpy.ops.export_scene.gltf(
-            filepath=str(destination),
-            export_format="GLB",
-            use_selection=True,
-            export_lights=False,
-            export_cameras=False,
-            export_materials="EXPORT",
-            export_texcoords=True,
-            export_normals=True,
-            export_tangents=True,
-            export_image_format=_gltf_image_format(),
-            export_yup=True,
-        )
+        gltf_kwargs: dict[str, Any] = {
+            "filepath": str(destination),
+            "export_format": "GLB",
+            "use_selection": True,
+            "export_lights": False,
+            "export_cameras": False,
+            "export_materials": "EXPORT",
+            "export_texcoords": True,
+            "export_normals": True,
+            "export_tangents": True,
+            "export_image_format": _gltf_image_format(),
+            "export_yup": True,
+        }
+        if _gltf_supports_prop("export_apply"):
+            gltf_kwargs["export_apply"] = True
+        bpy.ops.export_scene.gltf(**gltf_kwargs)
         if not destination.is_file() or destination.stat().st_size == 0:
             raise RuntimeError("Blender reported success but did not write the GLB preview")
         expected_slot_counts = {
@@ -1311,25 +1400,29 @@ def export_part_materials_glb(
         }
         _verify_glb(destination, objects, parts, expected_slots=expected_slot_counts)
     finally:
+        restored_meshes: set[str] = set()
         for obj in objects:
-            obj.data.materials.clear()
-            for material in originals[obj.name]:
-                obj.data.materials.append(material)
-            saved_slots = original_poly_slots.get(obj.name)
-            if saved_slots is not None and len(saved_slots) == len(obj.data.polygons):
-                for poly, slot_idx in zip(obj.data.polygons, saved_slots):
-                    poly.material_index = slot_idx
-            if obj.name in udim_restore:
-                layer_name, orig_uvs = udim_restore[obj.name]
-                layer = obj.data.uv_layers.get(layer_name)
-                if layer is not None and len(layer.data) == len(orig_uvs):
-                    for item, orig_uv in zip(layer.data, orig_uvs):
-                        item.uv = orig_uv
-            temp_layers, previous_active = uv_cleanup.get(obj.name, ([], None))
-            for layer_name in reversed(temp_layers):
-                _remove_uv_layer(obj, layer_name, previous_active)
-            if not temp_layers and previous_active is not None:
-                _remove_uv_layer(obj, None, previous_active)
+            mname = obj.data.name
+            if mname not in restored_meshes and mname in originals_by_mesh:
+                restored_meshes.add(mname)
+                obj.data.materials.clear()
+                for material in originals_by_mesh[mname]:
+                    obj.data.materials.append(material)
+                saved_slots = original_poly_slots_by_mesh.get(mname)
+                if saved_slots is not None and len(saved_slots) == len(obj.data.polygons):
+                    for poly, slot_idx in zip(obj.data.polygons, saved_slots):
+                        poly.material_index = slot_idx
+                if mname in udim_restore_by_mesh:
+                    layer_name, orig_uvs = udim_restore_by_mesh[mname]
+                    layer = obj.data.uv_layers.get(layer_name)
+                    if layer is not None and len(layer.data) == len(orig_uvs):
+                        for item, orig_uv in zip(layer.data, orig_uvs):
+                            item.uv = orig_uv
+                temp_layers, previous_active = uv_cleanup_by_mesh.get(mname, ([], None))
+                for layer_name in reversed(temp_layers):
+                    _remove_uv_layer(obj, layer_name, previous_active)
+                if not temp_layers and previous_active is not None:
+                    _remove_uv_layer(obj, None, previous_active)
             if obj.name in prototypes:
                 restore(obj, prototypes[obj.name])
         for preview in previews:
@@ -1341,6 +1434,7 @@ def export_part_materials_glb(
     return {
         "path": str(destination),
         "resolution": resolution,
+        "bake_device": bake_device_info,
         "object_ids": [obj.name for obj in objects],
         "objects": [
             {

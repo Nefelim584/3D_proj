@@ -89,7 +89,8 @@ _STRICT_KEYS: ContextVar[bool] = ContextVar("shapeforge_profile_strict", default
 
 _TRANSFORM_KEYS = frozenset({"location", "rotation", "scale"})
 _CAMERA_PARAM_KEYS = frozenset({"location", "rotation", "focal_length", "ortho_scale", "clip_start"})
-_RENDER_SETTING_KEYS = frozenset({"engine", "resolution_x", "resolution_y", "samples", "denoise"})
+_RENDER_SETTING_KEYS = frozenset({"engine", "resolution_x", "resolution_y", "samples", "denoise", "device"})
+_CYCLES_DEVICES = frozenset({"CPU", "METAL", "AUTO"})
 
 
 class ProfileError(ValueError):
@@ -260,10 +261,69 @@ def _mesh_triangles(params: dict[str, Any], *, assembly: bool, state_triangles: 
         label,
         {"name", "vertices", "faces", "uvs", "uv_layer", "bake_uvs", "profile_uvs", "seams",
          "normals", "transform", "smooth_angle", "part_material", "material_graph", "region_materials",
-         "texture_paths", "mesh_attributes", "instances", "pattern_m", "array_tree"},
+         "texture_paths", "mesh_attributes", "instances", "pattern_m", "array_tree",
+         "part_id", "collection", "share_mesh", "sf_metadata", "curves", "modifiers"},
     )
     if "name" in params:
         _name(params["name"], "name", assembly=assembly)
+    if "part_id" in params:
+        _name(params["part_id"], "part_id", assembly=assembly)
+    if "share_mesh" in params:
+        _boolean(params["share_mesh"], "share_mesh")
+    if "collection" in params:
+        coll = _text(params["collection"], "collection", max_chars=128)
+        segments = coll.split("/")
+        if not 1 <= len(segments) <= 4:
+            raise ProfileError("collection path must have 1 to 4 segments")
+        for seg_idx, seg in enumerate(segments):
+            _name(seg, f"collection[{seg_idx}]", assembly=assembly)
+    if "sf_metadata" in params:
+        meta = _object(params["sf_metadata"], "sf_metadata")
+        _allowed_meta = {
+            "sf_role", "sf_part_id", "sf_instance_id", "sf_node_collection",
+            "sf_local_origin_m", "sf_edit_mode", "sf_dsl_version", "sf_dsl_json",
+            "sf_dsl_digest", "sf_mesh_digest", "sf_operation_modes",
+            "sf_builder_versions", "sf_exclude_glb",
+        }
+        _keys(meta, "sf_metadata", _allowed_meta)
+        if "sf_dsl_json" in meta:
+            _text(meta["sf_dsl_json"], "sf_metadata.sf_dsl_json", max_chars=200_000)
+        if "sf_exclude_glb" in meta:
+            _boolean(meta["sf_exclude_glb"], "sf_metadata.sf_exclude_glb")
+    if "curves" in params:
+        curves = params["curves"]
+        if not isinstance(curves, list) or len(curves) > 16:
+            raise ProfileError("curves must be a list of at most 16 entries")
+        for c_idx, curve in enumerate(curves):
+            c_obj = _object(curve, f"curves[{c_idx}]")
+            _keys(c_obj, f"curves[{c_idx}]", {"name", "kind", "points", "closed"})
+            _name(c_obj.get("name"), f"curves[{c_idx}].name", assembly=assembly)
+            kind = c_obj.get("kind", "POLY")
+            if kind not in ("POLY", "NURBS"):
+                raise ProfileError(f"curves[{c_idx}].kind must be POLY or NURBS")
+            pts = c_obj.get("points")
+            if not isinstance(pts, list) or not 2 <= len(pts) <= 1024:
+                raise ProfileError(f"curves[{c_idx}].points must have 2 to 1024 points")
+            for p_idx, pt in enumerate(pts):
+                _vec3(pt, f"curves[{c_idx}].points[{p_idx}]")
+            if "closed" in c_obj:
+                _boolean(c_obj["closed"], f"curves[{c_idx}].closed")
+    if "modifiers" in params:
+        mods = params["modifiers"]
+        if not isinstance(mods, list) or len(mods) > 16:
+            raise ProfileError("modifiers must be a list of at most 16 entries")
+        _allowed_mod_types = {"BEVEL", "SOLIDIFY", "MIRROR", "WEIGHTED_NORMAL", "EDGE_SPLIT"}
+        for m_idx, mod in enumerate(mods):
+            m_obj = _object(mod, f"modifiers[{m_idx}]")
+            _keys(m_obj, f"modifiers[{m_idx}]", {"name", "type", "params"})
+            _name(m_obj.get("name"), f"modifiers[{m_idx}].name", assembly=assembly)
+            m_type = m_obj.get("type")
+            if not isinstance(m_type, str) or m_type not in _allowed_mod_types:
+                raise ProfileError(
+                    f"modifiers[{m_idx}].type must be one of {', '.join(sorted(_allowed_mod_types))}"
+                )
+            if "params" in m_obj:
+                _object(m_obj["params"], f"modifiers[{m_idx}].params")
     vertices = params.get("vertices")
     if not isinstance(vertices, list) or not vertices:
         raise ProfileError("vertices must be a non-empty list")
@@ -464,6 +524,10 @@ def _validate_render(params: dict[str, Any], *, assembly: bool, root: Path | Non
         raise ProfileError(str(exc)) from None
     if "denoise" in settings:
         _boolean(settings["denoise"], "settings.denoise")
+    if "device" in settings:
+        dev = settings["device"]
+        if not isinstance(dev, str) or dev.upper() not in _CYCLES_DEVICES:
+            raise ProfileError(f"settings.device must be one of {', '.join(sorted(_CYCLES_DEVICES))}")
 
 
 def _validate_export(params: dict[str, Any], *, assembly: bool, root: Path | None) -> None:
@@ -476,7 +540,11 @@ def _validate_export(params: dict[str, Any], *, assembly: bool, root: Path | Non
 
 
 def _validate_part_export(params: dict[str, Any], *, assembly: bool, root: Path | None) -> None:
-    _keys(params, "export_part_materials_glb", {"path", "objects", "resolution", "part_resolutions"})
+    _keys(params, "export_part_materials_glb", {"path", "objects", "resolution", "part_resolutions", "device"})
+    if "device" in params:
+        dev = params["device"]
+        if not isinstance(dev, str) or dev.upper() not in _CYCLES_DEVICES:
+            raise ProfileError(f"device must be one of {', '.join(sorted(_CYCLES_DEVICES))}")
     resolution = params.get("resolution", 512)
     # The daemon cannot raise the executor ceiling from any scene or request field.
     if isinstance(resolution, bool) or not isinstance(resolution, int) or not 1 <= resolution <= 512:

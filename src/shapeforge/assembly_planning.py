@@ -2084,7 +2084,7 @@ async def decide(client: MeasuredAssemblyClient, params: dict[str, Any], context
         try:
             payload = await _ask(
                 client, f"A1 {node}", question, request, spec.max_bytes,
-                schema=schema, seed_offset=seed_offset, thinking=thinking,
+                schema=schema, seed_offset=seed_offset, thinking=thinking, role="planner",
             )
         except _AssemblyRefusal as exc:
             # A refusal on envelope has no new input to supply on retry, so fail
@@ -2213,6 +2213,7 @@ async def _critic(client: MeasuredAssemblyClient, params: dict[str, Any], contex
     try:
         payload = await _ask(
             client, f"A1 {node}", question, request, spec.max_bytes, schema=schema, thinking=spec.thinking,
+            role="critic",
         )
     finally:
         calls = client.model_calls - before

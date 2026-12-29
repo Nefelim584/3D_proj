@@ -221,6 +221,8 @@ class BlenderDaemonClient:
         self._lifecycle_lock = asyncio.Lock()
         self.scene_lost = False
         self.scene_generation = 0
+        self._state_unconfirmed: str | None = None
+        self._unconfirmed_replacements = 0
         self._resource_limits = resource_limits or ResourceLimits()
         self._assembly_profile: AssemblyProfile | None = None
         self._assembly_root: Path | None = None
@@ -250,6 +252,34 @@ class BlenderDaemonClient:
     def isolation_status(self) -> dict[str, object]:
         """Last known confinement status; retained after ``stop_daemon``."""
         return dict(self._isolation_status)
+
+    @property
+    def worker_pid(self) -> int | None:
+        """PID of the live Blender daemon process, or None when stopped."""
+        proc = self.process
+        return proc.pid if (proc is not None and proc.returncode is None) else None
+
+    @property
+    def state_unconfirmed(self) -> str | None:
+        """Reason the worker state is unconfirmed and requires process replacement."""
+        return self._state_unconfirmed
+
+    def mark_state_unconfirmed(self, reason: str) -> None:
+        """Mark the worker as unconfirmed so the next use replaces its OS process."""
+        self._state_unconfirmed = str(reason or "unconfirmed worker state")
+
+    def worker_state(self) -> dict[str, Any]:
+        """Diagnostic snapshot for resilience checks and memory attribution."""
+        return {
+            "pid": self.worker_pid,
+            "is_running": self.is_running,
+            "scene_generation": self.scene_generation,
+            "scene_lost": self.scene_lost,
+            "state_unconfirmed": self._state_unconfirmed,
+            "unconfirmed_replacements": self._unconfirmed_replacements,
+            "restarts_total": self._restarts,
+            "inflight_count": self._inflight_count,
+        }
 
     def enter_assembly_profile(
         self,
@@ -615,9 +645,19 @@ class BlenderDaemonClient:
                         if request_id:
                             self._pending.pop(request_id, None)
                         self._inflight_count -= 1
+        except asyncio.CancelledError:
+            # External cancellation of an in-flight RPC leaves Blender in an unconfirmed
+            # state: the next operation MUST replace the worker OS process.
+            if self.is_running:
+                self._state_unconfirmed = f"cancelled mid-flight during {method!r}"
+            raise
         except BlenderDaemonTimeout:
+            if method in MUTATING_METHODS:
+                self._state_unconfirmed = f"timed out during mutating RPC {method!r}"
             raise
         except TimeoutError:
+            if method in MUTATING_METHODS:
+                self._state_unconfirmed = f"timed out during mutating RPC {method!r}"
             raise BlenderDaemonTimeout(
                 f"Blender daemon call {method!r} timed out after {timeout:g}s"
             ) from None
@@ -625,6 +665,53 @@ class BlenderDaemonClient:
     async def health_check(self, *, timeout: float | None = None) -> dict[str, Any]:
         """Call the daemon's health endpoint."""
         return await self.call("health_check", {}, timeout=timeout)
+
+    async def verify_clean_or_replace(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """Confirm the worker is healthy and clean, replacing its process if unconfirmed."""
+        if self._state_unconfirmed is not None:
+            reason = self._state_unconfirmed
+            await self._replace_unconfirmed(reason)
+            return {
+                "replaced": True,
+                "reason": reason,
+                "pid": self.worker_pid,
+                "scene_lost": self.scene_lost,
+            }
+        try:
+            health = await self.health_check(timeout=timeout or self._health_timeout)
+        except Exception as exc:
+            reason = f"health verification failed ({type(exc).__name__}: {exc})"
+            await self._replace_unconfirmed(reason)
+            return {
+                "replaced": True,
+                "reason": reason,
+                "pid": self.worker_pid,
+                "scene_lost": self.scene_lost,
+            }
+        if not isinstance(health, dict) or health.get("status") != "healthy":
+            reason = f"unhealthy status: {health!r}"
+            await self._replace_unconfirmed(reason)
+            return {
+                "replaced": True,
+                "reason": reason,
+                "pid": self.worker_pid,
+                "scene_lost": self.scene_lost,
+            }
+        return {"replaced": False, "pid": self.worker_pid, "health": health, "scene_lost": self.scene_lost}
+
+    async def _replace_unconfirmed(self, reason: str) -> None:
+        logger.warning("Replacing Blender worker in unconfirmed state: %s", reason)
+        if not self._auto_restart:
+            await self._terminate_process()
+            self._state_unconfirmed = None
+            if self.scene_generation > 0:
+                self.scene_lost = True
+            raise BlenderDaemonError(
+                f"Blender worker state unconfirmed ({reason}) and auto-restart is disabled; process killed"
+            )
+        await self._restart(force=True)
+        self._state_unconfirmed = None
+        self._unconfirmed_replacements += 1
 
     async def stop_daemon(self, timeout: float = 5.0) -> None:
         """Stop the daemon and cancel all queue/supervision tasks.
@@ -772,6 +859,9 @@ class BlenderDaemonClient:
     async def _ensure_available(self) -> None:
         if self._stopped:
             raise self._stopped_error()
+        if self._state_unconfirmed is not None:
+            await self._replace_unconfirmed(self._state_unconfirmed)
+            return
         if self.is_running and self._ready.is_set():
             return
         if self._stopping:

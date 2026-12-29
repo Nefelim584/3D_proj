@@ -681,6 +681,31 @@ def _positive_int(value: object, what: str) -> int:
     return value
 
 
+def calibrated_hardware_report(name: str = "preview") -> dict[str, Any]:
+    """Return profile resolution alongside real-hardware F32 calibration & honest F03 gap report."""
+    from pathlib import Path
+
+    resolution = resolve_profile(name)
+    base = resolution.report()
+    baseline_path = Path(__file__).resolve().parents[2] / "benchmarks" / "f32_m1_pro_baseline.json"
+    calibration: dict[str, Any] | None = None
+    if baseline_path.is_file():
+        try:
+            loaded = json.loads(baseline_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                profiles = loaded.get("profiles")
+                if isinstance(profiles, dict) and name in profiles:
+                    calibration = {
+                        "hardware": loaded.get("hardware"),
+                        "measured_at": loaded.get("measured_at"),
+                        "profile": profiles[name],
+                    }
+        except (OSError, ValueError):
+            calibration = None
+    base["hardware_calibration"] = calibration
+    return base
+
+
 def dumps_profile(resolution: ProfileResolution) -> str:
     return json.dumps(resolution.report(), sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -690,7 +715,7 @@ __all__ = [
     "AssemblyCaps", "BakeCaps", "BudgetCaps", "BudgetExceeded", "BudgetSnapshot", "HARD_ARTIFACT_BYTES",
     "HARD_BAKE_SIDE", "HARD_TEXELS", "MeshCaps", "PROFILES", "PROFILE_NAMES", "PROFILE_VERSION", "PREVIEW",
     "PartWeight", "ProfileError", "ProfileResolution", "QualityProfile", "RecipeCaps", "RunBudget",
-    "Tessellation", "allocate_triangles", "check_array", "check_subdivision", "check_texture_set",
-    "chord_error", "choose_segments", "dumps_profile",
+    "Tessellation", "allocate_triangles", "calibrated_hardware_report", "check_array", "check_subdivision",
+    "check_texture_set", "chord_error", "choose_segments", "dumps_profile",
     "profile_report", "resolution_from_scene", "resolve_profile", "scene_quality_report", "validate_scene_quality",
 ]

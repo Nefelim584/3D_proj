@@ -1560,8 +1560,12 @@ def _halt_reached(step: PipelineStep, context: ExecutionContext) -> bool:
 def _step_evidence(
     step: PipelineStep, params: dict[str, Any], context: ExecutionContext, result: Any, *, include_content: bool,
 ) -> dict[str, Any]:
-    """Keep validation evidence in metadata; attach results only in content mode."""
-    evidence: dict[str, Any] = {"result": result} if include_content else {}
+    """Keep validation evidence in metadata; attach sanitized results only in content mode."""
+    from .runtime_perf import sanitize_for_context_or_log
+
+    evidence: dict[str, Any] = (
+        {"result": sanitize_for_context_or_log(result)} if include_content else {}
+    )
     section = None
     key = None
     if step.function == "assembly_plan":
@@ -2404,6 +2408,21 @@ class Orchestrator:
                 s.id: digest_inputs(s.result) for s in plan.steps if s.id in completed
             })
 
+        from .runtime_perf import (
+            QueueKind,
+            ResourceScheduler,
+            compute_critical_path_priorities,
+            executor_to_queue,
+        )
+
+        scheduler = context.variables.get("_resource_scheduler")
+        if not isinstance(scheduler, ResourceScheduler):
+            scheduler = ResourceScheduler(
+                allow_independent_parallel=bool(plan.metadata.get("parallel_independent_resources", False)),
+                control_measurement_id=plan.metadata.get("control_measurement_id"),
+            )
+            context.variables["_resource_scheduler"] = scheduler
+
         while settled < len(plan.steps):
             ready_steps = plan.get_ready_steps(completed)
             if not ready_steps:
@@ -2419,24 +2438,61 @@ class Orchestrator:
                     raise RuntimeError(f"Plan execution failed: {[f'{s.name}: {s.error}' for s in failed]}")
                 break
 
-            # Execute ready steps (could be parallelized)
             # A resumed run applies the recorded manual correction before any
             # second-pass node is scheduled, so geometry is built from edited poses.
             self._apply_pose_edit(context)
+            priorities = compute_critical_path_priorities(plan.steps)
+            ready_steps = sorted(
+                ready_steps,
+                key=lambda item: (-priorities.get(item.id, 0.0), plan.steps.index(item)),
+            )
+
+            async def _run_scheduled(target_step: PipelineStep) -> dict[str, Any]:
+                step_sample: dict[str, Any] = {}
+                q_kind = executor_to_queue(target_step.executor)
+                prio = priorities.get(target_step.id, 0.0)
+
+                async def _exec() -> None:
+                    nonlocal step_sample
+                    step_client = context.variables.get("_assembly_client")
+                    if plan.branch == PipelineBranch.ASSEMBLY and step_client is not None:
+                        with step_client.measure_step(target_step.function, key=target_step.key) as step_sample:
+                            await self._execute_step(target_step, context)
+                            trace = _step_evidence(
+                                target_step, target_step.params, context, target_step.result, include_content=False,
+                            )
+                            detail = trace.get("trace", {})
+                            if "reused_from_round" in detail:
+                                target_step.outcome = Outcome.CACHED.value
+                            if errors := detail.get("validation_errors"):
+                                step_sample["first_error"] = errors[0]
+                    else:
+                        await self._execute_step(target_step, context)
+
+                await scheduler.run(q_kind, _exec, priority=prio, label=target_step.key or target_step.name)
+                return step_sample
+
+            # Only overlap independent non-LLM ready steps when explicitly enabled after control measurements.
+            can_parallel = (
+                scheduler.allow_independent_parallel
+                and len(ready_steps) > 1
+                and all(executor_to_queue(s.executor) != QueueKind.LLM_VLM for s in ready_steps)
+                and not any(s.function in ("assembly_decision", "assembly_plan") for s in ready_steps)
+            )
+            if can_parallel:
+                samples_by_id = dict(
+                    zip(
+                        (s.id for s in ready_steps),
+                        await asyncio.gather(*(_run_scheduled(s) for s in ready_steps)),
+                        strict=True,
+                    )
+                )
+            else:
+                samples_by_id = {}
+
             for step in ready_steps:
-                sample: dict[str, Any] = {}
                 client = context.variables.get("_assembly_client")
-                if plan.branch == PipelineBranch.ASSEMBLY and client is not None:
-                    with client.measure_step(step.function, key=step.key) as sample:
-                        await self._execute_step(step, context)
-                        trace = _step_evidence(step, step.params, context, step.result, include_content=False)
-                        detail = trace.get("trace", {})
-                        if "reused_from_round" in detail:
-                            step.outcome = Outcome.CACHED.value
-                        if errors := detail.get("validation_errors"):
-                            sample["first_error"] = errors[0]
-                else:
-                    await self._execute_step(step, context)
+                sample = samples_by_id[step.id] if can_parallel else await _run_scheduled(step)
                 sample.update(name=step.name, status=step.status.value,
                               reused=step.outcome == Outcome.CACHED.value)
                 settled += 1
@@ -2873,6 +2929,9 @@ class Orchestrator:
             ))
 
     def _finish_plan(self, plan: ExecutionPlan, context: ExecutionContext) -> ExecutionContext:
+        scheduler = context.variables.pop("_resource_scheduler", None)
+        if scheduler is not None and hasattr(scheduler, "snapshot"):
+            context.metadata["runtime_perf"] = {"scheduler": scheduler.snapshot()}
         if plan.branch == PipelineBranch.ASSEMBLY:
             context.variables.pop("_assembly_client", None)
             context.metadata["steps"] = [

@@ -884,6 +884,79 @@ directory printed by the launcher:
 shapeforge assembly-rebuild out/t3d/run-<id>/diagnostics/<attempt-id>/assembly_scene.json -o out/a5-rebuild
 ```
 
+#### Pass control, targeted edits, relocation and offline rebuild (F30–F31)
+
+`assembly-compose` and `assembly-rebuild` support pass control, deterministic local edits, dry-run preflight, and offline HTML reporting without adding separate per-pass CLIs. Configuration precedence is strictly **`CLI > environment > saved settings > defaults`**.
+
+1. **Start and stop cleanly after a pass** (`--stop-after blockout|primary|secondary|micro`, exit code `4`):
+
+```bash
+shapeforge assembly-compose "oak bench with two legs" \
+  --quality preview --stop-after primary --seed 42 \
+  --max-seconds 600 --max-triangles 4096 --max-map-size 512 \
+  -o "out/проект скамья (тест #1)"
+```
+
+2. **Preview nodes, cache hits, cost range and missing resources before running** (`--dry-run`):
+
+```bash
+shapeforge assembly-compose "oak bench with two legs" --dry-run
+shapeforge assembly-compose --resume "out/проект скамья (тест #1)" --quality high --dry-run
+```
+
+3. **Browse revisions and stable part/instance IDs**:
+
+```bash
+shapeforge assembly-compose --list-revisions -o "out/проект скамья (тест #1)"
+```
+
+4. **Apply targeted edits without unnecessary LLM calls** (`all-copies`, `this-instance`, `preserve-shape`, `material-only`):
+
+```bash
+# Edit proportions of all copies of `top` and upgrade quality to high:
+shapeforge assembly-compose \
+  --resume "out/проект скамья (тест #1)/accepted/<attempt-id>/assembly_scene.json" \
+  --target top --edit-scope all-copies --set width=0.9 \
+  --quality high -o "out/проект скамья (тест #1)/rev2"
+
+# Fork and recolor only one instance (`leg_l`), leaving `leg_r` untouched:
+shapeforge assembly-rebuild "out/проект скамья (тест #1)/rev2/assembly_scene.json" \
+  --target leg_l --edit-scope this-instance --set base_color=#2b4c7e \
+  -o "out/проект скамья (тест #1)/rev3"
+
+# Change only material while keeping geometry frozen:
+shapeforge assembly-rebuild "out/проект скамья (тест #1)/rev3/assembly_scene.json" \
+  --target top --edit-scope material-only --set roughness=0.35 \
+  -o "out/проект скамья (тест #1)/rev4"
+```
+
+5. **Move exported files anywhere and verify offline rebuild** (`--mode snapshot` vs `--mode recipe`):
+
+```bash
+# Replay accepted frozen snapshot (forbids LLM, simulator & generative plugins) and verify BLEND/GLB after relocation:
+shapeforge assembly-rebuild "moved/проект $literal 'ok'/assembly_scene.json" \
+  --mode snapshot --verify-round-trip -o "moved/rebuilt"
+
+# Recompute from recipe with explicit executor version verification:
+shapeforge assembly-rebuild "moved/проект $literal 'ok'/assembly_scene.json" \
+  --mode recipe -o "moved/recomputed"
+
+# Or via Makefile with literal-safe variable passing:
+make a4 QUALITY=high STOP_AFTER=primary OUTPUT="out/проект #1"
+make a4-rebuild SCENE="moved/assembly_scene.json" MODE=snapshot VERIFY_ROUND_TRIP=1 OUTPUT="moved/rebuilt"
+```
+
+Each published attempt writes an autonomous local `user_report.html` (no network/CDN calls, relative URL-encoded links) showing the 4 verdicts separately (**Built**, **Exported**, **Requirements**, **Visual**), failure diagnostics with measurements/targets/part IDs and safe continuation commands, 4 stage views, close-ups, maps, and revision diffs.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success / accepted |
+| `1` | Technical failure (pipeline, export, or budget error) |
+| `2` | Invalid input, contradiction, unknown target ID, or executor mismatch |
+| `3` | Scene built technically, but not accepted (`rejected` / `unverified` under `--strict-acceptance`) |
+| `4` | Deliberate clean stop after requested `--stop-after` pass (checkpoint saved) |
+| `130` | Interrupted (`SIGINT`), confirmed steps checkpointed and child processes stopped |
+
 ### Run the parametric pipeline directly
 
 With Ollama running, pull the default planner model and ask for a plan:
