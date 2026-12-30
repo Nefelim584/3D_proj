@@ -364,11 +364,47 @@ def test_api_full_job_lifecycle_sse_and_safe_artifact_serving(tmp_path: Path) ->
         app = create_app(manager=manager)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
-            # 1) Root HTML & Health
+            # 1) Root HTML & Health (verify self-contained UI with zero external URLs)
             root_resp = await client.get("/")
             assert root_resp.status_code == 200
             assert "text/html" in root_resp.headers["content-type"]
             assert root_resp.headers["cache-control"] == "no-store"
+            html_body = root_resp.text
+            assert 'id="prompt-input"' in html_body
+            assert 'id="btn-generate"' in html_body
+            assert 'id="btn-cancel"' in html_body
+            assert 'id="viewer3d-host"' in html_body
+            assert 'id="btn-viewer-reset"' in html_body
+            assert 'id="btn-viewer-grid"' in html_body
+            assert 'id="btn-viewer-wireframe"' in html_body
+            assert 'id="viewer3d-dims"' in html_body
+            assert 'id="viewer3d-tris"' in html_body
+            assert '"/static/vendor/three/three.module.min.js"' in html_body
+            assert 'id="render-img"' in html_body
+            assert 'id="report-iframe"' in html_body
+            assert "https://" not in html_body and "http://" not in html_body
+
+            # 1b) Offline vendored Three.js ESM bundle served locally with strict MIME & cache headers
+            for vendor_rel, expected_mime in (
+                ("vendor/three/three.module.min.js", "application/javascript"),
+                ("vendor/three/three.core.min.js", "application/javascript"),
+                ("vendor/three/loaders/GLTFLoader.js", "application/javascript"),
+                ("vendor/three/controls/OrbitControls.js", "application/javascript"),
+                ("vendor/three/environments/RoomEnvironment.js", "application/javascript"),
+                ("vendor/three/utils/BufferGeometryUtils.js", "application/javascript"),
+                ("vendor/three/LICENSE.txt", "text/plain"),
+                ("vendor/three/VERSION.txt", "text/plain"),
+            ):
+                v_resp = await client.get(f"/static/{vendor_rel}")
+                assert v_resp.status_code == 200, vendor_rel
+                assert expected_mime in v_resp.headers["content-type"], vendor_rel
+                assert v_resp.headers["x-content-type-options"] == "nosniff"
+                assert "max-age=" in v_resp.headers["cache-control"]
+                assert len(v_resp.content) > 100
+
+            # Path traversal against /static is blocked
+            static_trav = await client.get("/static/..%2Fmodels.py")
+            assert static_trav.status_code in (403, 404)
 
             health = await client.get("/api/health")
             assert health.status_code == 200
@@ -556,3 +592,25 @@ def test_cli_ui_wires_uvicorn_and_runner_config(monkeypatch: pytest.MonkeyPatch,
     assert ext_cfg.mode == "external"
     assert ext_cfg.provider == "openai"
     assert ext_cfg.model == "gpt-test"
+
+
+def test_vendored_threejs_bundle_matches_pinned_checksums_and_license() -> None:
+    import hashlib
+
+    vendor_root = ROOT / "src" / "shapeforge" / "ui" / "static" / "vendor" / "three"
+    version_txt = (vendor_root / "VERSION.txt").read_text(encoding="utf-8")
+    license_txt = (vendor_root / "LICENSE.txt").read_text(encoding="utf-8")
+    assert "MIT License" in license_txt
+    assert "Version: 0.172.0" in version_txt
+
+    checked = 0
+    for line in version_txt.splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and len(parts[0]) == 64:
+            expected_sha, rel_name = parts
+            target = vendor_root / rel_name
+            assert target.is_file(), f"Missing vendored file: {rel_name}"
+            actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            assert actual_sha == expected_sha, f"SHA-256 mismatch for {rel_name}"
+            checked += 1
+    assert checked == 7

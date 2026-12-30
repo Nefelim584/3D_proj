@@ -173,10 +173,13 @@ def create_app(
     @app.get("/static/{asset_path:path}")
     async def static_asset(asset_path: str) -> FileResponse:
         resolved, mime = resolve_safe_file(assets_root, asset_path, allowed_mimes=STATIC_MIME_TYPES)
+        headers = {"X-Content-Type-Options": "nosniff"}
+        if asset_path.startswith("vendor/"):
+            headers["Cache-Control"] = "public, max-age=86400"
         return FileResponse(
             resolved,
             media_type=mime,
-            headers={"X-Content-Type-Options": "nosniff"},
+            headers=headers,
         )
 
     @app.get("/api/health", response_model=HealthResponse)

@@ -3,12 +3,2452 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ShapeForge Local UI</title>
+  <title>ShapeForge — Local 3D Studio</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three/three.module.min.js"
+      }
+    }
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0d1117;
+      --surface: #151b23;
+      --surface-2: #1c2430;
+      --surface-3: #232d3b;
+      --border: #2c3747;
+      --border-strong: #3d4d63;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --accent-hover: #79b8ff;
+      --accent-dim: rgba(88, 166, 255, 0.14);
+      --ok: #3fb950;
+      --ok-dim: rgba(63, 185, 80, 0.14);
+      --warn: #d29922;
+      --warn-dim: rgba(210, 153, 34, 0.15);
+      --err: #f85149;
+      --err-dim: rgba(248, 81, 73, 0.15);
+      --radius: 10px;
+      --radius-sm: 6px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    header.topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 20px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 650;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand svg {
+      width: 22px;
+      height: 22px;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .brand-tag {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--accent-dim);
+      color: var(--accent);
+      border: 1px solid rgba(88, 166, 255, 0.28);
+    }
+
+    .health-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+
+    .pill.ok { color: var(--ok); background: var(--ok-dim); border-color: rgba(63, 185, 80, 0.3); }
+    .pill.ok .dot { background: var(--ok); }
+    .pill.warn { color: var(--warn); background: var(--warn-dim); border-color: rgba(210, 153, 34, 0.3); }
+    .pill.warn .dot { background: var(--warn); }
+    .pill.err { color: var(--err); background: var(--err-dim); border-color: rgba(248, 81, 73, 0.3); }
+    .pill.err .dot { background: var(--err); }
+    .pill.active { color: var(--accent); background: var(--accent-dim); border-color: rgba(88, 166, 255, 0.35); }
+    .pill.active .dot { background: var(--accent); animation: pulse 1.3s ease-in-out infinite; }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.8); }
+    }
+
+    main.workspace {
+      display: grid;
+      grid-template-columns: minmax(340px, 420px) minmax(0, 1fr);
+      gap: 16px;
+      padding: 16px 20px 24px;
+      max-width: 1640px;
+      margin: 0 auto;
+      align-items: start;
+    }
+
+    .rail {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    label.field-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .hint {
+      font-weight: 400;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    textarea#prompt-input {
+      width: 100%;
+      min-height: 98px;
+      resize: vertical;
+      background: var(--surface-2);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.45;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    textarea#prompt-input:focus,
+    select:focus,
+    input[type="number"]:focus {
+      border-color: var(--accent);
+    }
+
+    .controls-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    select,
+    input[type="number"] {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 7px 10px;
+      font-family: var(--font-sans);
+      font-size: 13px;
+      outline: none;
+    }
+
+    .actions-row {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    button,
+    a.btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--fg);
+      text-decoration: none;
+      transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+      white-space: nowrap;
+    }
+
+    button:hover:not(:disabled),
+    a.btn:hover:not([aria-disabled="true"]) {
+      background: var(--surface-3);
+      border-color: var(--accent);
+    }
+
+    button:disabled,
+    a.btn[aria-disabled="true"] {
+      opacity: 0.42;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    button.primary {
+      flex: 1;
+      background: var(--accent);
+      color: #091018;
+      border-color: var(--accent);
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    button.danger {
+      background: var(--err-dim);
+      color: var(--err);
+      border-color: rgba(248, 81, 73, 0.4);
+    }
+
+    button.danger:hover:not(:disabled) {
+      background: rgba(248, 81, 73, 0.25);
+      border-color: var(--err);
+    }
+
+    .alert {
+      margin-top: 10px;
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      font-size: 12.5px;
+      border: 1px solid rgba(248, 81, 73, 0.35);
+      background: var(--err-dim);
+      color: #ffd7d5;
+      word-break: break-word;
+    }
+
+    .alert.warn {
+      border-color: rgba(210, 153, 34, 0.35);
+      background: var(--warn-dim);
+      color: #f4d68c;
+    }
+
+    .hidden { display: none !important; }
+
+    /* Progress stepper */
+    .telemetry-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+
+    .metrics-inline {
+      display: flex;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .stepper {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .step-item {
+      padding: 6px 4px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      text-align: center;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      transition: all 0.15s ease;
+    }
+
+    .step-item.active {
+      color: var(--accent);
+      background: var(--accent-dim);
+      border-color: rgba(88, 166, 255, 0.45);
+    }
+
+    .step-item.done {
+      color: var(--ok);
+      background: var(--ok-dim);
+      border-color: rgba(63, 185, 80, 0.35);
+    }
+
+    .step-item.failed {
+      color: var(--err);
+      background: var(--err-dim);
+      border-color: rgba(248, 81, 73, 0.4);
+    }
+
+    .stage-detail {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin: 0 0 10px;
+      min-height: 18px;
+      word-break: break-word;
+    }
+
+    details.log-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: #0b0e14;
+    }
+
+    details.log-box summary {
+      cursor: pointer;
+      padding: 7px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      user-select: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    pre#log-output {
+      margin: 0;
+      padding: 8px 10px 10px;
+      border-top: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.45;
+      color: #c9d1d9;
+      max-height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Verdicts */
+    .verdict-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .verdict-item {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+
+    .verdict-label {
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .verdict-val {
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--fg);
+    }
+
+    .verdict-item.ok { border-color: rgba(63, 185, 80, 0.35); background: var(--ok-dim); }
+    .verdict-item.ok .verdict-val { color: var(--ok); }
+    .verdict-item.err { border-color: rgba(248, 81, 73, 0.35); background: var(--err-dim); }
+    .verdict-item.err .verdict-val { color: var(--err); }
+    .verdict-item.warn { border-color: rgba(210, 153, 34, 0.35); background: var(--warn-dim); }
+    .verdict-item.warn .verdict-val { color: var(--warn); }
+
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+
+    ul.warnings-list {
+      margin: 10px 0 0;
+      padding-left: 18px;
+      font-size: 12px;
+      color: #f4d68c;
+    }
+
+    /* Right viewport panel */
+    .stage-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      display: flex;
+      flex-direction: column;
+      min-height: 620px;
+      overflow: hidden;
+    }
+
+    .stage-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-2);
+      flex-wrap: wrap;
+    }
+
+    .tabs {
+      display: inline-flex;
+      background: var(--bg);
+      padding: 3px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      gap: 3px;
+    }
+
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      border-radius: 4px;
+    }
+
+    .tab-btn:hover:not(:disabled) {
+      color: var(--fg);
+      background: var(--surface-2);
+      border: none;
+    }
+
+    .tab-btn[aria-selected="true"] {
+      background: var(--surface-3);
+      color: var(--fg);
+    }
+
+    .artifact-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .artifact-actions a.btn {
+      padding: 6px 11px;
+      font-size: 12px;
+    }
+
+    .viewport-body {
+      position: relative;
+      flex: 1;
+      display: flex;
+      min-height: 560px;
+      background: radial-gradient(circle at 50% 35%, #17202b 0%, #0d1117 75%);
+    }
+
+    .tab-pane {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 560px;
+      position: relative;
+    }
+
+    #viewer3d-host {
+      width: 100%;
+      height: 100%;
+      min-height: 560px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    #viewer3d-canvas-wrap {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+    }
+
+    #viewer3d-canvas-wrap canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+      cursor: grab;
+    }
+
+    #viewer3d-canvas-wrap canvas:active {
+      cursor: grabbing;
+    }
+
+    .viewer-hud {
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      z-index: 4;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 11px;
+      border-radius: var(--radius-sm);
+      background: rgba(13, 17, 23, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      backdrop-filter: blur(8px);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--fg);
+      pointer-events: none;
+      white-space: nowrap;
+    }
+
+    .viewer-hud .hud-sep {
+      color: var(--muted);
+    }
+
+    .viewer-controls {
+      position: absolute;
+      top: 14px;
+      right: 14px;
+      z-index: 4;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: var(--radius-sm);
+      background: rgba(13, 17, 23, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      backdrop-filter: blur(8px);
+    }
+
+    .viewer-btn {
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      border-radius: 4px;
+      line-height: 1.2;
+    }
+
+    .viewer-btn:hover:not(:disabled) {
+      color: var(--fg);
+      background: rgba(255, 255, 255, 0.08);
+      border-color: transparent;
+    }
+
+    .viewer-btn[aria-pressed="true"],
+    .viewer-btn[aria-pressed="true"]:hover:not(:disabled) {
+      color: var(--accent);
+      background: var(--accent-dim);
+      border-color: rgba(88, 166, 255, 0.45);
+    }
+
+    .viewer-hint {
+      position: absolute;
+      bottom: 12px;
+      left: 14px;
+      z-index: 4;
+      pointer-events: none;
+      font-size: 11px;
+      color: rgba(139, 148, 158, 0.82);
+      background: rgba(13, 17, 23, 0.58);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      padding: 4px 9px;
+      border-radius: 4px;
+    }
+
+    .viewer-loading {
+      position: absolute;
+      z-index: 5;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 16px;
+      border-radius: var(--radius-sm);
+      background: rgba(21, 27, 35, 0.92);
+      border: 1px solid var(--border-strong);
+      font-size: 13px;
+      color: var(--fg);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    }
+
+    .spinner {
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      border: 2px solid var(--border-strong);
+      border-top-color: var(--accent);
+      animation: sf-spin 0.8s linear infinite;
+    }
+
+    @keyframes sf-spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .empty-state {
+      position: relative;
+      z-index: 3;
+      text-align: center;
+      max-width: 420px;
+      padding: 28px 24px;
+      color: var(--muted);
+    }
+
+    .empty-state .empty-actions {
+      display: inline-flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    .empty-state h3 {
+      margin: 0 0 8px;
+      color: var(--fg);
+      font-size: 16px;
+      font-weight: 650;
+    }
+
+    .empty-state p {
+      margin: 0 0 14px;
+      font-size: 13px;
+    }
+
+    .render-wrap {
+      width: 100%;
+      height: 100%;
+      padding: 20px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    img#render-img {
+      max-width: 100%;
+      max-height: 680px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      background: #11151c;
+    }
+
+    iframe#report-iframe {
+      width: 100%;
+      height: 100%;
+      min-height: 560px;
+      border: 0;
+      background: #fafbfc;
+    }
+
+    @media (max-width: 960px) {
+      main.workspace {
+        grid-template-columns: 1fr;
+        padding: 12px;
+      }
+      .stage-panel,
+      .viewport-body,
+      .tab-pane,
+      #viewer3d-host {
+        min-height: 440px;
+      }
+      .viewer-hud {
+        top: auto;
+        bottom: 12px;
+        left: 12px;
+      }
+      .viewer-hint {
+        display: none;
+      }
+    }
+  </style>
 </head>
 <body>
-  <main>
-    <h1>ShapeForge Local UI</h1>
-    <p>API ready. Full interactive browser UI lands in phase U2/U3.</p>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z"/>
+        <path d="M12 22V12"/>
+        <path d="M21 7l-9 5-9-5"/>
+      </svg>
+      <span>ShapeForge</span>
+      <span class="brand-tag">Local UI</span>
+    </div>
+    <div class="health-bar" aria-label="Environment status">
+      <span class="pill" id="health-mode"><span class="dot"></span><span>Checking…</span></span>
+      <span class="pill" id="health-llm"><span class="dot"></span><span>LLM</span></span>
+      <span class="pill" id="health-blender"><span class="dot"></span><span>Blender</span></span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="rail" aria-label="Controls and status">
+      <form class="card" id="job-form" novalidate>
+        <div class="card-header">
+          <h2 class="card-title">Text &rarr; 3D Assembly</h2>
+          <span class="hint" id="prompt-bytes">0 / 16 384 B</span>
+        </div>
+
+        <label class="field-label" for="prompt-input">
+          <span>Prompt</span>
+          <span class="hint">Ctrl/Cmd + Enter to generate</span>
+        </label>
+        <textarea
+          id="prompt-input"
+          name="prompt"
+          placeholder="e.g. Oak writing desk with four tapered legs and two drawers"
+          autocomplete="off"
+          required
+        ></textarea>
+
+        <div class="controls-row">
+          <div>
+            <label class="field-label" for="quality-select"><span>Quality</span></label>
+            <select id="quality-select" name="quality">
+              <option value="preview" selected>preview (fast)</option>
+              <option value="standard">standard</option>
+              <option value="high">high</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="seed-input"><span>Seed (optional)</span></label>
+            <input id="seed-input" name="seed" type="number" min="0" max="2147483647" step="1" placeholder="Auto">
+          </div>
+        </div>
+
+        <div class="actions-row">
+          <button type="submit" class="primary" id="btn-generate">Generate 3D</button>
+          <button type="button" class="danger hidden" id="btn-cancel">Cancel</button>
+        </div>
+        <div class="alert hidden" id="form-error" role="alert"></div>
+      </form>
+
+      <section class="card" id="progress-card" aria-label="Generation progress">
+        <div class="card-header">
+          <h2 class="card-title">Pipeline Progress</h2>
+          <span class="pill" id="job-status-pill"><span class="dot"></span><span id="job-status-text">Idle</span></span>
+        </div>
+
+        <div class="telemetry-row">
+          <div class="metrics-inline">
+            <span id="metric-timer">00:00</span>
+            <span id="metric-calls" class="hidden">0 calls</span>
+            <span id="metric-tris" class="hidden">0 tris</span>
+          </div>
+        </div>
+
+        <div class="stepper" id="stage-stepper" aria-label="Assembly stages">
+          <div class="step-item" data-step="0">LLM</div>
+          <div class="step-item" data-step="1">A1 Plan</div>
+          <div class="step-item" data-step="2">A2 Geom</div>
+          <div class="step-item" data-step="3">A3 Mat</div>
+          <div class="step-item" data-step="4">A4 Export</div>
+        </div>
+
+        <p class="stage-detail" id="stage-detail">
+          Enter a prompt to run on-demand local LLM + headless Blender assembly.
+        </p>
+
+        <details class="log-box" id="log-details">
+          <summary>
+            <span>Live output log</span>
+            <span class="hint" id="log-count">0 lines</span>
+          </summary>
+          <pre id="log-output">(no output yet)</pre>
+        </details>
+      </section>
+
+      <section class="card" id="result-card" aria-label="Verification verdicts">
+        <div class="card-header">
+          <h2 class="card-title">Verdicts &amp; Status</h2>
+          <span class="pill" id="pub-pill"><span class="dot"></span><span id="pub-text">—</span></span>
+        </div>
+
+        <div class="meta-strip" id="job-meta">
+          <span id="meta-job-id">No job yet</span>
+          <span id="meta-model" class="hidden"></span>
+        </div>
+
+        <div class="verdict-grid">
+          <div class="verdict-item" id="v-built">
+            <span class="verdict-label">Built</span>
+            <span class="verdict-val">—</span>
+          </div>
+          <div class="verdict-item" id="v-exported">
+            <span class="verdict-label">Exported</span>
+            <span class="verdict-val">—</span>
+          </div>
+          <div class="verdict-item" id="v-req">
+            <span class="verdict-label">Requirements</span>
+            <span class="verdict-val">—</span>
+          </div>
+          <div class="verdict-item" id="v-visual">
+            <span class="verdict-label">Visual</span>
+            <span class="verdict-val">—</span>
+          </div>
+        </div>
+
+        <div class="alert hidden" id="job-error" role="alert"></div>
+        <ul class="warnings-list hidden" id="job-warnings"></ul>
+      </section>
+    </section>
+
+    <section class="stage-panel" aria-label="Model output viewer">
+      <div class="stage-toolbar">
+        <div class="tabs" role="tablist" aria-label="Output views">
+          <button type="button" class="tab-btn" role="tab" id="tab-viewer3d" data-tab="viewer3d" aria-selected="true">3D Viewer</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-render" data-tab="render" aria-selected="false">Render PNG</button>
+          <button type="button" class="tab-btn" role="tab" id="tab-report" data-tab="report" aria-selected="false">Report</button>
+        </div>
+        <div class="artifact-actions">
+          <a class="btn" id="btn-dl-glb" href="#" aria-disabled="true">Download .glb</a>
+          <a class="btn" id="btn-dl-blend" href="#" aria-disabled="true">Download .blend</a>
+          <a class="btn" id="btn-open-report" href="#" target="_blank" rel="noopener" aria-disabled="true">Open Report</a>
+        </div>
+      </div>
+
+      <div class="viewport-body">
+        <div class="tab-pane" id="panel-viewer3d" role="tabpanel" aria-labelledby="tab-viewer3d">
+          <div id="viewer3d-host">
+            <div id="viewer3d-canvas-wrap" class="hidden" aria-label="Interactive 3D model viewport"></div>
+            <div class="viewer-hud hidden" id="viewer3d-hud" aria-live="polite">
+              <span id="viewer3d-dims" title="Width × Depth × Height in meters">&mdash;</span>
+              <span class="hud-sep" aria-hidden="true">&middot;</span>
+              <span id="viewer3d-tris">0 tris</span>
+            </div>
+            <div class="viewer-controls hidden" id="viewer3d-controls" role="toolbar" aria-label="3D viewer controls">
+              <button type="button" class="viewer-btn" id="btn-viewer-reset" title="Reset camera view (R)">Reset View</button>
+              <button type="button" class="viewer-btn" id="btn-viewer-grid" aria-pressed="true" title="Toggle metric floor grid">Grid</button>
+              <button type="button" class="viewer-btn" id="btn-viewer-wireframe" aria-pressed="false" title="Toggle wireframe overlay">Wireframe</button>
+            </div>
+            <div class="viewer-hint hidden" id="viewer3d-hint">Drag: orbit &middot; Scroll: zoom &middot; Right-drag: pan &middot; R: reset</div>
+            <div class="viewer-loading hidden" id="viewer3d-loading" role="status">
+              <span class="spinner" aria-hidden="true"></span>
+              <span id="viewer3d-loading-text">Loading 3D model&hellip;</span>
+            </div>
+            <div class="empty-state" id="viewer3d-empty">
+              <h3>Ready to build</h3>
+              <p>Generated <code>.glb</code> models appear here. The local LLM starts on demand for each job and shuts down automatically once finished.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-pane hidden" id="panel-render" role="tabpanel" aria-labelledby="tab-render">
+          <div class="render-wrap hidden" id="render-wrap">
+            <img id="render-img" alt="Rendered 3D assembly preview">
+          </div>
+          <div class="empty-state" id="render-empty">
+            <h3>No render yet</h3>
+            <p>Once Blender finishes rendering the assembled object, the preview image will appear here.</p>
+          </div>
+        </div>
+
+        <div class="tab-pane hidden" id="panel-report" role="tabpanel" aria-labelledby="tab-report">
+          <iframe id="report-iframe" class="hidden" title="ShapeForge Offline Report" sandbox="allow-same-origin"></iframe>
+          <div class="empty-state" id="report-empty">
+            <h3>No offline report yet</h3>
+            <p>The autonomous <code>user_report.html</code> with stage views, verdicts, and continuation commands will load here.</p>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const MAX_PROMPT_BYTES = 16384;
+      const MAX_LOG_LINES = 300;
+      const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
+      const encoder = new TextEncoder();
+
+      const el = {
+        healthMode: document.getElementById("health-mode"),
+        healthLlm: document.getElementById("health-llm"),
+        healthBlender: document.getElementById("health-blender"),
+        form: document.getElementById("job-form"),
+        prompt: document.getElementById("prompt-input"),
+        promptBytes: document.getElementById("prompt-bytes"),
+        quality: document.getElementById("quality-select"),
+        seed: document.getElementById("seed-input"),
+        btnGenerate: document.getElementById("btn-generate"),
+        btnCancel: document.getElementById("btn-cancel"),
+        formError: document.getElementById("form-error"),
+        statusPill: document.getElementById("job-status-pill"),
+        statusText: document.getElementById("job-status-text"),
+        metricTimer: document.getElementById("metric-timer"),
+        metricCalls: document.getElementById("metric-calls"),
+        metricTris: document.getElementById("metric-tris"),
+        stepper: document.getElementById("stage-stepper"),
+        stageDetail: document.getElementById("stage-detail"),
+        logOutput: document.getElementById("log-output"),
+        logCount: document.getElementById("log-count"),
+        pubPill: document.getElementById("pub-pill"),
+        pubText: document.getElementById("pub-text"),
+        metaJobId: document.getElementById("meta-job-id"),
+        metaModel: document.getElementById("meta-model"),
+        vBuilt: document.getElementById("v-built"),
+        vExported: document.getElementById("v-exported"),
+        vReq: document.getElementById("v-req"),
+        vVisual: document.getElementById("v-visual"),
+        jobError: document.getElementById("job-error"),
+        jobWarnings: document.getElementById("job-warnings"),
+        tabs: Array.from(document.querySelectorAll(".tab-btn")),
+        panes: {
+          viewer3d: document.getElementById("panel-viewer3d"),
+          render: document.getElementById("panel-render"),
+          report: document.getElementById("panel-report"),
+        },
+        viewer3dHost: document.getElementById("viewer3d-host"),
+        viewer3dEmpty: document.getElementById("viewer3d-empty"),
+        renderWrap: document.getElementById("render-wrap"),
+        renderImg: document.getElementById("render-img"),
+        renderEmpty: document.getElementById("render-empty"),
+        reportIframe: document.getElementById("report-iframe"),
+        reportEmpty: document.getElementById("report-empty"),
+        btnDlGlb: document.getElementById("btn-dl-glb"),
+        btnDlBlend: document.getElementById("btn-dl-blend"),
+        btnOpenReport: document.getElementById("btn-open-report"),
+      };
+
+      const state = {
+        currentJob: null,
+        eventSource: null,
+        lastSeq: 0,
+        logLines: [],
+        timerId: null,
+        startedAtMs: null,
+        activeTab: "viewer3d",
+        reconnectTimer: null,
+        loadedGlbUrl: null,
+        loadedRenderUrl: null,
+        loadedReportUrl: null,
+      };
+
+      function setPill(node, kind, label) {
+        node.className = "pill" + (kind ? " " + kind : "");
+        const spans = node.querySelectorAll("span");
+        const target = spans.length > 1 ? spans[spans.length - 1] : node;
+        target.textContent = label;
+      }
+
+      function showFormError(msg) {
+        if (!msg) {
+          el.formError.classList.add("hidden");
+          el.formError.textContent = "";
+          return;
+        }
+        el.formError.textContent = msg;
+        el.formError.classList.remove("hidden");
+      }
+
+      function formatDuration(seconds) {
+        const total = Math.max(0, Math.floor(seconds || 0));
+        const mins = Math.floor(total / 60);
+        const secs = total % 60;
+        return String(mins).padStart(2, "0") + ":" + String(secs).padStart(2, "0");
+      }
+
+      function startTimer(startedAtSec) {
+        stopTimer();
+        state.startedAtMs = startedAtSec ? startedAtSec * 1000 : Date.now();
+        const tick = () => {
+          const secs = (Date.now() - state.startedAtMs) / 1000;
+          el.metricTimer.textContent = formatDuration(secs);
+        };
+        tick();
+        state.timerId = window.setInterval(tick, 250);
+      }
+
+      function stopTimer(finalSeconds) {
+        if (state.timerId !== null) {
+          window.clearInterval(state.timerId);
+          state.timerId = null;
+        }
+        if (typeof finalSeconds === "number") {
+          el.metricTimer.textContent = formatDuration(finalSeconds);
+        }
+      }
+
+      function updateByteCounter() {
+        const bytes = encoder.encode(el.prompt.value).length;
+        el.promptBytes.textContent = bytes.toLocaleString("en-US") + " / " + MAX_PROMPT_BYTES.toLocaleString("en-US") + " B";
+        el.promptBytes.style.color = bytes > MAX_PROMPT_BYTES ? "var(--err)" : "";
+      }
+
+      function stageToStepIndex(status, stage) {
+        const s = String(stage || "").toLowerCase();
+        if (status === "completed") return 5;
+        if (status === "starting_llm" || s.includes("starting_llm")) return 0;
+        if (s.includes("a4") || s.includes("export") || s.includes("compos") || s.includes("stopping_llm")) return 4;
+        if (s.includes("a3") || s.includes("material") || s.includes("micro")) return 3;
+        if (s.includes("a2") || s.includes("geom") || s.includes("primary") || s.includes("secondary")) return 2;
+        if (s.includes("a1") || s.includes("plan") || s.includes("blockout") || status === "running") return 1;
+        return -1;
+      }
+
+      function renderStepper(status, stage) {
+        const idx = stageToStepIndex(status, stage);
+        const items = el.stepper.querySelectorAll(".step-item");
+        items.forEach((node) => {
+          const stepIdx = Number(node.dataset.step);
+          node.classList.remove("active", "done", "failed");
+          if (idx < 0) return;
+          if (status === "completed") {
+            node.classList.add("done");
+          } else if (status === "failed") {
+            if (stepIdx < idx) node.classList.add("done");
+            else if (stepIdx === idx) node.classList.add("failed");
+          } else if (status === "cancelled") {
+            if (stepIdx < idx) node.classList.add("done");
+          } else {
+            if (stepIdx < idx) node.classList.add("done");
+            else if (stepIdx === idx) node.classList.add("active");
+          }
+        });
+      }
+
+      function statusPresentation(status, stage) {
+        if (!status) return { kind: "", text: "Idle" };
+        if (stage === "cancelling") return { kind: "warn", text: "Cancelling…" };
+        switch (status) {
+          case "starting_llm": return { kind: "active", text: "Starting LLM" };
+          case "running": return { kind: "active", text: stage && stage !== "running" ? stage : "Running" };
+          case "completed": return { kind: "ok", text: "Completed" };
+          case "failed": return { kind: "err", text: "Failed" };
+          case "cancelled": return { kind: "warn", text: "Cancelled" };
+          default: return { kind: "", text: status };
+        }
+      }
+
+      function setVerdictCard(card, value) {
+        card.classList.remove("ok", "err", "warn");
+        const valNode = card.querySelector(".verdict-val");
+        if (!value) {
+          valNode.textContent = "—";
+          return;
+        }
+        valNode.textContent = value;
+        const v = String(value).toLowerCase();
+        if (v === "ok" || v === "approved" || v === "pass" || v === "passed") {
+          card.classList.add("ok");
+        } else if (v === "failed" || v === "rejected" || v === "fail" || v === "error") {
+          card.classList.add("err");
+        } else if (v === "unverified" || v === "skipped" || v === "partial") {
+          card.classList.add("warn");
+        }
+      }
+
+      function clearLogs() {
+        state.logLines = [];
+        el.logOutput.textContent = "(no output yet)";
+        el.logCount.textContent = "0 lines";
+      }
+
+      function appendLogLine(line) {
+        if (!line) return;
+        const wasAtBottom =
+          el.logOutput.scrollHeight - el.logOutput.scrollTop - el.logOutput.clientHeight < 24;
+        state.logLines.push(line);
+        if (state.logLines.length > MAX_LOG_LINES) {
+          state.logLines.splice(0, state.logLines.length - MAX_LOG_LINES);
+        }
+        el.logOutput.textContent = state.logLines.join("\n");
+        el.logCount.textContent = state.logLines.length + (state.logLines.length === 1 ? " line" : " lines");
+        if (wasAtBottom) {
+          el.logOutput.scrollTop = el.logOutput.scrollHeight;
+        }
+      }
+
+      function selectTab(tabName) {
+        if (!el.panes[tabName]) return;
+        state.activeTab = tabName;
+        el.tabs.forEach((btn) => {
+          btn.setAttribute("aria-selected", String(btn.dataset.tab === tabName));
+        });
+        Object.entries(el.panes).forEach(([name, pane]) => {
+          pane.classList.toggle("hidden", name !== tabName);
+        });
+        const viewer = window.ShapeForgeViewer;
+        if (viewer) {
+          if (typeof viewer.setVisible === "function") {
+            viewer.setVisible(tabName === "viewer3d");
+          }
+          if (tabName === "viewer3d" && typeof viewer.resize === "function") {
+            viewer.resize();
+          }
+        }
+      }
+
+      function setLinkButton(anchor, url, download) {
+        if (!url) {
+          anchor.setAttribute("aria-disabled", "true");
+          anchor.setAttribute("href", "#");
+          return;
+        }
+        anchor.removeAttribute("aria-disabled");
+        anchor.setAttribute("href", download ? url + "?download=1" : url);
+      }
+
+      function showViewerMessage(title, detail, { renderUrl = null, reportUrl = null } = {}) {
+        el.viewer3dEmpty.replaceChildren();
+        const heading = document.createElement("h3");
+        heading.textContent = title;
+        const para = document.createElement("p");
+        para.textContent = detail;
+        el.viewer3dEmpty.append(heading, para);
+
+        if (renderUrl || reportUrl) {
+          const actions = document.createElement("div");
+          actions.className = "empty-actions";
+          if (renderUrl) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = "View Render PNG";
+            btn.addEventListener("click", () => selectTab("render"));
+            actions.append(btn);
+          }
+          if (reportUrl) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = "View Report";
+            btn.addEventListener("click", () => selectTab("report"));
+            actions.append(btn);
+          }
+          el.viewer3dEmpty.append(actions);
+        }
+        el.viewer3dEmpty.classList.remove("hidden");
+      }
+
+      function renderViewerState(job, glbUrl, renderUrl, reportUrl) {
+        const viewer = window.ShapeForgeViewer;
+        const viewerReady = Boolean(viewer && viewer.available && typeof viewer.load === "function");
+
+        if (viewerReady && glbUrl) {
+          if (state.loadedGlbUrl !== glbUrl) {
+            state.loadedGlbUrl = glbUrl;
+            el.viewer3dEmpty.classList.add("hidden");
+            viewer.load(glbUrl, {
+              onError: (errMsg) => {
+                state.loadedGlbUrl = null;
+                showViewerMessage(
+                  "Could not display 3D model",
+                  errMsg || "The .glb artifact failed to load in WebGL. You can still inspect the render or download the file.",
+                  { renderUrl, reportUrl }
+                );
+              },
+              onFallback: () => {
+                if (renderUrl) selectTab("render");
+                else if (reportUrl) selectTab("report");
+              },
+            });
+          }
+          return;
+        }
+
+        state.loadedGlbUrl = null;
+        if (viewer && typeof viewer.clear === "function") {
+          viewer.clear();
+        }
+
+        if (glbUrl && !viewerReady) {
+          const reason = (viewer && viewer.error) || "WebGL is unavailable in this browser.";
+          showViewerMessage(
+            "3D Viewer unavailable",
+            reason + " Switched to Render PNG fallback; Download .glb remains available.",
+            { renderUrl, reportUrl }
+          );
+        } else if (job && !TERMINAL_STATUSES.has(job.status)) {
+          showViewerMessage(
+            job.status === "starting_llm" ? "Starting local LLM…" : "Assembling 3D model…",
+            "The local model runs on demand for this job and terminates automatically when finished."
+          );
+        } else if (job && job.status === "completed" && !glbUrl) {
+          showViewerMessage(
+            "No .glb exported",
+            "This run completed without a .glb mesh (for example, --no-blender or export failed). Inspect the render or diagnostics report instead.",
+            { renderUrl, reportUrl }
+          );
+        } else if (job && job.status === "failed") {
+          showViewerMessage(
+            "No .glb produced",
+            job.error || "Assembly did not complete. Check verdicts or the offline report for diagnostics.",
+            { renderUrl, reportUrl }
+          );
+        } else if (job && job.status === "cancelled") {
+          showViewerMessage(
+            "Generation cancelled",
+            "Local LLM and Blender processes were stopped cleanly.",
+            { renderUrl, reportUrl }
+          );
+        } else {
+          showViewerMessage(
+            "Ready to build",
+            "Generated .glb models appear here. The local LLM starts on demand and shuts down automatically once finished."
+          );
+        }
+      }
+
+      function renderArtifacts(job, { autoFocusResult = false } = {}) {
+        const urls = (job && job.file_urls) || {};
+        const glbUrl = urls.glb || null;
+        const blendUrl = urls.blend || null;
+        const renderUrl = urls.render || null;
+        const reportUrl = urls.user_report || null;
+
+        setLinkButton(el.btnDlGlb, glbUrl, true);
+        setLinkButton(el.btnDlBlend, blendUrl, true);
+        setLinkButton(el.btnOpenReport, reportUrl, false);
+
+        renderViewerState(job, glbUrl, renderUrl, reportUrl);
+
+        if (renderUrl) {
+          if (state.loadedRenderUrl !== renderUrl) {
+            state.loadedRenderUrl = renderUrl;
+            el.renderImg.src = renderUrl;
+          }
+          el.renderWrap.classList.remove("hidden");
+          el.renderEmpty.classList.add("hidden");
+        } else {
+          state.loadedRenderUrl = null;
+          el.renderImg.removeAttribute("src");
+          el.renderWrap.classList.add("hidden");
+          el.renderEmpty.classList.remove("hidden");
+        }
+
+        if (reportUrl) {
+          if (state.loadedReportUrl !== reportUrl) {
+            state.loadedReportUrl = reportUrl;
+            el.reportIframe.src = reportUrl;
+          }
+          el.reportIframe.classList.remove("hidden");
+          el.reportEmpty.classList.add("hidden");
+        } else {
+          state.loadedReportUrl = null;
+          el.reportIframe.removeAttribute("src");
+          el.reportIframe.classList.add("hidden");
+          el.reportEmpty.classList.remove("hidden");
+        }
+
+        if (autoFocusResult) {
+          const has3DViewer = Boolean(window.ShapeForgeViewer && window.ShapeForgeViewer.available);
+          if (has3DViewer && glbUrl) {
+            selectTab("viewer3d");
+          } else if (renderUrl) {
+            selectTab("render");
+          } else if (reportUrl) {
+            selectTab("report");
+          }
+        }
+      }
+
+      function renderJob(job, { syncForm = false, autoFocusResult = false } = {}) {
+        state.currentJob = job;
+        if (!job) {
+          setPill(el.statusPill, "", "Idle");
+          renderStepper(null, null);
+          el.stageDetail.textContent = "Enter a prompt to run on-demand local LLM + headless Blender assembly.";
+          el.btnGenerate.disabled = false;
+          el.btnCancel.classList.add("hidden");
+          el.btnCancel.disabled = false;
+          stopTimer(0);
+          renderArtifacts(null);
+          return;
+        }
+
+        if (syncForm) {
+          el.prompt.value = job.prompt || "";
+          if (job.quality) el.quality.value = job.quality;
+          el.seed.value = job.seed !== null && job.seed !== undefined ? String(job.seed) : "";
+          updateByteCounter();
+        }
+
+        const isActive = !TERMINAL_STATUSES.has(job.status);
+        el.btnGenerate.disabled = isActive;
+        el.btnCancel.classList.toggle("hidden", !isActive);
+        el.btnCancel.disabled = !isActive || job.stage === "cancelling";
+
+        const pres = statusPresentation(job.status, job.stage);
+        setPill(el.statusPill, pres.kind, pres.text);
+        renderStepper(job.status, job.stage);
+
+        if (isActive) {
+          if (state.timerId === null) startTimer(job.started_at);
+        } else {
+          stopTimer(job.elapsed_seconds);
+        }
+
+        const progress = job.progress || {};
+        if (typeof progress.model_calls === "number") {
+          el.metricCalls.textContent = progress.model_calls + " calls";
+          el.metricCalls.classList.remove("hidden");
+        } else {
+          el.metricCalls.classList.add("hidden");
+        }
+        if (typeof progress.triangles_used === "number" && progress.triangles_used > 0) {
+          el.metricTris.textContent = progress.triangles_used.toLocaleString("en-US") + " tris";
+          el.metricTris.classList.remove("hidden");
+        } else {
+          el.metricTris.classList.add("hidden");
+        }
+
+        if (job.status === "starting_llm") {
+          el.stageDetail.textContent = "Starting local LLM server on demand (auto-stops after job)…";
+        } else if (job.stage === "cancelling") {
+          el.stageDetail.textContent = "Cancelling generation and stopping local LLM + Blender…";
+        } else if (progress.step || progress.message) {
+          el.stageDetail.textContent = [progress.stage || job.stage, progress.step, progress.message]
+            .filter(Boolean)
+            .join(" — ");
+        } else if (job.status === "completed") {
+          el.stageDetail.textContent = "Completed. On-demand LLM stopped cleanly.";
+        } else if (job.status === "cancelled") {
+          el.stageDetail.textContent = "Cancelled. On-demand LLM and Blender stopped cleanly.";
+        } else if (job.status === "failed") {
+          el.stageDetail.textContent = "Failed. On-demand LLM stopped cleanly.";
+        } else {
+          el.stageDetail.textContent = "Running assembly-compose…";
+        }
+
+        // Metadata & publication status
+        el.metaJobId.textContent = job.job_id;
+        if (job.model) {
+          el.metaModel.textContent = "model: " + job.model;
+          el.metaModel.classList.remove("hidden");
+        } else {
+          el.metaModel.classList.add("hidden");
+        }
+
+        const pub = job.publication_status;
+        if (pub === "accepted") {
+          setPill(el.pubPill, "ok", "accepted");
+        } else if (pub === "diagnostic") {
+          setPill(el.pubPill, "warn", "diagnostic");
+        } else if (pub) {
+          setPill(el.pubPill, "", pub);
+        } else {
+          setPill(el.pubPill, "", "—");
+        }
+
+        const verdicts = job.verdicts || {};
+        setVerdictCard(el.vBuilt, verdicts.built || null);
+        setVerdictCard(el.vExported, verdicts.exported || null);
+        setVerdictCard(el.vReq, verdicts.requirements_verified || null);
+        setVerdictCard(el.vVisual, verdicts.visually_evaluated || null);
+
+        if (job.error) {
+          el.jobError.textContent = job.error;
+          el.jobError.classList.remove("hidden");
+        } else {
+          el.jobError.classList.add("hidden");
+          el.jobError.textContent = "";
+        }
+
+        el.jobWarnings.replaceChildren();
+        if (Array.isArray(job.warnings) && job.warnings.length > 0) {
+          job.warnings.forEach((warnText) => {
+            const li = document.createElement("li");
+            li.textContent = warnText;
+            el.jobWarnings.append(li);
+          });
+          el.jobWarnings.classList.remove("hidden");
+        } else {
+          el.jobWarnings.classList.add("hidden");
+        }
+
+        renderArtifacts(job, { autoFocusResult });
+      }
+
+      function disconnectSSE() {
+        if (state.reconnectTimer !== null) {
+          window.clearTimeout(state.reconnectTimer);
+          state.reconnectTimer = null;
+        }
+        if (state.eventSource !== null) {
+          state.eventSource.close();
+          state.eventSource = null;
+        }
+      }
+
+      async function fetchJson(url, options) {
+        const resp = await fetch(url, options);
+        let body = null;
+        try {
+          body = await resp.json();
+        } catch (_err) {
+          body = null;
+        }
+        return { ok: resp.ok, status: resp.status, body };
+      }
+
+      async function refreshHealth() {
+        try {
+          const { ok, body } = await fetchJson("/api/health");
+          if (!ok || !body) {
+            setPill(el.healthMode, "err", "Server offline");
+            return;
+          }
+          const modeLabel = body.mode === "local_llm" ? "On-demand local LLM" : "External LLM";
+          setPill(el.healthMode, body.active_job_id ? "active" : "ok", modeLabel);
+          setPill(
+            el.healthLlm,
+            body.llm_available ? "ok" : "warn",
+            body.llm_available ? "LLM ready" : "LLM not found"
+          );
+          setPill(
+            el.healthBlender,
+            body.blender_available ? "ok" : "warn",
+            body.blender_available ? "Blender ready" : "Blender missing"
+          );
+        } catch (_err) {
+          setPill(el.healthMode, "err", "Disconnected");
+        }
+      }
+
+      async function refreshJob(jobId, { autoFocusResult = false } = {}) {
+        const { ok, body } = await fetchJson("/api/jobs/" + encodeURIComponent(jobId));
+        if (!ok || !body) return null;
+        renderJob(body, { autoFocusResult });
+        return body;
+      }
+
+      function parseSseText(text) {
+        const frames = [];
+        let cur = {};
+        for (const rawLine of text.split(/\r?\n/)) {
+          if (!rawLine) {
+            if (cur.event || cur.data !== undefined) {
+              frames.push(cur);
+              cur = {};
+            }
+            continue;
+          }
+          if (rawLine.startsWith(":")) continue;
+          if (rawLine.startsWith("id: ")) cur.id = Number(rawLine.slice(4));
+          else if (rawLine.startsWith("event: ")) cur.event = rawLine.slice(7);
+          else if (rawLine.startsWith("data: ")) {
+            try { cur.data = JSON.parse(rawLine.slice(6)); } catch (_e) { cur.data = {}; }
+          }
+        }
+        if (cur.event || cur.data !== undefined) frames.push(cur);
+        return frames;
+      }
+
+      async function replayTerminalEvents(jobId) {
+        try {
+          const resp = await fetch("/api/jobs/" + encodeURIComponent(jobId) + "/events");
+          if (!resp.ok) return;
+          const frames = parseSseText(await resp.text());
+          clearLogs();
+          for (const frame of frames) {
+            if (frame.event === "log" && frame.data && frame.data.line) {
+              appendLogLine(frame.data.line);
+            } else if (frame.event === "progress" && frame.data && frame.data.message) {
+              appendLogLine("[" + (frame.data.stage || "progress") + "] " + frame.data.message);
+            }
+          }
+        } catch (_err) {
+          // Ignore replay failure on old terminal job.
+        }
+      }
+
+      function connectSSE(jobId, afterSeq = 0) {
+        disconnectSSE();
+        state.lastSeq = afterSeq;
+        const query = afterSeq > 0 ? "?after_seq=" + encodeURIComponent(String(afterSeq)) : "";
+        const source = new EventSource("/api/jobs/" + encodeURIComponent(jobId) + "/events" + query);
+        state.eventSource = source;
+
+        const bumpSeq = (ev) => {
+          const seq = Number(ev.lastEventId);
+          if (Number.isFinite(seq) && seq > state.lastSeq) state.lastSeq = seq;
+        };
+
+        source.addEventListener("state", (ev) => {
+          bumpSeq(ev);
+          if (!state.currentJob || state.currentJob.job_id !== jobId) return;
+          try {
+            const data = JSON.parse(ev.data);
+            if (data.status) state.currentJob.status = data.status;
+            if (data.stage) state.currentJob.stage = data.stage;
+            if (data.model) state.currentJob.model = data.model;
+            renderJob(state.currentJob);
+          } catch (_err) {
+            // Ignore malformed payload.
+          }
+        });
+
+        source.addEventListener("progress", (ev) => {
+          bumpSeq(ev);
+          if (!state.currentJob || state.currentJob.job_id !== jobId) return;
+          try {
+            const data = JSON.parse(ev.data);
+            state.currentJob.progress = Object.assign({}, state.currentJob.progress || {}, data);
+            if (data.stage) state.currentJob.stage = data.stage;
+            else if (data.current_pass) state.currentJob.stage = data.current_pass;
+            if (data.message) {
+              appendLogLine("[" + (data.stage || state.currentJob.stage) + "] " + data.message);
+            }
+            renderJob(state.currentJob);
+          } catch (_err) {
+            // Ignore malformed payload.
+          }
+        });
+
+        source.addEventListener("log", (ev) => {
+          bumpSeq(ev);
+          try {
+            const data = JSON.parse(ev.data);
+            if (data.line) appendLogLine(data.line);
+          } catch (_err) {
+            // Ignore malformed payload.
+          }
+        });
+
+        const handleTerminal = async (ev) => {
+          bumpSeq(ev);
+          disconnectSSE();
+          await refreshJob(jobId, { autoFocusResult: true });
+          await refreshHealth();
+        };
+
+        source.addEventListener("done", handleTerminal);
+        source.addEventListener("error", async (ev) => {
+          // Server-sent `event: error` carries JSON data; transport errors have no data.
+          if (ev && typeof ev.data === "string" && ev.data.length > 0) {
+            await handleTerminal(ev);
+            return;
+          }
+          disconnectSSE();
+          state.reconnectTimer = window.setTimeout(async () => {
+            const latest = await refreshJob(jobId, { autoFocusResult: true });
+            await refreshHealth();
+            if (latest && !TERMINAL_STATUSES.has(latest.status)) {
+              connectSSE(jobId, state.lastSeq);
+            }
+          }, 1000);
+        });
+        source.addEventListener("cancelled", handleTerminal);
+      }
+
+      async function handleSubmit(ev) {
+        ev.preventDefault();
+        showFormError("");
+        const prompt = el.prompt.value.trim();
+        if (!prompt) {
+          showFormError("Please enter a prompt describing the 3D object.");
+          el.prompt.focus();
+          return;
+        }
+        if (encoder.encode(prompt).length > MAX_PROMPT_BYTES) {
+          showFormError("Prompt exceeds the 16 KiB size limit.");
+          return;
+        }
+
+        const payload = {
+          prompt,
+          quality: el.quality.value,
+        };
+        const rawSeed = el.seed.value.trim();
+        if (rawSeed !== "") {
+          const parsedSeed = Number(rawSeed);
+          if (!Number.isInteger(parsedSeed) || parsedSeed < 0 || parsedSeed > 2147483647) {
+            showFormError("Seed must be an integer between 0 and 2147483647.");
+            return;
+          }
+          payload.seed = parsedSeed;
+        }
+
+        el.btnGenerate.disabled = true;
+        try {
+          const { ok, status, body } = await fetchJson("/api/jobs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!ok) {
+            if (status === 409 && body && body.active_job_id) {
+              showFormError("Another job is already running (" + body.active_job_id + ").");
+              await refreshJob(body.active_job_id);
+              connectSSE(body.active_job_id, 0);
+            } else {
+              const detail = body && body.detail
+                ? (typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail))
+                : "Request failed (HTTP " + status + ")";
+              showFormError(detail);
+              el.btnGenerate.disabled = false;
+            }
+            return;
+          }
+
+          clearLogs();
+          renderJob(body);
+          selectTab("viewer3d");
+          await refreshHealth();
+          if (TERMINAL_STATUSES.has(body.status)) {
+            await refreshJob(body.job_id, { autoFocusResult: true });
+          } else {
+            connectSSE(body.job_id, 0);
+          }
+        } catch (err) {
+          showFormError("Could not reach local ShapeForge UI server: " + String(err));
+          el.btnGenerate.disabled = false;
+        }
+      }
+
+      async function handleCancel() {
+        if (!state.currentJob || TERMINAL_STATUSES.has(state.currentJob.status)) return;
+        el.btnCancel.disabled = true;
+        showFormError("");
+        try {
+          const { ok, body } = await fetchJson(
+            "/api/jobs/" + encodeURIComponent(state.currentJob.job_id) + "/cancel",
+            { method: "POST" }
+          );
+          if (ok && body) {
+            renderJob(body);
+          }
+        } catch (err) {
+          showFormError("Cancel request failed: " + String(err));
+          el.btnCancel.disabled = false;
+        }
+      }
+
+      function waitForViewerBootstrap(timeoutMs = 1500) {
+        if (window.ShapeForgeViewer) return Promise.resolve();
+        return new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            window.removeEventListener("shapeforge:viewer-ready", finish);
+            window.removeEventListener("shapeforge:viewer-unavailable", finish);
+            window.clearTimeout(timer);
+            resolve();
+          };
+          const timer = window.setTimeout(finish, timeoutMs);
+          window.addEventListener("shapeforge:viewer-ready", finish, { once: true });
+          window.addEventListener("shapeforge:viewer-unavailable", finish, { once: true });
+        });
+      }
+
+      async function init() {
+        updateByteCounter();
+        el.prompt.addEventListener("input", updateByteCounter);
+        el.prompt.addEventListener("keydown", (ev) => {
+          if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+            if (!el.btnGenerate.disabled) {
+              el.form.requestSubmit();
+            }
+          }
+        });
+        el.form.addEventListener("submit", handleSubmit);
+        el.btnCancel.addEventListener("click", handleCancel);
+        el.tabs.forEach((btn) => {
+          btn.addEventListener("click", () => selectTab(btn.dataset.tab));
+        });
+        window.addEventListener("shapeforge:viewer-ready", () => {
+          if (state.currentJob) {
+            const isTerminal = TERMINAL_STATUSES.has(state.currentJob.status);
+            renderArtifacts(state.currentJob, {
+              autoFocusResult: isTerminal && state.activeTab === "viewer3d",
+            });
+          }
+        });
+
+        await Promise.all([refreshHealth(), waitForViewerBootstrap()]);
+        try {
+          const { ok, body } = await fetchJson("/api/jobs");
+          if (!ok || !body || !Array.isArray(body.jobs) || body.jobs.length === 0) {
+            renderJob(null);
+            return;
+          }
+          const active = body.active_job_id
+            ? body.jobs.find((j) => j.job_id === body.active_job_id)
+            : null;
+          const target = active || body.jobs[0];
+          const isTerminal = TERMINAL_STATUSES.has(target.status);
+          renderJob(target, { syncForm: true, autoFocusResult: isTerminal });
+          if (isTerminal) {
+            await replayTerminalEvents(target.job_id);
+          } else {
+            clearLogs();
+            connectSSE(target.job_id, 0);
+          }
+        } catch (_err) {
+          renderJob(null);
+        }
+      }
+
+      window.addEventListener("beforeunload", disconnectSSE);
+      init();
+    })();
+  </script>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { GLTFLoader } from "/static/vendor/three/loaders/GLTFLoader.js";
+    import { OrbitControls } from "/static/vendor/three/controls/OrbitControls.js";
+    import { RoomEnvironment } from "/static/vendor/three/environments/RoomEnvironment.js";
+
+    const host = document.getElementById("viewer3d-host");
+    const canvasWrap = document.getElementById("viewer3d-canvas-wrap");
+    const hud = document.getElementById("viewer3d-hud");
+    const dimsNode = document.getElementById("viewer3d-dims");
+    const trisNode = document.getElementById("viewer3d-tris");
+    const controlsBar = document.getElementById("viewer3d-controls");
+    const hintNode = document.getElementById("viewer3d-hint");
+    const loadingNode = document.getElementById("viewer3d-loading");
+    const loadingText = document.getElementById("viewer3d-loading-text");
+    const btnReset = document.getElementById("btn-viewer-reset");
+    const btnGrid = document.getElementById("btn-viewer-grid");
+    const btnWireframe = document.getElementById("btn-viewer-wireframe");
+
+    const gltfLoader = new GLTFLoader();
+    const origWireframes = new WeakMap();
+
+    let renderer = null;
+    let scene = null;
+    let camera = null;
+    let controls = null;
+    let envRenderTarget = null;
+    let keyLight = null;
+    let fillLight = null;
+    let hemiLight = null;
+    let groundPlane = null;
+    let gridHelper = null;
+    let resizeObserver = null;
+
+    let currentRoot = null;
+    let currentUrl = null;
+    let currentStats = null;
+    let currentBounds = null;
+    let activeLoadToken = 0;
+    let activeFetchController = null;
+    let rafId = null;
+    let visible = true;
+    let disposed = false;
+    let gridVisible = true;
+    let wireframeEnabled = false;
+    let needsInitialFrame = false;
+
+    const defaultCamPos = new THREE.Vector3(2.2, 1.4, 2.5);
+    const defaultTarget = new THREE.Vector3(0, 0.4, 0);
+
+    function formatMeters(val) {
+      if (!Number.isFinite(val)) return "0.00";
+      return val > 0 && val < 0.1 ? val.toFixed(3) : val.toFixed(2);
+    }
+
+    function setOverlaysVisible(show) {
+      canvasWrap.classList.toggle("hidden", !show);
+      hud.classList.toggle("hidden", !show);
+      controlsBar.classList.toggle("hidden", !show);
+      hintNode.classList.toggle("hidden", !show);
+    }
+
+    function setLoading(show, text = "Loading 3D model…") {
+      loadingText.textContent = text;
+      loadingNode.classList.toggle("hidden", !show);
+    }
+
+    function disposeMaterial(mat) {
+      if (!mat) return;
+      for (const value of Object.values(mat)) {
+        if (value && value.isTexture && typeof value.dispose === "function") {
+          value.dispose();
+        }
+      }
+      if (typeof mat.dispose === "function") {
+        mat.dispose();
+      }
+    }
+
+    function disposeObject3D(root) {
+      if (!root) return;
+      const geometries = new Set();
+      const materials = new Set();
+      const textures = new Set();
+
+      root.traverse((obj) => {
+        if (obj.geometry && typeof obj.geometry.dispose === "function") {
+          geometries.add(obj.geometry);
+        }
+        if (obj.material) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            materials.add(mat);
+            for (const value of Object.values(mat)) {
+              if (
+                value &&
+                value.isTexture &&
+                value !== (scene && scene.environment) &&
+                typeof value.dispose === "function"
+              ) {
+                textures.add(value);
+              }
+            }
+          }
+        }
+      });
+
+      for (const tex of textures) tex.dispose();
+      for (const mat of materials) {
+        if (typeof mat.dispose === "function") mat.dispose();
+      }
+      for (const geo of geometries) geo.dispose();
+
+      if (root.parent) {
+        root.parent.remove(root);
+      }
+    }
+
+    function countGeometryStats(root) {
+      let triangles = 0;
+      let meshes = 0;
+      root.traverse((obj) => {
+        if (!obj.isMesh || !obj.geometry) return;
+        const geo = obj.geometry;
+        const pos = geo.attributes && geo.attributes.position;
+        if (!pos) return;
+        meshes += 1;
+        if (geo.index) {
+          triangles += Math.floor(geo.index.count / 3);
+        } else {
+          triangles += Math.floor(pos.count / 3);
+        }
+      });
+      return { triangles, meshes };
+    }
+
+    function applyWireframeToRoot(root, enabled) {
+      if (!root) return;
+      root.traverse((obj) => {
+        if (!obj.isMesh || !obj.material) return;
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const mat of mats) {
+          if (!mat || typeof mat.wireframe !== "boolean") continue;
+          if (!origWireframes.has(mat)) {
+            origWireframes.set(mat, Boolean(mat.wireframe));
+          }
+          mat.wireframe = enabled ? true : Boolean(origWireframes.get(mat));
+          mat.needsUpdate = true;
+        }
+      });
+    }
+
+    function buildMetricGrid(footprintMeters) {
+      if (gridHelper) {
+        if (gridHelper.geometry) gridHelper.geometry.dispose();
+        if (gridHelper.material) {
+          const mats = Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material];
+          mats.forEach(disposeMaterial);
+        }
+        scene.remove(gridHelper);
+        gridHelper = null;
+      }
+
+      const rawSize = Math.max(2.0, footprintMeters * 2.8);
+      let step = 0.25;
+      if (rawSize > 16) step = 2.0;
+      else if (rawSize > 6) step = 1.0;
+      else if (rawSize > 2.5) step = 0.5;
+
+      let divisions = Math.max(8, Math.min(40, Math.ceil(rawSize / step)));
+      if (divisions % 2 !== 0) divisions += 1;
+      const extent = divisions * step;
+
+      gridHelper = new THREE.GridHelper(extent, divisions, 0x4b5f7a, 0x263244);
+      gridHelper.position.y = -0.0008;
+      const gridMats = Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material];
+      for (const m of gridMats) {
+        m.transparent = true;
+        m.opacity = 0.58;
+        m.depthWrite = false;
+      }
+      gridHelper.visible = gridVisible;
+      scene.add(gridHelper);
+
+      if (groundPlane) {
+        groundPlane.scale.set(extent * 2.2, extent * 2.2, 1);
+      }
+    }
+
+    function computeCameraPose() {
+      if (!currentBounds || !camera || !controls) return;
+      const { radius, center } = currentBounds;
+      const vFov = THREE.MathUtils.degToRad(camera.fov);
+      const aspect = Math.max(camera.aspect || 1.6, 0.2);
+      const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
+      const distV = radius / Math.sin(vFov / 2);
+      const distH = radius / Math.sin(hFov / 2);
+      const dist = Math.max(distV, distH) * 1.18;
+
+      const studioDir = new THREE.Vector3(0.62, 0.36, 0.69).normalize();
+      defaultTarget.copy(center);
+      defaultCamPos.copy(center).addScaledVector(studioDir, dist);
+
+      camera.near = Math.max(0.002, dist / 250);
+      camera.far = Math.max(100, dist * 40);
+      camera.updateProjectionMatrix();
+
+      controls.minDistance = Math.max(0.02, radius * 0.35);
+      controls.maxDistance = Math.max(10, radius * 14);
+    }
+
+    function renderOnce() {
+      if (!renderer || !scene || !camera || disposed) return;
+      renderer.render(scene, camera);
+    }
+
+    function resetView() {
+      if (!camera || !controls) return;
+      const wasDamping = controls.enableDamping;
+      controls.enableDamping = false;
+      controls.update();
+      camera.position.copy(defaultCamPos);
+      controls.target.copy(defaultTarget);
+      controls.update();
+      controls.enableDamping = wasDamping;
+      renderOnce();
+    }
+
+    function stopLoop() {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    }
+
+    function tick() {
+      rafId = null;
+      if (disposed || !visible || document.hidden || !currentRoot || !renderer) return;
+      controls.update();
+      renderer.render(scene, camera);
+      rafId = window.requestAnimationFrame(tick);
+    }
+
+    function startLoop() {
+      if (disposed || !visible || document.hidden || !currentRoot || !renderer) return;
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    }
+
+    function resize() {
+      if (!renderer || !camera || disposed) return;
+      const rect = host.getBoundingClientRect();
+      const width = Math.floor(rect.width);
+      const height = Math.floor(rect.height);
+      if (width < 2 || height < 2) return;
+
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(width, height, false);
+      camera.aspect = width / height;
+      camera.updateProjectionMatrix();
+
+      if (needsInitialFrame && currentBounds) {
+        needsInitialFrame = false;
+        computeCameraPose();
+        resetView();
+      } else {
+        renderOnce();
+      }
+    }
+
+    function clearModel() {
+      activeLoadToken += 1;
+      if (activeFetchController) {
+        activeFetchController.abort();
+        activeFetchController = null;
+      }
+      stopLoop();
+      setLoading(false);
+      if (currentRoot) {
+        disposeObject3D(currentRoot);
+        currentRoot = null;
+      }
+      currentUrl = null;
+      currentStats = null;
+      currentBounds = null;
+      needsInitialFrame = false;
+      setOverlaysVisible(false);
+      if (renderer) {
+        renderer.renderLists.dispose();
+        renderOnce();
+      }
+    }
+
+    function initRenderer() {
+      try {
+        const canvas = document.createElement("canvas");
+        const ctxAttrs = {
+          antialias: true,
+          alpha: true,
+          depth: true,
+          stencil: false,
+          powerPreference: "high-performance",
+        };
+        const gl = canvas.getContext("webgl2", ctxAttrs) || canvas.getContext("webgl", ctxAttrs);
+        if (!gl) {
+          return { ok: false, error: "WebGL context could not be created in this browser." };
+        }
+
+        renderer = new THREE.WebGLRenderer({
+          canvas,
+          context: gl,
+          antialias: true,
+          alpha: true,
+          powerPreference: "high-performance",
+        });
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.05;
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        canvasWrap.replaceChildren(renderer.domElement);
+
+        scene = new THREE.Scene();
+
+        // Studio IBL environment for realistic metallic & rough PBR materials.
+        const pmrem = new THREE.PMREMGenerator(renderer);
+        const roomEnv = new RoomEnvironment();
+        envRenderTarget = pmrem.fromScene(roomEnv, 0.04);
+        scene.environment = envRenderTarget.texture;
+        scene.environmentIntensity = 0.85;
+        roomEnv.dispose();
+        pmrem.dispose();
+
+        hemiLight = new THREE.HemisphereLight(0xf2f6ff, 0x1e2532, 0.35);
+        scene.add(hemiLight);
+
+        keyLight = new THREE.DirectionalLight(0xfff9f2, 1.35);
+        keyLight.position.set(3.5, 5.5, 4.0);
+        keyLight.castShadow = true;
+        keyLight.shadow.mapSize.set(1024, 1024);
+        keyLight.shadow.bias = -0.0004;
+        keyLight.shadow.normalBias = 0.02;
+        scene.add(keyLight);
+
+        fillLight = new THREE.DirectionalLight(0xd9e8ff, 0.45);
+        fillLight.position.set(-3.2, 2.5, -3.5);
+        scene.add(fillLight);
+
+        groundPlane = new THREE.Mesh(
+          new THREE.PlaneGeometry(1, 1),
+          new THREE.ShadowMaterial({ opacity: 0.24, depthWrite: false, side: THREE.FrontSide })
+        );
+        groundPlane.rotation.x = -Math.PI / 2;
+        groundPlane.position.y = -0.0003;
+        groundPlane.receiveShadow = true;
+        scene.add(groundPlane);
+
+        buildMetricGrid(1.0);
+
+        camera = new THREE.PerspectiveCamera(38, 16 / 10, 0.01, 200);
+        camera.position.copy(defaultCamPos);
+
+        controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.08;
+        controls.screenSpacePanning = true;
+        controls.maxPolarAngle = Math.PI * 0.92;
+        controls.target.copy(defaultTarget);
+        controls.update();
+
+        renderer.domElement.addEventListener("webglcontextlost", (ev) => {
+          ev.preventDefault();
+          stopLoop();
+        });
+        renderer.domElement.addEventListener("webglcontextrestored", () => {
+          resize();
+          startLoop();
+        });
+
+        resizeObserver = new ResizeObserver(() => resize());
+        resizeObserver.observe(host);
+
+        btnReset.addEventListener("click", () => resetView());
+        btnGrid.addEventListener("click", () => {
+          gridVisible = !gridVisible;
+          btnGrid.setAttribute("aria-pressed", String(gridVisible));
+          if (gridHelper) gridHelper.visible = gridVisible;
+          renderOnce();
+        });
+        btnWireframe.addEventListener("click", () => {
+          wireframeEnabled = !wireframeEnabled;
+          btnWireframe.setAttribute("aria-pressed", String(wireframeEnabled));
+          applyWireframeToRoot(currentRoot, wireframeEnabled);
+          renderOnce();
+        });
+
+        window.addEventListener("keydown", (ev) => {
+          if (ev.key !== "r" && ev.key !== "R") return;
+          if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+          const tag = document.activeElement && document.activeElement.tagName;
+          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+          if (visible && currentRoot) resetView();
+        });
+
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) stopLoop();
+          else startLoop();
+        });
+
+        window.addEventListener("pagehide", () => disposeAll());
+        window.addEventListener("beforeunload", () => disposeAll());
+
+        return { ok: true, error: null };
+      } catch (err) {
+        return { ok: false, error: err && err.message ? err.message : String(err) };
+      }
+    }
+
+    function disposeAll() {
+      if (disposed) return;
+      disposed = true;
+      stopLoop();
+      if (activeFetchController) {
+        activeFetchController.abort();
+        activeFetchController = null;
+      }
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+      if (currentRoot) {
+        disposeObject3D(currentRoot);
+        currentRoot = null;
+      }
+      if (gridHelper) {
+        if (gridHelper.geometry) gridHelper.geometry.dispose();
+        if (gridHelper.material) {
+          const mats = Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material];
+          mats.forEach(disposeMaterial);
+        }
+        gridHelper = null;
+      }
+      if (groundPlane) {
+        if (groundPlane.geometry) groundPlane.geometry.dispose();
+        if (groundPlane.material) disposeMaterial(groundPlane.material);
+        groundPlane = null;
+      }
+      if (envRenderTarget) {
+        envRenderTarget.dispose();
+        envRenderTarget = null;
+      }
+      if (controls) {
+        controls.dispose();
+        controls = null;
+      }
+      if (renderer) {
+        renderer.dispose();
+        renderer = null;
+      }
+    }
+
+    async function loadGlb(url, { onLoaded, onError, onFallback } = {}) {
+      if (disposed || !renderer) {
+        const msg = "3D WebGL renderer is unavailable.";
+        if (typeof onError === "function") onError(msg);
+        if (typeof onFallback === "function") onFallback(msg);
+        return;
+      }
+
+      const token = ++activeLoadToken;
+      if (activeFetchController) {
+        activeFetchController.abort();
+      }
+      const controller = new AbortController();
+      activeFetchController = controller;
+
+      setLoading(true, "Loading 3D model…");
+
+      try {
+        const resp = await fetch(url, { cache: "no-cache", signal: controller.signal });
+        if (!resp.ok) {
+          throw new Error("Server returned HTTP " + resp.status + " for .glb artifact.");
+        }
+        const buffer = await resp.arrayBuffer();
+        if (token !== activeLoadToken || disposed) return;
+
+        const basePath = url.slice(0, url.lastIndexOf("/") + 1);
+        const gltf = await new Promise((resolve, reject) => {
+          gltfLoader.parse(buffer, basePath, resolve, reject);
+        });
+
+        if (token !== activeLoadToken || disposed) {
+          disposeObject3D(gltf.scene);
+          return;
+        }
+
+        const root = new THREE.Group();
+        root.name = "shapeforge_model";
+        root.add(gltf.scene);
+        root.updateMatrixWorld(true);
+
+        const rawBox = new THREE.Box3().setFromObject(root);
+        const rawSize = rawBox.getSize(new THREE.Vector3());
+        if (rawBox.isEmpty() || rawSize.lengthSq() === 0) {
+          disposeObject3D(root);
+          throw new Error("The exported .glb contains no renderable geometry.");
+        }
+
+        const rawCenter = rawBox.getCenter(new THREE.Vector3());
+        // Center horizontally on X/Z and rest bottom cleanly on floor plane Y = 0.
+        gltf.scene.position.x -= rawCenter.x;
+        gltf.scene.position.z -= rawCenter.z;
+        gltf.scene.position.y -= rawBox.min.y;
+        root.updateMatrixWorld(true);
+
+        root.traverse((obj) => {
+          if (obj.isMesh) {
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+          }
+        });
+        applyWireframeToRoot(root, wireframeEnabled);
+
+        // Dispose previous model's GPU buffers/materials/textures before attaching the new one.
+        if (currentRoot) {
+          disposeObject3D(currentRoot);
+          currentRoot = null;
+          renderer.renderLists.dispose();
+        }
+
+        currentRoot = root;
+        currentUrl = url;
+        scene.add(currentRoot);
+
+        const fittedBox = new THREE.Box3().setFromObject(currentRoot);
+        const size = fittedBox.getSize(new THREE.Vector3());
+        const sphere = fittedBox.getBoundingSphere(new THREE.Sphere());
+        const radius = Math.max(sphere.radius, 0.05);
+
+        currentBounds = {
+          size,
+          center: new THREE.Vector3(0, size.y * 0.5, 0),
+          radius,
+        };
+
+        // Fit directional key/fill lighting and shadow frustum to model scale.
+        keyLight.position.set(radius * 2.4, radius * 3.6, radius * 2.6);
+        const shadowExtent = radius * 1.85;
+        keyLight.shadow.camera.left = -shadowExtent;
+        keyLight.shadow.camera.right = shadowExtent;
+        keyLight.shadow.camera.top = shadowExtent;
+        keyLight.shadow.camera.bottom = -shadowExtent;
+        keyLight.shadow.camera.near = Math.max(0.05, radius * 0.2);
+        keyLight.shadow.camera.far = Math.max(10, radius * 12);
+        keyLight.shadow.camera.updateProjectionMatrix();
+        fillLight.position.set(-radius * 2.2, radius * 1.8, -radius * 2.4);
+
+        buildMetricGrid(Math.max(size.x, size.z, 0.5));
+
+        const geoStats = countGeometryStats(currentRoot);
+        currentStats = {
+          width: Number(size.x.toFixed(4)),
+          depth: Number(size.z.toFixed(4)),
+          height: Number(size.y.toFixed(4)),
+          triangles: geoStats.triangles,
+          meshes: geoStats.meshes,
+          url,
+        };
+
+        dimsNode.textContent =
+          formatMeters(size.x) + " \u00d7 " + formatMeters(size.z) + " \u00d7 " + formatMeters(size.y) + " m";
+        trisNode.textContent = geoStats.triangles.toLocaleString("en-US") + " tris";
+
+        setLoading(false);
+        setOverlaysVisible(true);
+
+        const rect = host.getBoundingClientRect();
+        if (rect.width >= 2 && rect.height >= 2) {
+          needsInitialFrame = false;
+          resize();
+          computeCameraPose();
+          resetView();
+        } else {
+          needsInitialFrame = true;
+          computeCameraPose();
+          resetView();
+        }
+
+        startLoop();
+        if (typeof onLoaded === "function") onLoaded(currentStats);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (token !== activeLoadToken || disposed) return;
+
+        clearModel();
+        const msg = err && err.message ? err.message : "Failed to parse .glb artifact.";
+        if (typeof onError === "function") onError(msg);
+        if (typeof onFallback === "function") onFallback(msg);
+      } finally {
+        if (activeFetchController === controller) {
+          activeFetchController = null;
+        }
+      }
+    }
+
+    const boot = initRenderer();
+    if (boot.ok) {
+      window.ShapeForgeViewer = {
+        available: true,
+        error: null,
+        load: loadGlb,
+        clear: clearModel,
+        resetView,
+        resize,
+        setVisible(isVisible) {
+          visible = Boolean(isVisible);
+          if (visible) {
+            resize();
+            startLoop();
+          } else {
+            stopLoop();
+          }
+        },
+        getState() {
+          return {
+            available: true,
+            loadedUrl: currentUrl,
+            stats: currentStats,
+            gridVisible,
+            wireframeEnabled,
+            cameraPosition: camera ? camera.position.toArray() : null,
+            target: controls ? controls.target.toArray() : null,
+            memory: renderer
+              ? {
+                  geometries: renderer.info.memory.geometries,
+                  textures: renderer.info.memory.textures,
+                }
+              : null,
+          };
+        },
+      };
+      window.dispatchEvent(new CustomEvent("shapeforge:viewer-ready"));
+    } else {
+      window.ShapeForgeViewer = {
+        available: false,
+        error: boot.error,
+        load(_url, opts = {}) {
+          if (typeof opts.onError === "function") opts.onError(boot.error);
+          if (typeof opts.onFallback === "function") opts.onFallback(boot.error);
+        },
+        clear() {},
+        resetView() {},
+        resize() {},
+        setVisible() {},
+        getState() {
+          return { available: false, error: boot.error, loadedUrl: null, stats: null };
+        },
+      };
+      window.dispatchEvent(new CustomEvent("shapeforge:viewer-unavailable", { detail: boot.error }));
+    }
+  </script>
 </body>
 </html>
