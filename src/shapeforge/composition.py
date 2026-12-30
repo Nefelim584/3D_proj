@@ -17,11 +17,13 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations, islice, product
 from typing import Any
 
 from .assembly import AnchorSpec, AssemblyPlan, JointSpec, PartSpec
 from .assembly_budget import check_triangle_budget
 from .assembly_collision import Mat3, MeshCollisionError, MeshInterpenetration, MeshPose, Vec3, mesh_bounds_and_overlaps
+from .instance_geometry import triangle_count
 
 _MAX_MISMATCH_M = 1e-6
 _ENVELOPE_TOL_M = 0.005
@@ -154,12 +156,79 @@ def draft_poses(plan: AssemblyPlan) -> dict[str, MeshPose]:
     return _solve_poses(plan, _select_joints(plan), {})
 
 
+def posed_bounds(
+    plan: AssemblyPlan,
+    rolls: Mapping[str, float] | None = None,
+) -> tuple[float, float, float]:
+    """Tight axis-aligned extents of ``plan`` at ``rolls`` (zero-roll when omitted)."""
+    selected = _select_joints(plan)
+    decision = {
+        child: JointPlacement(child, float(angle))
+        for child, angle in (rolls or {}).items()
+        if child in selected
+    }
+    poses = _solve_poses(plan, selected, decision)
+    parts = {part.id: part.size_m for part in plan.parts}
+    low = [math.inf, math.inf, math.inf]
+    high = [-math.inf, -math.inf, -math.inf]
+    for pose in poses.values():
+        size = parts[pose.part]
+        for axis in range(3):
+            half = 0.5 * sum(abs(pose.matrix[axis][col]) * size[col] for col in range(3))
+            low[axis] = min(low[axis], pose.center[axis] - half)
+            high[axis] = max(high[axis], pose.center[axis] + half)
+    return (
+        round(high[0] - low[0], 6),
+        round(high[1] - low[1], 6),
+        round(high[2] - low[2], 6),
+    )
+
+
+def suggest_joint_rolls(
+    plan: AssemblyPlan, choices: Mapping[str, tuple[int, int]],
+) -> dict[str, int] | None:
+    """Find a box-clear starting pose for the model, not a collision verdict.
+
+    Only vary joints with two axis-compatible orientations. Other rolls stay at
+    zero for this estimate. A box overlap never rules out a real mesh placement.
+    """
+    if not choices:
+        return None
+    selected = _select_joints(plan)
+    sizes = {part.id: part.size_m for part in plan.parts}
+    best = None
+    best_error = math.inf
+    # Bound even the largest graph; no meshes or native workers in this search.
+    for angles in islice(product(*choices.values()), 64):
+        decision = {key: JointPlacement(key, angle) for key, angle in zip(choices, angles, strict=True)}
+        poses = _solve_poses(plan, selected, decision)
+        boxes = []
+        for pose in poses.values():
+            # At quarter turns the rotation is a signed permutation.
+            extent = _rotate(pose.matrix, sizes[pose.part])
+            boxes.append([(center - abs(span) / 2, center + abs(span) / 2)
+                          for center, span in zip(pose.center, extent, strict=True)])
+        if any(all(min(a[1], b[1]) - max(a[0], b[0]) > 1e-9 for a, b in zip(left, right, strict=True))
+               for left, right in combinations(boxes, 2)):
+            continue
+        error = sum(
+            abs(max(box[i][1] for box in boxes) - min(box[i][0] for box in boxes) - target)
+            for i, target in enumerate(plan.size_m)
+        )
+        if error < best_error:
+            best_error = error
+            best = dict(zip(choices, angles, strict=True))
+            if error < 1e-9:
+                break
+    return best
+
+
 def compose(
     plan: AssemblyPlan, placements: Sequence[JointPlacement], geometries: Mapping[str, Mapping[str, Any]],
 ) -> Composition:
     """Solve world transforms and validate joints, overlaps and final bounds."""
     try:
-        check_triangle_budget({part: len(mesh["faces"]) for part, mesh in geometries.items()}, plan.instances)
+        check_triangle_budget({part: triangle_count(mesh) for part, mesh in geometries.items()}, plan.instances)
     except ValueError as exc:
         raise CompositionError(str(exc)) from exc
     selected = _select_joints(plan)

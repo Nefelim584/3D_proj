@@ -14,6 +14,10 @@ class GNValidationError(ValueError):
 NODE_SPECS: dict[str, dict[str, tuple[str, ...]]] = {
     "NodeGroupInput": {"inputs": (), "outputs": ()},
     "NodeGroupOutput": {"inputs": (), "outputs": ()},
+    "GeometryNodeMeshLine": {
+        "inputs": ("Count", "Resolution", "Start Location", "Offset"),
+        "outputs": ("Mesh",),
+    },
     "GeometryNodeMeshCube": {
         "inputs": ("Size", "Vertices X", "Vertices Y", "Vertices Z"),
         "outputs": ("Mesh", "UV Map"),

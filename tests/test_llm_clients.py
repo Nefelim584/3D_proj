@@ -647,3 +647,78 @@ def test_gemini_response_normalization():
 def test_gemini_normalization_rejects_empty_candidates():
     with pytest.raises(LLMError, match="no candidates"):
         GeminiClient.normalize_response({"candidates": []})
+
+
+def test_openai_compatible_llm_seed_offset_shifts_seed_deterministically(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content))
+        return httpx.Response(200, json=REPLY)
+
+    _install_transport(monkeypatch, handler)
+
+    async def run() -> None:
+        seeded = OpenAICompatibleClient(
+            "http://127.0.0.1:8080/v1", model="m", completion_options={"seed": 42, "temperature": 0.6},
+        )
+        unseeded = OpenAICompatibleClient(
+            "http://127.0.0.1:8080/v1", model="m", completion_options={"temperature": 0.6},
+        )
+        try:
+            await seeded.chat_with_functions([{"role": "user", "content": "first"}], [])
+            with llm_clients.llm_seed_offset(1):
+                await seeded.chat_with_functions([{"role": "user", "content": "retry1"}], [])
+            with llm_clients.llm_seed_offset(2):
+                await seeded.chat_with_functions([{"role": "user", "content": "retry2"}], [])
+                await unseeded.chat_with_functions([{"role": "user", "content": "unseeded"}], [])
+            # Context exits cleanly back to the base seed.
+            await seeded.chat_with_functions([{"role": "user", "content": "after"}], [])
+        finally:
+            await seeded.aclose()
+            await unseeded.aclose()
+
+    asyncio.run(run())
+
+    assert [p.get("seed") for p in seen_payloads] == [42, 43, 44, None, 42]
+
+
+def test_openai_compatible_llm_thinking_overrides_only_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_payloads: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content))
+        return httpx.Response(200, json=REPLY)
+
+    _install_transport(monkeypatch, handler)
+
+    async def run() -> None:
+        llama = OpenAICompatibleClient(
+            "http://127.0.0.1:8080/v1",
+            model="m",
+            completion_options={"chat_template_kwargs": {"enable_thinking": True}},
+        )
+        plain = OpenAICompatibleClient(
+            "http://127.0.0.1:8080/v1",
+            model="m",
+            completion_options={"temperature": 0.2},
+        )
+        try:
+            await llama.chat_with_functions([{"role": "user", "content": "default"}], [])
+            with llm_clients.llm_thinking(False):
+                await llama.chat_with_functions([{"role": "user", "content": "fast"}], [])
+                await plain.chat_with_functions([{"role": "user", "content": "plain"}], [])
+            # Context exits cleanly back to the configured default without mutating completion_options.
+            await llama.chat_with_functions([{"role": "user", "content": "restored"}], [])
+        finally:
+            await llama.aclose()
+            await plain.aclose()
+
+    asyncio.run(run())
+
+    assert [p.get("chat_template_kwargs") for p in seen_payloads] == [
+        {"enable_thinking": True},
+        {"enable_thinking": False},
+        None,
+        {"enable_thinking": True},
+    ]

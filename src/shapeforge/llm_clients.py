@@ -6,7 +6,11 @@ import asyncio
 import json
 import logging
 import math
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -19,6 +23,7 @@ logger = logging.getLogger(__name__)
 # call spends roughly half of it on the request and half on the reply.
 LOCAL_LLAMA_CONTEXT_TOKENS = 30_000
 LOCAL_LLAMA_REPLY_TOKENS = 15_000
+LOCAL_LLAMA_THINK_BUDGET_TOKENS = 1024
 
 # Completion envelopes stay far below this ceiling. Refuse anything larger while
 # it is still on the wire instead of buffering and parsing it.
@@ -27,6 +32,53 @@ _MAX_ERASE_BYTES = 4096
 _SLOT_ERASE_TIMEOUT_SECONDS = 5.0
 # Ask for an unencoded body so a compressed payload cannot expand past the cap.
 _IDENTITY_ENCODING = {"accept-encoding": "identity"}
+_SEED_MODULUS = 2**31 - 1
+_SEED_OFFSET: ContextVar[int] = ContextVar("_llm_seed_offset", default=0)
+_THINKING: ContextVar[bool | None] = ContextVar("_llm_thinking", default=None)
+_MAX_TOKENS: ContextVar[int | None] = ContextVar("_llm_max_tokens", default=None)
+
+
+@contextmanager
+def llm_seed_offset(offset: int) -> Iterator[None]:
+    """Deterministically shift the completion seed for retries within this async task."""
+    if offset <= 0:
+        yield
+        return
+    token = _SEED_OFFSET.set(_SEED_OFFSET.get() + offset)
+    try:
+        yield
+    finally:
+        _SEED_OFFSET.reset(token)
+
+
+@contextmanager
+def llm_thinking(enabled: bool | None) -> Iterator[None]:
+    """Override ``chat_template_kwargs.enable_thinking`` for this async task when configured."""
+    if enabled is None:
+        yield
+        return
+    token = _THINKING.set(enabled)
+    try:
+        yield
+    finally:
+        _THINKING.reset(token)
+
+
+@contextmanager
+def llm_max_tokens(limit: int | None) -> Iterator[None]:
+    """Narrow ``max_tokens`` per role (planner/operation/material/critic) without raising the cap."""
+    if limit is None:
+        yield
+        return
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("llm_max_tokens limit must be a positive integer")
+    current = _MAX_TOKENS.get()
+    effective = min(current, limit) if current is not None else limit
+    token = _MAX_TOKENS.set(effective)
+    try:
+        yield
+    finally:
+        _MAX_TOKENS.reset(token)
 
 
 class LLMError(RuntimeError):
@@ -114,6 +166,14 @@ class OpenAICompatibleClient(LLMClient):
         # One managed slot, one caller: the lock spans request and confirmed erase.
         self._slot = asyncio.Lock()
         self._poisoned: str | None = None
+        self._active_calls = 0
+        self._max_concurrent_observed = 0
+        self._completions = 0
+        self._confirmed_erases = 0
+        self._last_erase_s = 0.0
+        self._total_erase_s = 0.0
+        self._last_completion_s = 0.0
+        self._last_timings: dict[str, Any] | None = None
         _require_finite_timeout(timeout)
         self._deadline = float(timeout)
         client_options: dict[str, Any] = {
@@ -135,11 +195,29 @@ class OpenAICompatibleClient(LLMClient):
         *,
         response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        from .export_contract import assert_snapshot_allows
+
+        assert_snapshot_allows("llm")
         payload: dict[str, Any] = {
             **self._completion_options,
             "model": self.model,
             "messages": messages,
         }
+        seed_offset = _SEED_OFFSET.get()
+        base_seed = payload.get("seed")
+        if seed_offset > 0 and type(base_seed) is int and base_seed >= 0:
+            payload["seed"] = (base_seed + seed_offset) % _SEED_MODULUS
+        thinking = _THINKING.get()
+        template_kwargs = payload.get("chat_template_kwargs")
+        if thinking is not None and isinstance(template_kwargs, dict) and "enable_thinking" in template_kwargs:
+            payload["chat_template_kwargs"] = {**template_kwargs, "enable_thinking": thinking}
+        max_tokens_cap = _MAX_TOKENS.get()
+        if max_tokens_cap is not None:
+            existing = payload.get("max_tokens")
+            if type(existing) is int and existing > 0:
+                payload["max_tokens"] = min(existing, max_tokens_cap)
+            else:
+                payload["max_tokens"] = max_tokens_cap
         if response_format is not None:
             # Per-call grammar; other calls keep the configured JSON mode.
             payload["response_format"] = response_format
@@ -188,10 +266,19 @@ class OpenAICompatibleClient(LLMClient):
         self._raise_if_poisoned()
         async with self._slot:
             self._raise_if_poisoned()
+            self._active_calls += 1
+            if self._active_calls > self._max_concurrent_observed:
+                self._max_concurrent_observed = self._active_calls
+            t0 = time.perf_counter()
             try:
                 async with asyncio.timeout(self._deadline):
                     data = await self._completion(payload)
+                    self._last_completion_s = time.perf_counter() - t0
+                    timings = data.get("timings")
+                    if isinstance(timings, dict):
+                        self._last_timings = dict(timings)
                     await self._erase_slot()
+                    self._completions += 1
             except asyncio.CancelledError:
                 self._poison("the completion call was cancelled")
                 raise
@@ -201,10 +288,13 @@ class OpenAICompatibleClient(LLMClient):
             except Exception as exc:
                 self._poison(f"a completion call failed ({type(exc).__name__})")
                 raise
+            finally:
+                self._active_calls = max(0, self._active_calls - 1)
             return data
 
     async def _erase_slot(self) -> None:
         label = "managed llama.cpp slot"
+        t0 = time.perf_counter()
         try:
             async with asyncio.timeout(_SLOT_ERASE_TIMEOUT_SECONDS), self._client.stream(
                 "POST",
@@ -226,6 +316,41 @@ class OpenAICompatibleClient(LLMClient):
         erased = confirmation.get("n_erased")
         if type(slot) is not int or slot != 0 or type(erased) is not int or erased < 0:
             raise LLMError(f"Failed to erase {label} after a reply: invalid confirmation")
+        elapsed = max(0.0, time.perf_counter() - t0)
+        self._last_erase_s = elapsed
+        self._total_erase_s += elapsed
+        self._confirmed_erases += 1
+
+    @property
+    def is_poisoned(self) -> bool:
+        return self._poisoned is not None
+
+    async def evict_slot(self) -> bool:
+        """Explicitly flush slot 0 KV cache under the exclusive lock (for memory pressure)."""
+        if not self._reset_context or self._poisoned is not None:
+            return False
+        async with self._slot:
+            if self._poisoned is not None:
+                return False
+            try:
+                await self._erase_slot()
+                return True
+            except LLMError:
+                return False
+
+    def slot_stats(self) -> dict[str, Any]:
+        """Observability snapshot for the single exclusive llama.cpp slot."""
+        return {
+            "exclusive_slot": self._reset_context,
+            "max_concurrent_observed": self._max_concurrent_observed,
+            "completions": self._completions,
+            "confirmed_erases": self._confirmed_erases,
+            "last_completion_s": round(self._last_completion_s, 6),
+            "last_erase_s": round(self._last_erase_s, 6),
+            "total_erase_s": round(self._total_erase_s, 6),
+            "last_timings": dict(self._last_timings) if self._last_timings is not None else None,
+            "poisoned": self._poisoned,
+        }
 
     def _raise_if_poisoned(self) -> None:
         if self._poisoned is None:
@@ -269,6 +394,9 @@ class GeminiClient(LLMClient):
         *,
         response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        from .export_contract import assert_snapshot_allows
+
+        assert_snapshot_allows("llm")
         payload = self.build_payload(messages, functions, function_call)
         if response_format is not None:
             # Gemini has no strict grammar; keep JSON mode and note the schema.

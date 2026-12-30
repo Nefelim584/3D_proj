@@ -1,4 +1,0 @@
-All deliverables created and verified:
-- benchmarks/headboard_v1.json: schema v1, suite_id headboard-v1, 4 cases (arch/asymmetry/scallop/impossible)
-- benchmarks/headboard_metrics.py: score_silhouette() and compare_exports() per spec
-- tests/test_headboard_metrics.py: 14 focused automated tests, all passing

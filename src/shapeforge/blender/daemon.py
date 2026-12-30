@@ -8,6 +8,7 @@ import math
 import os
 import resource
 import sys
+import time
 import traceback
 import uuid
 from collections.abc import Callable
@@ -177,6 +178,91 @@ def _apply_transform(obj: bpy.types.Object, transform: dict[str, Any] | None) ->
         obj.scale = transform["scale"]
 
 
+def _ensure_collection(path_str: str) -> bpy.types.Collection:
+    """Create or retrieve a nested Blender collection hierarchy under the active scene."""
+    parent = bpy.context.scene.collection
+    current = parent
+    for segment in (seg.strip() for seg in path_str.split("/") if seg.strip()):
+        existing = bpy.data.collections.get(segment)
+        if existing is None:
+            existing = bpy.data.collections.new(segment)
+        if existing.name not in current.children:
+            current.children.link(existing)
+        current = existing
+    return current
+
+
+def _link_exclusively(obj: bpy.types.Object, target: bpy.types.Collection) -> None:
+    """Place ``obj`` solely in ``target`` collection so the Outliner stays organized by nodes."""
+    for coll in list(obj.users_collection):
+        coll.objects.unlink(obj)
+    if obj.name not in target.objects:
+        target.objects.link(obj)
+
+
+def _attach_sf_metadata(obj: bpy.types.Object, meta: dict[str, Any]) -> None:
+    """Attach F30 ShapeForge DSL provenance and edit-mode metadata as portable Blender custom properties."""
+    for key, value in meta.items():
+        if isinstance(value, (str, int, float, bool)):
+            obj[key] = value
+        elif value is not None:
+            obj[key] = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _attach_editable_curves(
+    obj: bpy.types.Object, curves: list[dict[str, Any]],
+) -> None:
+    """Create editable Blender CURVE helper objects in SF_Assembly/SF_Controls (excluded from GLB)."""
+    controls_coll = _ensure_collection("SF_Assembly/SF_Controls")
+    for spec in curves:
+        c_name = str(spec["name"])
+        if bpy.data.objects.get(c_name) is not None:
+            continue
+        curve_data = bpy.data.curves.new(name=f"{c_name}_data", type="CURVE")
+        curve_data.dimensions = "3D"
+        spline = curve_data.splines.new(type=str(spec.get("kind", "POLY")))
+        pts = spec["points"]
+        spline.points.add(len(pts) - 1)
+        for idx, pt in enumerate(pts):
+            spline.points[idx].co = (float(pt[0]), float(pt[1]), float(pt[2]), 1.0)
+        spline.use_cyclic_u = bool(spec.get("closed", False))
+        curve_obj = bpy.data.objects.new(c_name, curve_data)
+        curve_obj.location = obj.location.copy()
+        curve_obj.rotation_euler = obj.rotation_euler.copy()
+        curve_obj["sf_role"] = "control_curve"
+        curve_obj["sf_exclude_glb"] = True
+        curve_obj["sf_owner_object"] = obj.name
+        controls_coll.objects.link(curve_obj)
+
+
+def _attach_whitelisted_modifiers(obj: bpy.types.Object, modifiers: list[dict[str, Any]]) -> None:
+    """Attach whitelisted editable Blender modifiers."""
+    for spec in modifiers:
+        m_type = str(spec["type"])
+        m_name = str(spec["name"])
+        m_params = spec.get("params") or {}
+        mod = obj.modifiers.new(name=m_name, type=m_type)
+        if m_type == "BEVEL":
+            if "width" in m_params:
+                mod.width = float(m_params["width"])
+            if "segments" in m_params:
+                mod.segments = int(m_params["segments"])
+            if "profile" in m_params:
+                mod.profile = float(m_params["profile"])
+        elif m_type == "SOLIDIFY":
+            if "thickness" in m_params:
+                mod.thickness = float(m_params["thickness"])
+            if "offset" in m_params:
+                mod.offset = float(m_params["offset"])
+        elif m_type == "MIRROR":
+            axes = m_params.get("use_axis")
+            if isinstance(axes, list) and len(axes) == 3:
+                mod.use_axis = (bool(axes[0]), bool(axes[1]), bool(axes[2]))
+        elif m_type == "EDGE_SPLIT":
+            if "split_angle" in m_params:
+                mod.split_angle = math.radians(float(m_params["split_angle"]))
+
+
 def _create_material(spec: dict[str, Any]) -> bpy.types.Material:
     """Create material from spec."""
     name = spec.get("name", f"Material_{uuid.uuid4().hex[:8]}")
@@ -245,8 +331,12 @@ def add_primitive(params: dict[str, Any]) -> dict[str, Any]:
 
     _apply_transform(obj, transform)
 
-    # The operator already linked the object to the active collection.
-    if bpy.context.collection not in obj.users_collection:
+    # Place staging primitives (e.g. Ground) in SF_Assembly/SF_Stage when assembly collections exist.
+    if name.lower() == "ground" and "SF_Assembly" in bpy.data.collections:
+        _link_exclusively(obj, _ensure_collection("SF_Assembly/SF_Stage"))
+        obj["sf_role"] = "stage"
+        obj["sf_exclude_glb"] = True
+    elif bpy.context.collection not in obj.users_collection:
         bpy.context.collection.objects.link(obj)
 
     return {"object_id": name, "type": prim_type}
@@ -397,64 +487,224 @@ def add_custom_mesh(params: dict[str, Any]) -> dict[str, Any]:
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
 
-    mesh = mesh_from_pydata(f"{name}_mesh", vertices, faces)
-    mesh.update()
-    smooth_angle = params.get("smooth_angle")
-    if smooth_angle is not None:
-        angle = math.radians(smooth_angle)
-        if hasattr(mesh, "set_sharp_from_angle"):
-            mesh.shade_smooth()
-            mesh.set_sharp_from_angle(angle=angle)
-        elif hasattr(mesh, "use_auto_smooth"):
-            for polygon in mesh.polygons:
-                polygon.use_smooth = True
-            mesh.use_auto_smooth = True
-            mesh.auto_smooth_angle = angle
+    part_id = params.get("part_id")
+    share_mesh = bool(params.get("share_mesh", False))
+    collection_path = params.get("collection")
+    sf_metadata = params.get("sf_metadata") if isinstance(params.get("sf_metadata"), dict) else None
+    mesh_digest = sf_metadata.get("sf_mesh_digest") if sf_metadata else None
 
-    if uvs:
-        uv_layer = mesh.uv_layers.new(name="UVMap")
-        for i, face in enumerate(mesh.polygons):
-            for j, loop_idx in enumerate(face.loop_indices):
-                vert_idx = mesh.loops[loop_idx].vertex_index
-                if vert_idx < len(uvs):
-                    uv_layer.data[loop_idx].uv = uvs[vert_idx]
+    mesh_name = f"sf_mesh_{part_id}" if (share_mesh and part_id) else f"{name}_mesh"
+    existing_mesh = bpy.data.meshes.get(mesh_name) if (share_mesh and part_id) else None
+    reused_shared_mesh = (
+        existing_mesh is not None
+        and len(existing_mesh.vertices) == len(vertices)
+        and len(existing_mesh.polygons) == len(faces)
+        and (mesh_digest is None or existing_mesh.get("sf_mesh_digest") == mesh_digest)
+    )
 
-    if normals:
-        mesh.normals_split_custom_set_from_vertices(normals)
-        mesh.use_auto_smooth = True
+    if reused_shared_mesh and existing_mesh is not None:
+        mesh = existing_mesh
+        obj = bpy.data.objects.new(name, mesh)
+        if collection_path:
+            _link_exclusively(obj, _ensure_collection(str(collection_path)))
+        else:
+            bpy.context.collection.objects.link(obj)
+        _apply_transform(obj, transform)
+        if obj.data.materials:
+            from shapeforge.blender.part_material import material_node_types
 
-    obj = bpy.data.objects.new(name, mesh)
-    bpy.context.collection.objects.link(obj)
+            part_material = obj.data.materials[0]
+            if part_material is not None:
+                node_types = material_node_types(part_material)
+    else:
+        mesh = mesh_from_pydata(mesh_name, vertices, faces)
+        mesh.update()
+        if mesh_digest is not None:
+            mesh["sf_mesh_digest"] = str(mesh_digest)
+        smooth_angle = params.get("smooth_angle")
+        if smooth_angle is not None:
+            angle = math.radians(smooth_angle)
+            if hasattr(mesh, "set_sharp_from_angle"):
+                mesh.shade_smooth()
+                mesh.set_sharp_from_angle(angle=angle)
+            elif hasattr(mesh, "use_auto_smooth"):
+                for polygon in mesh.polygons:
+                    polygon.use_smooth = True
+                mesh.use_auto_smooth = True
+                mesh.auto_smooth_angle = angle
 
-    _apply_transform(obj, transform)
+        def _assign_uv_layer(layer_name: str, coords: list[Any]) -> Any:
+            uv_layer = mesh.uv_layers.new(name=layer_name)
+            if len(coords) == len(mesh.loops):
+                for loop_idx, uv in enumerate(coords):
+                    uv_layer.data[loop_idx].uv = (float(uv[0]), float(uv[1]))
+            else:
+                for face in mesh.polygons:
+                    for loop_idx in face.loop_indices:
+                        vert_idx = mesh.loops[loop_idx].vertex_index
+                        if vert_idx < len(coords):
+                            uv_layer.data[loop_idx].uv = (float(coords[vert_idx][0]), float(coords[vert_idx][1]))
+            return uv_layer
 
-    if part_spec is not None:
-        from shapeforge.blender.part_material import (
-            assign_part_material,
-            create_part_material,
-            material_node_types,
-        )
+        authored_uv_name = params.get("uv_layer") or "UVMap"
+        if uvs:
+            authored_layer = _assign_uv_layer(str(authored_uv_name), uvs)
+            mesh.uv_layers.active = authored_layer
 
-        try:
-            part_material = create_part_material(part_spec)
-        except Exception as exc:
-            bpy.data.objects.remove(obj, do_unlink=True)
-            bpy.data.meshes.remove(mesh, do_unlink=True)
-            raise JsonRpcError(EXECUTION_FAILED, f"Failed to build part material: {exc}") from exc
-        try:
-            assign_part_material(obj, part_material)
-        except Exception as exc:
-            bpy.data.objects.remove(obj, do_unlink=True)
-            bpy.data.meshes.remove(mesh, do_unlink=True)
-            bpy.data.materials.remove(part_material, do_unlink=True)
-            raise JsonRpcError(EXECUTION_FAILED, f"Failed to assign part material: {exc}") from exc
-        node_types = material_node_types(part_material)
+        bake_uvs = params.get("bake_uvs")
+        if bake_uvs:
+            from shapeforge.blender.part_material import BAKE_UV_LAYER_NAME
 
-    result = {"object_id": obj.name, "vertex_count": len(vertices), "face_count": len(faces)}
-    if part_spec is not None and part_material is not None:
+            _assign_uv_layer(BAKE_UV_LAYER_NAME, bake_uvs)
+
+        if normals:
+            mesh.normals_split_custom_set_from_vertices(normals)
+            if hasattr(mesh, "use_auto_smooth"):
+                mesh.use_auto_smooth = True
+
+        obj = bpy.data.objects.new(name, mesh)
+        if collection_path:
+            _link_exclusively(obj, _ensure_collection(str(collection_path)))
+        else:
+            bpy.context.collection.objects.link(obj)
+
+        if params.get("seams"):
+            from shapeforge.blender.part_material import apply_seams
+
+            apply_seams(obj, params["seams"])
+
+        if params.get("profile_uvs"):
+            from shapeforge.blender.part_material import bind_profile_coordinates
+
+            bind_profile_coordinates(obj, params["profile_uvs"])
+
+        mesh_attributes_value = params.get("mesh_attributes")
+        mesh_attr_names: list[str] = []
+        if isinstance(mesh_attributes_value, dict):
+            for attr_name, attr_values in mesh_attributes_value.items():
+                if len(attr_values) != len(mesh.vertices):
+                    raise JsonRpcError(
+                        INVALID_PARAMETER,
+                        f"mesh_attributes[{attr_name!r}] length ({len(attr_values)}) != "
+                        f"vertex count ({len(mesh.vertices)})",
+                    )
+                attr = mesh.attributes.new(str(attr_name), "FLOAT", "POINT")
+                for item, val in zip(attr.data, attr_values, strict=True):
+                    item.value = float(val)
+                mesh_attr_names.append(str(attr_name))
+
+        _apply_transform(obj, transform)
+
+        material_graph_value = params.get("material_graph")
+        region_materials_value = params.get("region_materials")
+        texture_paths_value = params.get("texture_paths")
+
+        if region_materials_value is not None:
+            from shapeforge.blender.material_graph import assign_region_materials, create_graph_material
+            from shapeforge.blender.part_material import material_node_types
+            from shapeforge.material_graph import RegionAssignment
+
+            try:
+                mats_raw = region_materials_value.get("materials", {})
+                assignments_raw = region_materials_value.get("assignments", [])
+                face_labels = region_materials_value.get("face_labels")
+                if face_labels is None:
+                    groups = region_materials_value.get("surface_groups", [])
+                    s_names = region_materials_value.get("surface_names", [])
+                    face_labels = [s_names[idx] for idx in groups]
+                compiled_mats = {
+                    str(mid): create_graph_material(
+                        spec, reuse_shared=True, texture_paths=texture_paths_value, mesh_attributes=mesh_attr_names,
+                    )
+                    for mid, spec in mats_raw.items()
+                }
+                default_mat = (
+                    create_graph_material(
+                        material_graph_value,
+                        reuse_shared=True,
+                        texture_paths=texture_paths_value,
+                        mesh_attributes=mesh_attr_names,
+                    )
+                    if material_graph_value is not None
+                    else None
+                )
+                assignments = [
+                    RegionAssignment(region=item["region"], material_id=item["material_id"])
+                    for item in assignments_raw
+                ]
+                assign_region_materials(obj, assignments, compiled_mats, face_labels, default_material=default_mat)
+                if obj.data.materials:
+                    part_material = obj.data.materials[0]
+                    node_types = material_node_types(part_material)
+            except Exception as exc:
+                bpy.data.objects.remove(obj, do_unlink=True)
+                bpy.data.meshes.remove(mesh, do_unlink=True)
+                raise JsonRpcError(EXECUTION_FAILED, f"Failed to build region materials: {exc}") from exc
+        elif material_graph_value is not None:
+            from shapeforge.blender.material_graph import create_graph_material
+            from shapeforge.blender.part_material import assign_part_material, material_node_types
+
+            try:
+                part_material = create_graph_material(
+                    material_graph_value,
+                    reuse_shared=True,
+                    texture_paths=texture_paths_value,
+                    mesh_attributes=mesh_attr_names,
+                )
+                assign_part_material(obj, part_material)
+                node_types = material_node_types(part_material)
+            except Exception as exc:
+                bpy.data.objects.remove(obj, do_unlink=True)
+                bpy.data.meshes.remove(mesh, do_unlink=True)
+                raise JsonRpcError(EXECUTION_FAILED, f"Failed to build material graph: {exc}") from exc
+        elif part_spec is not None:
+            from shapeforge.blender.part_material import (
+                assign_part_material,
+                create_part_material,
+                material_node_types,
+            )
+
+            try:
+                part_material = create_part_material(part_spec)
+            except Exception as exc:
+                bpy.data.objects.remove(obj, do_unlink=True)
+                bpy.data.meshes.remove(mesh, do_unlink=True)
+                raise JsonRpcError(EXECUTION_FAILED, f"Failed to build part material: {exc}") from exc
+            try:
+                assign_part_material(obj, part_material)
+                if part_spec.texture and ("instances" in params or "pattern_m" in params):
+                    from shapeforge.blender.part_material import bind_pattern_coordinates
+
+                    bind_pattern_coordinates(obj, part_material, params.get("pattern_m", vertices))
+            except Exception as exc:
+                bpy.data.objects.remove(obj, do_unlink=True)
+                bpy.data.meshes.remove(mesh, do_unlink=True)
+                bpy.data.materials.remove(part_material, do_unlink=True)
+                raise JsonRpcError(EXECUTION_FAILED, f"Failed to assign part material: {exc}") from exc
+            node_types = material_node_types(part_material)
+
+    if sf_metadata is not None:
+        _attach_sf_metadata(obj, sf_metadata)
+    if params.get("curves"):
+        _attach_editable_curves(obj, params["curves"])
+    if params.get("modifiers"):
+        _attach_whitelisted_modifiers(obj, params["modifiers"])
+    if "instances" in params:
+        from shapeforge.blender.array_nodes import attach
+
+        attach(obj, params["instances"], params.get("array_tree"))
+    result = {
+        "object_id": obj.name,
+        "mesh_name": mesh.name,
+        "shared_mesh": reused_shared_mesh,
+        "vertex_count": len(vertices),
+        "face_count": len(faces),
+    }
+    if part_material is not None:
         result["material"] = part_material.name
-        result["part_material"] = part_spec.to_dict()
         result["material_node_types"] = node_types
+        if part_spec is not None:
+            result["part_material"] = part_spec.to_dict()
     return result
 
 
@@ -915,10 +1165,23 @@ def set_camera(params: dict[str, Any]) -> dict[str, Any]:
         cam.data.lens = camera_params["focal_length"]
     if "ortho_scale" in camera_params:
         cam.data.ortho_scale = camera_params["ortho_scale"]
+    # Support close-up macro inspections (< 0.1 m) without clipping by Blender's 10 cm default near plane.
+    cam.data.clip_start = float(camera_params.get("clip_start", 0.001))
 
+    cam["sf_role"] = "stage"
+    cam["sf_exclude_glb"] = True
+    if "SF_Assembly" in bpy.data.collections:
+        _link_exclusively(cam, _ensure_collection("SF_Assembly/SF_Stage"))
     bpy.context.scene.camera = cam
 
     return {"camera": cam.name}
+
+
+def _aim_at_origin(obj: Any) -> None:
+    """Rotate a light so its local -Z emission axis aims from its location toward the origin."""
+    direction = Vector((0.0, 0.0, 0.0)) - Vector(obj.location)
+    if direction.length > 1e-9:
+        obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 
 
 @register_method("set_lighting")
@@ -935,27 +1198,77 @@ def set_lighting(params: dict[str, Any]) -> dict[str, Any]:
     lights = []
 
     if rig == "THREE_POINT":
-        # Key light
-        bpy.ops.object.light_add(type="SUN", location=(5, 5, 10))
+        # Key light: directional studio sun from front-left-above (~43° elevation),
+        # casting a diagonal grounding shadow toward back-right.
+        bpy.ops.object.light_add(type="SUN", location=(-4.0, -5.0, 6.0))
         key = bpy.context.active_object
         key.name = "KeyLight"
         key.data.energy = rig_params.get("key_energy", 5.0)
+        key.data.angle = math.radians(5.0)
+        _aim_at_origin(key)
         lights.append(key.name)
 
-        # Fill light
-        bpy.ops.object.light_add(type="AREA", location=(-5, 2, 5))
+        # Fill light: soft broad area from front-right-above, aimed at the subject.
+        bpy.ops.object.light_add(type="AREA", location=(5.0, -3.0, 4.0))
         fill = bpy.context.active_object
         fill.name = "FillLight"
-        fill.data.energy = rig_params.get("fill_energy", 2.0)
-        fill.data.size = 3
+        fill.data.energy = rig_params.get("fill_energy", 150.0)
+        fill.data.size = 4.0
+        _aim_at_origin(fill)
         lights.append(fill.name)
 
-        # Rim light
-        bpy.ops.object.light_add(type="SPOT", location=(0, -8, 5))
+        # Rim light: back-left spot separating the silhouette from the backdrop.
+        bpy.ops.object.light_add(type="SPOT", location=(-2.0, 6.0, 5.0))
         rim = bpy.context.active_object
         rim.name = "RimLight"
-        rim.data.energy = rig_params.get("rim_energy", 3.0)
+        rim.data.energy = rig_params.get("rim_energy", 250.0)
+        rim.data.spot_size = math.radians(60.0)
+        rim.data.spot_blend = 0.5
+        for light_obj in (key, fill, rim):
+            light_obj["sf_role"] = "stage"
+            light_obj["sf_exclude_glb"] = True
+            if "SF_Assembly" in bpy.data.collections:
+                _link_exclusively(light_obj, _ensure_collection("SF_Assembly/SF_Stage"))
+        _aim_at_origin(rim)
         lights.append(rim.name)
+
+    elif rig == "GRAZING":
+        surf_pt = Vector(rig_params.get("surface_point", (0.0, 0.0, 0.0)))
+        surf_n = Vector(rig_params.get("surface_normal", (0.0, 0.0, 1.0)))
+        if surf_n.length <= 1e-9:
+            surf_n = Vector((0.0, 0.0, 1.0))
+        surf_n.normalize()
+        ref = Vector((1.0, 0.0, 0.0)) if abs(surf_n.x) < 0.9 else Vector((0.0, 1.0, 0.0))
+        t1 = surf_n.cross(ref).normalized()
+        t2 = surf_n.cross(t1).normalized()
+        az = math.radians(float(rig_params.get("azimuth_deg", 0.0)))
+        el = math.radians(float(rig_params.get("elevation_deg", 14.0)))
+        tangent_dir = (t1 * math.cos(az) + t2 * math.sin(az)).normalized()
+        light_dir = (tangent_dir * math.cos(el) + surf_n * math.sin(el)).normalized()
+        key_loc = surf_pt + light_dir * 3.0
+
+        bpy.ops.object.light_add(type="SUN", location=tuple(key_loc))
+        key = bpy.context.active_object
+        key.name = "GrazingKeyLight"
+        key.data.energy = float(rig_params.get("key_energy", 6.0))
+        key.data.angle = math.radians(1.5)
+        aim_dir = surf_pt - key_loc
+        if aim_dir.length > 1e-9:
+            key.rotation_euler = aim_dir.to_track_quat("-Z", "Y").to_euler()
+        lights.append(key.name)
+
+        fill_energy = float(rig_params.get("fill_energy", 0.15))
+        if fill_energy > 0.0:
+            fill_loc = surf_pt + surf_n * 3.0
+            bpy.ops.object.light_add(type="SUN", location=tuple(fill_loc))
+            fill = bpy.context.active_object
+            fill.name = "GrazingFillLight"
+            fill.data.energy = fill_energy
+            fill.data.angle = math.radians(30.0)
+            f_dir = surf_pt - fill_loc
+            if f_dir.length > 1e-9:
+                fill.rotation_euler = f_dir.to_track_quat("-Z", "Y").to_euler()
+            lights.append(fill.name)
 
     elif rig == "HDRI":
         hdri_path = rig_params.get("hdri_path")
@@ -1041,6 +1354,102 @@ def _apply_render_engine(scene: Any, value: object) -> str:
     )
 
 
+def _probe_cycles_metal_devices() -> list[dict[str, Any]]:
+    """Inspect available Cycles Metal GPU devices without mutating active render state."""
+    try:
+        addon = bpy.context.preferences.addons.get("cycles")
+        if addon is None:
+            return []
+        prefs = addon.preferences
+        prev_type = getattr(prefs, "compute_device_type", "NONE")
+        try:
+            prefs.compute_device_type = "METAL"
+            prefs.get_devices()
+            devices = [
+                {"name": str(d.name), "type": str(d.type), "use": bool(d.use)}
+                for d in prefs.devices
+                if str(d.type) == "METAL"
+            ]
+        finally:
+            try:
+                prefs.compute_device_type = prev_type
+            except Exception:
+                pass
+        return devices
+    except Exception:
+        return []
+
+
+def _probe_gpu_backend() -> dict[str, Any]:
+    """Report Blender's active raster/EEVEE GPU backend (e.g. METAL on Apple Silicon)."""
+    try:
+        import gpu
+
+        return {
+            "backend": str(gpu.platform.backend_type_get()),
+            "renderer": str(gpu.platform.renderer_get()),
+            "vendor": str(gpu.platform.vendor_get()),
+        }
+    except Exception:
+        return {"backend": "UNKNOWN", "renderer": None, "vendor": None}
+
+
+def configure_cycles_device(scene: Any, requested: str = "CPU") -> dict[str, Any]:
+    """Configure Cycles for CPU, METAL, or AUTO and report the exact active backend.
+
+    ``AUTO`` stays on ``CPU`` unless ``SHAPEFORGE_CYCLES_METAL_READY=1`` is set,
+    because cold Cycles Metal kernel compilation via ``MTLCompilerConnectionQueue``
+    can stall for minutes on Apple Silicon without a pre-warmed binary archive.
+    """
+    mode = str(requested or "CPU").upper()
+    if mode not in {"CPU", "METAL", "AUTO"}:
+        raise JsonRpcError(INVALID_PARAMETER, f"Cycles device {mode!r} must be CPU, METAL or AUTO")
+    t0 = time.perf_counter()
+    info: dict[str, Any] = {
+        "requested": mode,
+        "actual": "CPU",
+        "backend": "CPU",
+        "metal_devices": [],
+        "fallback_reason": None,
+    }
+    if mode == "CPU":
+        scene.cycles.device = "CPU"
+        info["setup_s"] = round(time.perf_counter() - t0, 6)
+        return info
+    if mode == "AUTO" and os.environ.get("SHAPEFORGE_CYCLES_METAL_READY", "").strip() not in {"1", "true", "yes"}:
+        scene.cycles.device = "CPU"
+        info["metal_devices"] = [d["name"] for d in _probe_cycles_metal_devices()]
+        info["fallback_reason"] = (
+            "AUTO keeps Cycles on CPU to avoid cold MTLCompilerConnectionQueue kernel-compile stalls; "
+            "use EEVEE (Metal GPU) for fast renders or explicitly request device='METAL'"
+        )
+        info["setup_s"] = round(time.perf_counter() - t0, 6)
+        return info
+    try:
+        addon = bpy.context.preferences.addons.get("cycles")
+        if addon is None:
+            raise RuntimeError("cycles addon preferences unavailable")
+        prefs = addon.preferences
+        prefs.compute_device_type = "METAL"
+        prefs.get_devices()
+        metal_devs = [d for d in prefs.devices if str(d.type) == "METAL"]
+        if not metal_devs:
+            raise RuntimeError("no Metal GPU devices exposed by Cycles")
+        for d in prefs.devices:
+            d.use = str(d.type) == "METAL"
+        scene.cycles.device = "GPU"
+        info["actual"] = "GPU"
+        info["backend"] = "METAL"
+        info["metal_devices"] = [str(d.name) for d in metal_devs]
+    except Exception as exc:
+        scene.cycles.device = "CPU"
+        info["actual"] = "CPU"
+        info["backend"] = "CPU"
+        info["fallback_reason"] = str(exc)
+    info["setup_s"] = round(time.perf_counter() - t0, 6)
+    return info
+
+
 @register_method("render")
 def render_op(params: dict[str, Any]) -> dict[str, Any]:
     """Render current scene."""
@@ -1061,15 +1470,32 @@ def render_op(params: dict[str, Any]) -> dict[str, Any]:
 
     engine = _apply_render_engine(scene, settings.get("engine", "CYCLES"))
 
+    device_info: dict[str, Any] | None = None
     if engine == "CYCLES":
+        device_info = configure_cycles_device(scene, str(settings.get("device", "CPU")))
         scene.cycles.samples = settings.get("samples", 256)
-        if settings.get("denoise", True):
-            scene.cycles.use_denoising = True
+        scene.cycles.use_denoising = bool(settings.get("denoise", True))
 
+    t_render = time.perf_counter()
     bpy.ops.render.render(write_still=True)
+    render_s = round(time.perf_counter() - t_render, 6)
 
     _check_written_artifact(Path(output_path), "render")
-    return {"output_path": output_path, "success": True}
+    result: dict[str, Any] = {
+        "output_path": output_path,
+        "success": True,
+        "engine": engine,
+        "render_seconds": render_s,
+    }
+    if device_info is not None:
+        result["device_info"] = device_info
+    else:
+        result["device_info"] = {
+            "requested": str(settings.get("device", "AUTO")).upper(),
+            "actual": "GPU",
+            **_probe_gpu_backend(),
+        }
+    return result
 
 
 @register_method("export")
@@ -1144,8 +1570,15 @@ def export_part_materials_glb_op(params: dict[str, Any]) -> dict[str, Any]:
     if len(set(objects_value)) != len(objects_value):
         raise JsonRpcError(INVALID_PARAMETER, "objects must not contain duplicates")
 
+    resolution = params.get("resolution", 512)
+    if isinstance(resolution, bool) or not isinstance(resolution, int):
+        raise JsonRpcError(INVALID_PARAMETER, "resolution must be an integer")
+    part_resolutions = params.get("part_resolutions")
+    device = str(params.get("device", "CPU")).upper()
     try:
-        result = export_part_materials_glb(path, objects_value)
+        result = export_part_materials_glb(
+            path, objects_value, resolution=resolution, part_resolutions=part_resolutions, device=device,
+        )
     except ValueError as exc:
         raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
     except Exception as exc:
@@ -1156,15 +1589,81 @@ def export_part_materials_glb_op(params: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+@register_method("bake_pbr_job")
+def bake_pbr_job_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Execute one F25 PBR BakeJob (same-mesh or High->Low projection, ORM glTF, cache & audit)."""
+    from shapeforge.bake import BakeCancelledError, BakeError
+    from shapeforge.blender.bake import execute_bake_job
+
+    job_spec = params.get("job")
+    output_dir = params.get("output_dir")
+    if not isinstance(job_spec, dict):
+        raise JsonRpcError(INVALID_PARAMETER, "job must be an object")
+    if not isinstance(output_dir, str) or not output_dir:
+        raise JsonRpcError(INVALID_PARAMETER, "output_dir is required")
+    try:
+        return execute_bake_job(
+            job_spec,
+            output_dir=Path(output_dir),
+            glb_path=Path(params["glb_path"]) if params.get("glb_path") else None,
+            cache_dir=Path(params["cache_dir"]) if params.get("cache_dir") else None,
+            validate_maps=bool(params.get("validate_maps", True)),
+        )
+    except (BakeError, ValueError) as exc:
+        raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
+    except BakeCancelledError as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Bake cancelled: {exc}") from exc
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"Bake job failed: {exc}") from exc
+
+
+@register_method("render_review_bundle")
+def render_review_bundle_op(params: dict[str, Any]) -> dict[str, Any]:
+    """Execute one F26 multi-pass ReviewBundle render on the live Blender scene."""
+    from shapeforge.blender.review_bundle import execute_review_bundle
+    from shapeforge.review_bundle import ReviewBundleError
+
+    req = params.get("request")
+    output_dir = params.get("output_dir")
+    if not isinstance(req, dict):
+        raise JsonRpcError(INVALID_PARAMETER, "request must be an object")
+    if not isinstance(output_dir, str) or not output_dir:
+        raise JsonRpcError(INVALID_PARAMETER, "output_dir is required")
+    try:
+        return execute_review_bundle(req, output_dir=Path(output_dir))
+    except (ReviewBundleError, ValueError) as exc:
+        raise JsonRpcError(INVALID_PARAMETER, str(exc)) from exc
+    except Exception as exc:
+        raise JsonRpcError(EXECUTION_FAILED, f"ReviewBundle render failed: {exc}") from exc
+
+
+def _current_worker_rss_bytes() -> int | None:
+    try:
+        raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        return raw if sys.platform == "darwin" else raw * 1024
+    except OSError:
+        return None
+
+
 @register_method("health_check")
 def health_check(params: dict[str, Any]) -> dict[str, Any]:
-    """Health check endpoint, including the enforced profile when armed."""
+    """Health check endpoint, including datablock counts, PID, RSS & Metal probe."""
+    metal_devices = _probe_cycles_metal_devices()
+    gpu_backend = _probe_gpu_backend()
     result: dict[str, Any] = {
         "status": "healthy",
+        "pid": os.getpid(),
+        "peak_rss_bytes": _current_worker_rss_bytes(),
         "blender_version": bpy.app.version_string,
         "objects_count": len(bpy.data.objects),
         "meshes_count": len(bpy.data.meshes),
         "materials_count": len(bpy.data.materials),
+        "images_count": len(bpy.data.images),
+        "textures_count": len(bpy.data.textures),
+        "node_groups_count": len(bpy.data.node_groups),
+        "gpu_backend": gpu_backend,
+        "cycles_metal_available": bool(metal_devices),
+        "cycles_metal_devices": [d["name"] for d in metal_devices],
     }
     if _assembly_profile is not None:
         result["profile"] = {
@@ -1179,19 +1678,48 @@ def health_check(params: dict[str, Any]) -> dict[str, Any]:
 
 @register_method("clear_scene")
 def clear_scene_op(params: dict[str, Any]) -> dict[str, Any]:
-    """Clear all objects from scene."""
+    """Clear all objects and purge orphaned meshes, materials, images, textures, node groups & collections."""
     for obj in list(bpy.data.objects):
         bpy.data.objects.remove(obj, do_unlink=True)
 
-    # Also clean up orphaned data
-    for block in list(bpy.data.meshes):
-        if block.users == 0:
-            bpy.data.meshes.remove(block)
-    for block in list(bpy.data.materials):
-        if block.users == 0:
-            bpy.data.materials.remove(block)
+    # Remove all orphaned/transient datablocks including Blender images so repeated runs never leak VRAM/RAM.
+    for attr in ("meshes", "curves", "materials", "textures", "node_groups", "cameras", "lights", "actions"):
+        collection = getattr(bpy.data, attr, None)
+        if collection is None:
+            continue
+        for block in list(collection):
+            if block.users == 0:
+                collection.remove(block)
 
-    return {"success": True, "cleared": True}
+    # Purge transient images (baked textures, loaded HDRIs, temporary buffers) except built-in Render Result.
+    for img in list(bpy.data.images):
+        if img.name in {"Render Result", "Viewer Node"}:
+            continue
+        if img.users == 0 or img.name.startswith("__sf_"):
+            bpy.data.images.remove(img, do_unlink=True)
+
+    # Clean up extra worlds created by HDRI setups without removing the active scene world.
+    active_world = bpy.context.scene.world
+    for world in list(bpy.data.worlds):
+        if world is not active_world and world.users == 0:
+            bpy.data.worlds.remove(world)
+
+    for coll in list(bpy.data.collections):
+        if coll.name.startswith("SF_") and not coll.objects and not coll.children:
+            bpy.data.collections.remove(coll)
+
+    non_builtin_images = sum(1 for im in bpy.data.images if im.name not in {"Render Result", "Viewer Node"})
+    return {
+        "success": True,
+        "cleared": True,
+        "remaining": {
+            "objects": len(bpy.data.objects),
+            "meshes": len(bpy.data.meshes),
+            "materials": len(bpy.data.materials),
+            "images": non_builtin_images,
+            "node_groups": len(bpy.data.node_groups),
+        },
+    }
 
 
 # ─── Daemon Main Loop ───────────────────────────────────────────────────────

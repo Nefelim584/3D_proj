@@ -4,16 +4,50 @@ __pycache__/
 build/
 dist/
 wheels/
-*.egg-info
+*.egg-info/
+*.egg
 
 # Virtual environments
-.venv
+.venv/
+venv/
+ENV/
 
-# Build output
+# Test, lint, typecheck & coverage caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Build, render & runtime output
 out/
 *.blend1
-.pytest_cache/
+*.blend2
+.shapeforge_sessions/
+assets/.shapeforge_catalog.json
+assets/textures/.shapeforge_textures.json
 
-# IDE and OS
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+
+# IDE, AI assistant & OS files
 .idea/
+.vscode/
+.omp/
 .DS_Store
+._*
+*.swp
+*.swo
+*~
+
+# Local development notes & scratch files
+=1.24
+COMPLETE
+DELIVERABLES_SUMMARY.md
+Fix.md
+TODO.md
+backlog.md

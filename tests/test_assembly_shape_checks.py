@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from shapeforge.assembly_agent import _validate_geometry
+from shapeforge.assembly_brief import build_design_brief, design_record
 from shapeforge.assembly_export import AssemblySceneError, build_scene_document, parse_scene_document
 from shapeforge.assembly_glb import GlbError, measure_glb
 from shapeforge.assembly_quality import AssemblyRequirements, evaluate_requirements
@@ -81,6 +82,55 @@ def _two_board_scene(lower: float, upper: float) -> dict[str, Any]:
         "size_m": [0.6, 0.04, 1.2],
         "warnings": [],
     }
+
+
+def test_relative_spans_use_placed_meshes_and_missing_ids_never_pass():
+    document = _two_board_scene(.4, .8)
+    rules = _requirements([
+        {"id": "ratio", "kind": "relative", "part": "upper", "axis": "z",
+         "terms": [{"part": "lower", "axis": "z", "factor": 2}]},
+        {"id": "sum", "kind": "relative", "axis": "z",
+         "terms": [{"part": "upper", "axis": "z"}, {"part": "lower", "axis": "z"}]},
+        {"id": "finish", "kind": "forbidden", "part": "upper", "pattern": "bands"},
+        {"id": "detail", "kind": "preference", "detail": "slightly curved"},
+        {"id": "limit", "kind": "range", "axis": "z", "min_m": 1.1, "max_m": 1.2},
+    ])
+    roles = {"upper": "board2", "lower": "board1"}
+    ok = evaluate_requirements(parse_scene_document(document), rules, role_map=roles)
+    assert ok["status"] == "ok"
+    assert _statuses(ok)["detail"] == "unverified"
+    document["instances"][1]["location"][2] += .02
+    changed = evaluate_requirements(parse_scene_document(document), rules, role_map=roles)
+    assert _statuses(changed) == {"ratio": "ok", "sum": "failed", "finish": "ok",
+                                  "detail": "unverified", "limit": "failed"}
+    missing = evaluate_requirements(parse_scene_document(document), _requirements([
+        {"id": "ghost", "kind": "count", "part": "typo", "count": 0},
+        {"id": "finish", "kind": "forbidden", "part": "typo", "pattern": "noise"},
+    ]))
+    assert _statuses(missing) == {"ghost": "failed", "finish": "failed"}
+    assert "typo" in missing["checks"][0]["detail"] and missing["available_designs"] == ["board1", "board2"]
+
+
+def test_replacing_cylinder_with_loft_preserves_role_and_feature():
+    doc = _round_part_scene([.06, .06, .5])
+    brief = build_design_brief("Handle", {"schema_version": 1, "role_map": {"grip": "handle"}})
+    rule = _requirements([{"id": "length", "kind": "exact", "part": "grip", "axis": "z", "meters": .5}])
+    for recipe in ({"op": "revolve", "radii": [1, 1]},
+                   {"op": "loft", "sections": [[0, 1, 1], [1, .85, .85]], "power": 2}):
+        doc["parts"][0]["geometry"] = _validate_geometry(
+            {"part": "handle", "method": "procedural", "base": {**recipe, "axis": "z", "segments": 24}},
+            doc["plan"]["parts"][0],
+        )
+        scene = parse_scene_document(doc)
+        verdict = evaluate_requirements(scene, rule, role_map=brief.project.role_map)
+        assert verdict["status"] == "ok"
+        record = design_record({"plan": doc["plan"], "part_geometries": doc["parts"],
+                                "part_materials": doc["parts"]}, brief)
+        assert record["designs"] == [{
+            "role_id": "grip", "design_id": "handle", "material_id": "handle:surface",
+            "features": [{"feature_id": "handle:base", "operation": recipe["op"]}],
+        }]
+        assert record["instances"] == [{"instance_id": "handle1", "design_id": "handle"}]
 
 
 def _round_part_scene(size: list[float]) -> dict[str, Any]:
@@ -228,16 +278,21 @@ def test_fit_record_is_checked_against_the_actual_mesh() -> None:
         parse_scene_document(tampered)
 
 
-def test_non_uniform_fit_is_recorded_when_it_distorts_a_circular_recipe() -> None:
+def test_non_uniform_fit_is_forbidden_for_new_turns_but_legacy_evidence_survives() -> None:
     part = {"id": "handle", "purpose": "round handle", "size_m": [0.06, 0.03, 0.5],
             "up": "+z", "front": "-y",
             "anchors": [{"id": "base", "position": [0.5, 0.5, 0.0], "normal": "-z"}]}
-    geometry = _validate_geometry(
-        {"part": "handle", "method": "procedural",
-         "base": {"op": "revolve", "axis": "z", "segments": 16, "profile": [[1, 0], [1, 1]]}},
-        part,
-    )
-    assert geometry["fit"]["distorts_section"] is True
+    base = {"op": "revolve", "axis": "z", "segments": 16, "profile": [[1, 0], [1, 1]]}
+    with pytest.raises(ValueError, match="ellipse"):
+        _validate_geometry({"part": "handle", "method": "procedural", "base": base}, part)
+
+    # Recreate an already saved v1 record independently of the new authoring validator.
+    unit, faces = build_part_operations([base])
+    geometry = {"method": "procedural", "operations": [base],
+                "vertices_m": [[x * .06, y * .03, z * .5] for x, y, z in unit],
+                "faces": [list(face) for face in faces],
+                "fit": {"mode": "per_axis", "scale": part["size_m"], "authored_extent": [1., 1., 1.],
+                        "distorts_section": True}}
     document = build_scene_document(
         "handle", {"name": "handle", "size_m": [0.06, 0.03, 0.5], "root": "h", "parts": [part],
                    "instances": [{"id": "h", "part": "handle"}], "joints": []},
@@ -253,7 +308,7 @@ def test_non_uniform_fit_is_recorded_when_it_distorts_a_circular_recipe() -> Non
 # ─── exported artifact ──────────────────────────────────────────────────────
 
 
-def _glb(nodes: list[tuple[str, list[list[float]], dict[str, Any]]]) -> bytes:
+def _glb(nodes: list[tuple[str, list[list[float]], dict[str, Any]]], *, shared_image: bytes = b"") -> bytes:
     """One GLB whose nodes carry explicit translation/rotation/scale."""
     binary = bytearray()
     accessors, views, entries = [], [], []
@@ -275,6 +330,11 @@ def _glb(nodes: list[tuple[str, list[list[float]], dict[str, Any]]]) -> bytes:
         "meshes": [{"primitives": [{"attributes": {"POSITION": index}, "mode": 4}]}
                    for index in range(len(entries))],
     }
+    if shared_image:
+        document["images"] = [{"bufferView": len(views)}] * 2
+        views.append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(shared_image)})
+        binary.extend(shared_image)
+        document["buffers"][0]["byteLength"] = len(binary)
     payload = json.dumps(document).encode()
     payload += b" " * (-len(payload) % 4)
     binary.extend(b"\x00" * (-len(binary) % 4))
@@ -296,6 +356,22 @@ def test_exported_glb_is_measured_in_scene_space_including_rotation(tmp_path: Pa
     )]))
     measured = measure_glb(path)
     assert measured.parts["inst_panel"] == pytest.approx((0.1, 0.2, 0.04), abs=1e-5)
+
+
+def test_count_shared_image_once_and_refuse_invalid_embedded_image(tmp_path: Path) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    pixels = BytesIO()
+    Image.new("RGB", (37, 19)).save(pixels, format="PNG")
+    path = tmp_path / "texture.glb"
+    nodes = [("tile", [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], {})]
+    path.write_bytes(_glb(nodes, shared_image=pixels.getvalue()))
+    assert measure_glb(path).texels == 37 * 19
+    path.write_bytes(_glb(nodes, shared_image=b"not an image"))
+    with pytest.raises(GlbError, match="invalid embedded image"):
+        measure_glb(path)
 
 
 def test_glb_without_position_data_is_rejected(tmp_path: Path) -> None:
@@ -325,7 +401,8 @@ def test_corpus_carries_the_a12_acceptance_cases() -> None:
     handle_requirements = AssemblyRequirements.model_validate(
         json.loads((corpus.parent / handle["requirements"]).read_text()),
     )
-    assert [check.kind for check in handle_requirements.checks] == ["size", "round"]
+    assert {check.axis for check in handle_requirements.checks if check.kind == "size"} == {"x", "y", "z"}
+    assert any(check.kind == "round" for check in handle_requirements.checks)
 
 
 def test_offline_rebuild_keeps_the_measured_joint_plane() -> None:

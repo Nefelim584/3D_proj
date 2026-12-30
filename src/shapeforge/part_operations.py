@@ -17,17 +17,26 @@ Unknown keys, unknown operations and out-of-range values are rejected.
 The caller owns topology, anchor and final-bound validation;
 this module enforces complexity before generating geometry so an operation
 list can never exceed :data:`MAX_VERTICES` or :data:`MAX_TRIANGLES`.
+
+The F10 compiler calls the trusted metric kernels :func:`metric_outline`,
+:func:`metric_extrude`, :func:`metric_revolve` and :func:`metric_loft`.
+They work in local metres and never fit the result to the part envelope; the
+compiler owns that mapping. Only a round section is centered in its own
+perpendicular plane, at the widest half-size, so its authored radii and widths
+stay unchanged.
 """
 
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from .assembly_budget import PROCEDURAL_LIMIT, RING_SEGMENTS, procedural_limit, revolve_profile_limit
 from .geometry import Mesh, Vec2, Vec3, extrude, lathe, polygon_area
+from .quality_profile import chord_error
 
 __all__ = [
     "MAX_OPERATIONS",
@@ -36,6 +45,13 @@ __all__ = [
     "MAX_VERTICES",
     "PartOperationsError",
     "build_part_operations",
+    "densify_operations",
+    "metric_extrude",
+    "metric_extrude_rings",
+    "metric_loft",
+    "metric_outline",
+    "metric_revolve",
+    "tessellation_provenance",
 ]
 
 MAX_VERTICES, MAX_TRIANGLES = PROCEDURAL_LIMIT
@@ -151,8 +167,14 @@ def _segments_touch(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool:
     )
 
 
-def _outline(value: object, max_points: int = MAX_OUTLINE_POINTS) -> tuple[Vec2, ...]:
-    """Validate and normalize a simple planar polygon to counter-clockwise order."""
+def _outline(
+    value: object, max_points: int = MAX_OUTLINE_POINTS, *, unit_square: bool = True,
+) -> tuple[Vec2, ...]:
+    """Validate and normalize a simple planar polygon to counter-clockwise order.
+
+    ``unit_square`` enforces the v1 normalized envelope; a metric outline keeps
+    its own local coordinates and is only checked for being a simple polygon.
+    """
     if (
         not isinstance(value, Sequence)
         or isinstance(value, (str, bytes))
@@ -161,9 +183,10 @@ def _outline(value: object, max_points: int = MAX_OUTLINE_POINTS) -> tuple[Vec2,
         raise PartOperationsError(f"outline must contain 3 to {max_points} points")
 
     points = [_pair(raw, f"outline[{i}]") for i, raw in enumerate(value)]
-    for i, (u, v) in enumerate(points):
-        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
-            raise PartOperationsError(f"outline[{i}] is outside the unit square")
+    if unit_square:
+        for i, (u, v) in enumerate(points):
+            if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+                raise PartOperationsError(f"outline[{i}] is outside the unit square")
 
     # An explicitly closed ring repeats its first point; drop that one copy.
     if len(points) > 1 and math.dist(points[0], points[-1]) <= _EPS:
@@ -222,8 +245,8 @@ def _outline(value: object, max_points: int = MAX_OUTLINE_POINTS) -> tuple[Vec2,
     return tuple(points)
 
 
-def _profile(value: object, segments: int) -> tuple[Vec2, ...]:
-    """Fit the supplied profile ratios to radius 0.5 and height 1."""
+def _profile_points(value: object, segments: int, hint: str) -> list[Vec2]:
+    """Validate an open meridian of radius/height pairs, without fitting it."""
     limit = revolve_profile_limit(segments)
     if (
         not isinstance(value, Sequence)
@@ -239,7 +262,7 @@ def _profile(value: object, segments: int) -> tuple[Vec2, ...]:
     for i, raw in enumerate(value):
         if isinstance(raw, str):
             raise PartOperationsError(
-                f"profile[{i}] is a string; write every point as a two-number array [radius,height]"
+                f"profile[{i}] is a string; write every point as a two-number array {hint}"
             )
         radius, height = _pair(raw, f"profile[{i}]")
         if radius < 0.0:
@@ -254,8 +277,43 @@ def _profile(value: object, segments: int) -> tuple[Vec2, ...]:
         if points[i][1] >= points[i + 1][1]:
             raise PartOperationsError(
                 f"profile heights must strictly increase; points {i} and {i + 1} have heights "
-                f"{points[i][1]:g} and {points[i + 1][1]:g}. Use one [radius,height] per level, bottom to top"
+                f"{points[i][1]:g} and {points[i + 1][1]:g}. Use one {hint} per level, bottom to top"
             )
+    return points
+
+
+def _metric_profile(value: object, segments: int) -> tuple[Vec2, ...]:
+    """Validate a physical ``[radius_m, height_m]`` profile without fitting it."""
+    points = _profile_points(value, segments, "[radius_m,height_m]")
+    max_radius = max(radius for radius, _ in points)
+    if max_radius <= 0.0:
+        raise PartOperationsError("profile needs at least one positive radius to enclose a volume")
+    if not math.isfinite(points[-1][1] - points[0][1]):
+        raise PartOperationsError("profile height span must be finite")
+    # Ring vertices reach ``2 * max_radius`` from the axis after centering, so a
+    # radius near the float limit would overflow a coordinate to infinity.
+    if not math.isfinite(2.0 * max_radius):
+        raise PartOperationsError(f"profile radius {max_radius:g} m is outside the supported range")
+    # An end thinner than the widest ring by this fraction lands within the
+    # duplicate/zero-area tolerance once the compiler normalizes its validation
+    # copy, whatever the part's real size. Closing it in one shared apex is the
+    # only manifold repair; an interior ring is rejected because it has none.
+    threshold = max_radius * _APEX_RATIO
+    for i, (radius, height) in enumerate(points):
+        if radius <= 0.0 or radius > threshold:
+            continue
+        if 0 < i < len(points) - 1:
+            raise PartOperationsError(
+                f"profile[{i}] radius {radius:g} m is too thin against the {max_radius:g} m widest "
+                f"ring to tessellate at {segments} segments"
+            )
+        points[i] = (0.0, height)
+    return tuple(points)
+
+
+def _profile(value: object, segments: int) -> tuple[Vec2, ...]:
+    """Fit the supplied profile ratios to radius 0.5 and height 1."""
+    points = _profile_points(value, segments, "[radius,height]")
     minimum = points[0][1]
     span = points[-1][1] - minimum
     if not math.isfinite(span):
@@ -442,6 +500,33 @@ def _samples(count: int) -> Iterator[tuple[float, float, float, float]]:
         yield s**3, 3 * s * s * t, 3 * s * t * t, t**3
 
 
+def _cubic_controls(curves: object, start: Vec2, label: str) -> list[Vec2]:
+    """Validate closed cubic Bézier segments and return start plus control points."""
+    if not isinstance(curves, (list, tuple)) or not 2 <= len(curves) <= 16:
+        raise PartOperationsError(f"{label}.curves must contain 2 to 16 cubic segments")
+    controls = [start]
+    for index, curve in enumerate(curves):
+        if not isinstance(curve, (list, tuple)) or len(curve) != 3:
+            raise PartOperationsError(f"curves[{index}] needs two control points and an endpoint")
+        controls.extend(_pair(point, f"curves[{index}][{i}]") for i, point in enumerate(curve))
+    if controls[-1] != start:
+        raise PartOperationsError(f"{label} must end at start to close the contour")
+    return controls
+
+
+def _sample_cubic(controls: Sequence[Vec2], steps: int, *, clamp: bool = False) -> list[Vec2]:
+    """Sample each cubic segment into its own local coordinates."""
+    weights = tuple(_samples(steps))
+    outline: list[Vec2] = []
+    for i in range(0, len(controls) - 1, 3):
+        (ax, ay), (bx, by), (cx, cy), (dx, dy) = controls[i:i + 4]
+        for a, b, c, d in weights:
+            u = a * ax + b * bx + c * cx + d * dx
+            v = a * ay + b * by + c * cy + d * dy
+            outline.append((min(1.0, u), min(1.0, v)) if clamp else (u, v))
+    return outline
+
+
 def _integer(value: object, label: str, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
         raise PartOperationsError(f"{label} must be an integer in [{minimum}, {maximum}]")
@@ -452,35 +537,21 @@ def _parse_curve_extrude(operation: Mapping[str, Any]) -> _Plan:
     _require_keys(operation, {"op", "axis", "start", "curves", "steps"}, "curve_extrude")
     axis = _axis(operation["axis"], "curve_extrude.axis")
     steps = _integer(operation["steps"], "curve_extrude.steps", 2, 12)
-    curves = operation["curves"]
-    if not isinstance(curves, (list, tuple)) or not 2 <= len(curves) <= 16:
-        raise PartOperationsError("curve_extrude.curves must contain 2 to 16 cubic segments")
-    if len(curves) * steps > _MAX_CURVE_POINTS:
-        raise PartOperationsError(f"curve_extrude exceeds {_MAX_CURVE_POINTS} outline samples")
     start = _pair(operation["start"], "curve_extrude.start")
-    controls = [start]
-    for index, curve in enumerate(curves):
-        if not isinstance(curve, (list, tuple)) or len(curve) != 3:
-            raise PartOperationsError(f"curves[{index}] needs two control points and an endpoint")
-        controls.extend(_pair(point, f"curves[{index}][{i}]") for i, point in enumerate(curve))
-    if controls[-1] != start:
-        raise PartOperationsError("curve_extrude must end at start to close the contour")
+    controls = _cubic_controls(operation["curves"], start, "curve_extrude")
+    if (len(controls) - 1) // 3 * steps > _MAX_CURVE_POINTS:
+        raise PartOperationsError(f"curve_extrude exceeds {_MAX_CURVE_POINTS} outline samples")
     # Normalize once before sampling so arbitrary input units don't affect the curve check.
     low_u, low_v = min(u for u, _ in controls), min(v for _, v in controls)
     span = max(max(u for u, _ in controls) - low_u, max(v for _, v in controls) - low_v)
     if not 0.0 < span < math.inf:
         raise PartOperationsError("curve_extrude needs a finite, nonzero control envelope")
     controls = [((u - low_u) / span, (v - low_v) / span) for u, v in controls]
-    weights = tuple(_samples(steps))
-    outline = []
-    for i in range(0, len(controls) - 1, 3):
-        (ax, ay), (bx, by), (cx, cy), (dx, dy) = controls[i:i + 4]
-        for a, b, c, d in weights:
-            outline.append((
-                min(1.0, a * ax + b * bx + c * cx + d * dx),
-                min(1.0, a * ay + b * by + c * cy + d * dy),
-            ))
-    return _Plan(kind="extrude", axis=axis, points=_outline(outline, _MAX_CURVE_POINTS))
+    return _Plan(
+        kind="extrude",
+        axis=axis,
+        points=_outline(_sample_cubic(controls, steps, clamp=True), _MAX_CURVE_POINTS),
+    )
 
 
 def _parse_revolve(operation: Mapping[str, Any]) -> _Plan:
@@ -518,18 +589,19 @@ def _parse_loft(operation: Mapping[str, Any]) -> _Plan:
         sections.append((z, width, depth))
     if sections[0][0] != 0.0 or sections[-1][0] != 1.0:
         raise PartOperationsError("loft must have its first and final sections at heights 0 and 1")
-    wave = None
-    if "wave" in operation:
-        wave_data = operation["wave"]
-        if not isinstance(wave_data, Mapping):
-            raise PartOperationsError("loft.wave must have count and amount")
-        _require_keys(wave_data, {"count", "amount"}, "loft.wave")
-        count = _integer(wave_data["count"], "loft.wave.count", 2, segments // 4)
-        amount = _number(wave_data["amount"], "loft.wave.amount")
-        if not 0 < amount <= 0.2:
-            raise PartOperationsError("loft.wave.amount must be in (0, 0.2]")
-        wave = count, amount
+    wave = _wave(operation["wave"], segments) if "wave" in operation else None
     return _Plan(kind="loft", axis=axis, sections=tuple(sections), segments=segments, power=power, wave=wave)
+
+
+def _wave(value: object, segments: int) -> tuple[int, float]:
+    if not isinstance(value, Mapping):
+        raise PartOperationsError("loft.wave must have count and amount")
+    _require_keys(value, {"count", "amount"}, "loft.wave")
+    count = _integer(value["count"], "loft.wave.count", 2, segments // 4)
+    amount = _number(value["amount"], "loft.wave.amount")
+    if not 0 < amount <= 0.2:
+        raise PartOperationsError("loft.wave.amount must be in (0, 0.2]")
+    return count, amount
 
 
 def _parse_round(operation: Mapping[str, Any], op: str) -> tuple[float, int]:
@@ -686,20 +758,26 @@ def _build_revolve(points: tuple[Vec2, ...], axis: str, segments: int) -> tuple[
     return vertices, faces
 
 
-def _build_loft(plan: _Plan, segments: int) -> tuple[list[Vec3], list[Face]]:
+def _loft_rim(power: float, wave: tuple[int, float] | None, segments: int) -> list[Vec2]:
+    """Unit-section superellipse offsets, optionally modulated by the radial wave."""
     rim = []
-    exponent = 2.0 / plan.power
+    exponent = 2.0 / power
     for i in range(segments):
         angle = math.tau * i / segments
         c, s = math.cos(angle), math.sin(angle)
         # Snap the cardinal axes before taking a fractional power.
         u = 0.0 if abs(c) < _EPS else math.copysign(abs(c)**exponent, c)
         v = 0.0 if abs(s) < _EPS else math.copysign(abs(s)**exponent, s)
-        if plan.wave is not None:
-            count, amount = plan.wave
+        if wave is not None:
+            count, amount = wave
             modulation = (1.0 + amount * math.cos(angle * count)) / (1.0 + amount)
             u, v = u * modulation, v * modulation
         rim.append((u / 2, v / 2))
+    return rim
+
+
+def _build_loft(plan: _Plan, segments: int) -> tuple[list[Vec3], list[Face]]:
+    rim = _loft_rim(plan.power, plan.wave, segments)
     vertices = [
         _cycle((0.5 + u * width, 0.5 + v * depth, z), plan.axis)
         for z, width, depth in plan.sections for u, v in rim
@@ -779,14 +857,95 @@ def prepare_assembly_operations(operations: list[dict[str, Any]]) -> list[dict[s
         parsed.append((float(point[0]), float(point[1])))
     u, v = zip(*parsed, strict=True)
     low_u, low_v = min(u), min(v)
-    span = max(max(u) - low_u, max(v) - low_v)
+    span_u, span_v = max(u) - low_u, max(v) - low_v
+    span = max(span_u, span_v)
     if not 0.0 < span < math.inf:
         raise PartOperationsError(
             "extrude.outline must have finite nonzero size; give distinct perimeter corners, "
             "not repeated dimensions. For a rectangle use [[0,0],[1,0],[1,1],[0,1]]"
         )
+    if span_u <= _EPS or span_v <= _EPS:
+        raise PartOperationsError(
+            "extrude.outline is degenerate (zero span along u or v): every point lies on one line. "
+            "Give >=3 non-collinear 2D corners spanning both u and v (e.g. [[0,0],[1,0],[1,1],[0,1]])"
+        )
     outline = [[(x - low_u) / span, (y - low_v) / span] for x, y in parsed]
     return [{**base, "outline": outline}, *operations[1:]]
+
+
+def densify_operations(
+    operations: list[dict[str, Any]], size_m: Sequence[float], tessellation: Any,
+) -> list[dict[str, Any]]:
+    """Let the profile's chord tolerance raise the ring count of a round recipe.
+
+    The radius is the real section radius in metres, not the normalized one, so
+    the tolerance means the same thing on a 6 cm handle and a 2 m column. A
+    recipe's own ``segments`` stays a floor: the policy may add rings, never
+    remove the density the author asked for. A count that would leave the
+    allowed set or exceed the part budget is reported rather than clamped, so a
+    silently coarser part cannot pass as the requested density.
+    """
+    if not tessellation.derive_from_chord or not operations:
+        return operations
+    base = operations[0]
+    if not isinstance(base, Mapping) or base.get("op") not in ("revolve", "loft"):
+        return operations
+    segments = base.get("segments")
+    if isinstance(segments, bool) or not isinstance(segments, int):
+        return operations
+    axis = _axis(base.get("axis"), f"{base['op']}.axis")
+    section = tuple(index for index, name in enumerate("xyz") if name != axis)
+    if len(section) != 2:
+        return operations
+    # A round section's largest real half-extent is the radius the tolerance applies to.
+    radius_m = 0.5 * max(size_m[index] for index in section)
+    chosen = max(segments, _rings_for(radius_m, tessellation))
+    if chosen not in RING_SEGMENTS:
+        raise PartOperationsError(
+            f"{base['op']} at {radius_m:.4f}m needs {chosen} rings for the "
+            f"{tessellation.chord_error_m}m tolerance, which the enforced profile does not allow"
+        )
+    return [{**base, "segments": chosen}, *operations[1:]]
+
+
+def _rings_for(radius_m: float, tessellation: Any) -> int:
+    """Densest allowed ring count meeting the tolerance; the densest allowed if none does.
+
+    A part too large for the tolerance cannot be drawn finer than the profile
+    allows, so the shortfall is returned as data by
+    :func:`tessellation_provenance` instead of silently passing as the target.
+    """
+    for candidate in tessellation.segments:
+        if chord_error(radius_m, candidate) <= tessellation.chord_error_m:
+            return candidate
+    return tessellation.segments[-1]
+
+
+def tessellation_provenance(
+    operations: list[dict[str, Any]], size_m: Sequence[float], tessellation: Any,
+) -> dict[str, Any] | None:
+    """Record what the policy achieved, so a missed tolerance is never invisible."""
+    if not tessellation.derive_from_chord or not operations:
+        return None
+    base = operations[0]
+    if not isinstance(base, Mapping) or base.get("op") not in ("revolve", "loft"):
+        return None
+    segments = base.get("segments")
+    if isinstance(segments, bool) or not isinstance(segments, int) or segments not in RING_SEGMENTS:
+        return None
+    axis = _axis(base.get("axis"), f"{base['op']}.axis")
+    section = tuple(index for index, name in enumerate("xyz") if name != axis)
+    if len(section) != 2:
+        return None
+    radius_m = 0.5 * max(size_m[index] for index in section)
+    achieved = chord_error(radius_m, segments)
+    result: dict[str, Any] = {
+        "segments": segments, "radius_m": radius_m,
+        "chord_error_m": achieved, "target_chord_error_m": tessellation.chord_error_m,
+    }
+    if achieved > tessellation.chord_error_m:
+        result["shortfall"] = True
+    return result
 
 
 def validate_assembly_operations(operations: list[dict[str, Any]]) -> str:
@@ -821,3 +980,274 @@ def build_part_operations(operations: object) -> tuple[tuple[Vec3, ...], tuple[F
     if not all(0.0 <= coordinate <= 1.0 for vertex in vertices for coordinate in vertex):
         raise PartOperationsError("operations produced geometry outside the unit cube")
     return tuple(vertices), tuple(faces)
+
+
+# --------------------------------------------------------------------------- metric kernels
+
+
+def metric_outline(params: dict[str, Any]) -> tuple[Vec2, ...]:
+    """Validate a planar outline in local metres.
+
+    Accepts either ``{"outline": [[u, v], ...]}`` or the closed cubic Bézier
+    form ``{"start": [u, v], "curves": [...], "steps": n}``. Coordinates are
+    kept exactly as authored: no fit to a unit box and no translation. An open
+    Bézier path is rejected because it cannot bound a face.
+    """
+    if not isinstance(params, Mapping):
+        raise PartOperationsError("metric outline parameters must be an object")
+    if "outline" in params:
+        _require_keys(params, {"outline"}, "metric outline")
+        return _outline(params["outline"], unit_square=False)
+    _require_keys(params, {"start", "curves", "steps"}, "metric outline")
+    start = _pair(params["start"], "outline.start")
+    steps = _integer(params["steps"], "outline.steps", 2, 12)
+    controls = _cubic_controls(params["curves"], start, "metric outline")
+    if (len(controls) - 1) // 3 * steps > _MAX_CURVE_POINTS:
+        raise PartOperationsError(f"metric outline exceeds {_MAX_CURVE_POINTS} contour samples")
+    return _outline(_sample_cubic(controls, steps), _MAX_CURVE_POINTS, unit_square=False)
+
+
+def _check_metric_vertices(vertices: Sequence[Vec3], label: str) -> None:
+    """Every kernel promises finite local metres; a float overflow is a range error."""
+    if not all(math.isfinite(coordinate) for vertex in vertices for coordinate in vertex):
+        raise PartOperationsError(f"{label} produced non-finite coordinates; request a smaller part")
+
+
+def _metric_edge(value: object, label: str, depth: float) -> tuple[float, int] | None:
+    """Validate one cap treatment: ``None`` or ``[amount_m, steps]``."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise PartOperationsError(f"{label} must be [amount_m, steps] or null")
+    steps = value[1]
+    if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 8:
+        raise PartOperationsError(f"{label} steps must be an integer in [1, 8]")
+    amount = _number(value[0], f"{label} amount_m")
+    if not _EPS < amount < depth - _EPS:
+        raise PartOperationsError(
+            f"{label} amount_m must be a positive length shorter than depth; "
+            f"got {amount:g} for depth {depth:g}"
+        )
+    return amount, steps
+
+
+def _cap_sections(
+    points: list[Vec2], amount: float, steps: int, *, top: bool, depth: float,
+) -> list[tuple[list[Vec2], float]]:
+    """Rings of one treated cap, from its flat face toward the straight wall."""
+    inner = _inset_convex(points, amount)
+    sections: list[tuple[list[Vec2], float]] = [(inner, 0.0)]
+    for i in range(1, steps):
+        angle = math.pi / 2 * i / steps
+        t = math.sin(angle)
+        sections.append((
+            [(u + (x - u) * t, v + (y - v) * t) for (u, v), (x, y) in zip(inner, points, strict=True)],
+            amount * (1.0 - math.cos(angle)),
+        ))
+    sections.append((list(points), amount))
+    if top:
+        return [(section, depth - height) for section, height in reversed(sections)]
+    return sections
+
+
+def metric_extrude(
+    points: tuple[Vec2, ...],
+    axis: str,
+    depth: float,
+    start: tuple[float, int] | None,
+    end: tuple[float, int] | None,
+) -> tuple[list[Vec3], list[Face]]:
+    """Extrude metric points over ``[0, depth]`` along ``axis``.
+
+    ``start`` and ``end`` independently chamfer (``steps=1``) or round
+    (``steps>1``) a cap with a physical ``amount_m`` inset. The vertex count is
+    ``len(points) * (2 + start_steps + end_steps)`` and the face count is
+    ``2 * vertices - 4``, so the compiler can bound cost before calling.
+    """
+    outline = list(_outline(points, _MAX_CURVE_POINTS, unit_square=False))
+    axis = _axis(axis, "extrude.axis")
+    depth = _number(depth, "extrude.depth")
+    if depth <= _EPS:
+        raise PartOperationsError("extrude.depth must be a positive length in meters")
+
+    start_edge = _metric_edge(start, "extrude.start", depth)
+    end_edge = _metric_edge(end, "extrude.end", depth)
+    if start_edge is not None and end_edge is not None and start_edge[0] + end_edge[0] >= depth - _EPS:
+        raise PartOperationsError(
+            "extrude.start and extrude.end bevels leave no straight side; "
+            "reduce amount_m or increase depth"
+        )
+
+    sections: list[tuple[list[Vec2], float]] = []
+    if start_edge is None:
+        sections.append((outline, 0.0))
+    else:
+        sections.extend(_cap_sections(outline, *start_edge, top=False, depth=depth))
+    if end_edge is None:
+        sections.append((outline, depth))
+    else:
+        sections.extend(_cap_sections(outline, *end_edge, top=True, depth=depth))
+
+    count = len(outline)
+    vertices = [_cycle((u, v, height), axis) for section, height in sections for u, v in section]
+    faces: list[Face] = []
+    faces.extend((a, c, b) for a, b, c in _triangulate_polygon(sections[0][0]))
+    top_offset = (len(sections) - 1) * count
+    faces.extend((top_offset + a, top_offset + b, top_offset + c)
+                 for a, b, c in _triangulate_polygon(sections[-1][0]))
+    faces.extend(_ring_sides(count, len(sections)))
+    _check_metric_vertices(vertices, "metric extrude")
+    return vertices, faces
+
+
+def _cap_triangles(rings: tuple[tuple[Vec2, ...], ...], points: list[Vec2]) -> list[Face]:
+    """Triangulate verified rings without welding, adding points, or losing a contact."""
+    import manifold3d
+
+    # Disabling the convex fan also preserves authored collinear vertices at contacts.
+    raw = manifold3d.triangulate(rings, allow_convex=False)
+    if len(raw) != len(points) + 2 * (len(rings) - 1) - 2:
+        raise PartOperationsError("cap triangulation changed the boundary vertex count")
+    triangles: list[Face] = []
+    areas = []
+    edges: Counter[tuple[int, int]] = Counter()
+    for row in raw:
+        a, b, c = map(int, row)
+        if min(a, b, c) < 0 or max(a, b, c) >= len(points):
+            raise PartOperationsError("cap triangulation returned an unknown vertex")
+        area = _cross(points[a], points[b], points[c])
+        if area <= 0:
+            raise PartOperationsError("cap triangulation produced a degenerate or reversed triangle")
+        areas.append(area)
+        triangles.append((a, b, c))
+        edges.update(((a, b), (b, c), (c, a)))
+
+    # Twice the signed area, relative to each ring's first point for small
+    # profiles far from the origin. Holes have negative area by construction.
+    expected = math.fsum(_cross(ring[0], ring[i - 1], ring[i]) for ring in rings for i in range(2, len(ring)))
+    if not math.isclose(math.fsum(areas), expected, rel_tol=1e-9):
+        raise PartOperationsError("cap triangle area differs from profile minus holes")
+    offset = 0
+    for ring in rings:
+        for i in range(len(ring)):
+            a, b = offset + i, offset + (i + 1) % len(ring)
+            if edges.pop((a, b), 0) != 1 or (b, a) in edges:
+                raise PartOperationsError("cap triangulation lost a profile boundary")
+        offset += len(ring)
+    if any(n != 1 or edges[b, a] != 1 for (a, b), n in edges.items()):
+        raise PartOperationsError("cap triangulation has an unpaired internal edge")
+    return triangles
+
+
+def metric_extrude_rings(
+    rings: tuple[tuple[Vec2, ...], ...], axis: str, low: float, high: float,
+) -> tuple[list[Vec3], list[Face], list[str], dict[str, list[int]]]:
+    """Build the two ends from the same constrained cap; holes wind opposite the exterior.
+
+    Only called after Profile2D validation, sampling and the full graph's cost check.
+    """
+    points = [point for ring in rings for point in ring]
+    count = len(points)
+    cap = _cap_triangles(rings, points)
+    vertices = [_cycle((u, v, h), axis) for h in (low, high) for u, v in points]
+    faces = [(a, c, b) for a, b, c in cap]
+    faces.extend((a + count, b + count, c + count) for a, b, c in cap)
+    labels = ["cap:start"] * len(cap) + ["cap:end"] * len(cap)
+    curves = {}
+    offset = 0
+    for index, ring in enumerate(rings):
+        wall = "wall:outer" if not index else f"hole:{index - 1}"
+        for side, base in (("start", offset), ("end", offset + count)):
+            curves[f"{wall}:{side}"] = [*range(base, base + len(ring)), base]
+        for i in range(len(ring)):
+            a, b = offset + i, offset + (i + 1) % len(ring)
+            faces.extend(((a, b, b + count), (a, b + count, a + count)))
+            labels.extend((wall, wall))
+        offset += len(ring)
+    return vertices, faces, labels, curves
+
+
+def metric_revolve(profile: list[list[float]], axis: str, segments: int) -> tuple[list[Vec3], list[Face]]:
+    """Revolve a physical ``[radius_m, height_m]`` profile around ``axis``.
+
+    Heights stay absolute and radii keep their authored metres. The profile's
+    widest ring sets the perpendicular centering at ``(max_radius, max_radius)``,
+    so the solid's perpendicular extent starts at zero instead of being fit.
+    """
+    axis = _axis(axis, "revolve.axis")
+    segments = _segments(segments, "revolve.segments")
+    points = _metric_profile(profile, segments)
+    max_radius = max(radius for radius, _ in points)
+    base = points[0][1]
+    # ``lathe`` requires its profile to start at z=0; the shared base is added
+    # back below so the authored absolute heights survive unchanged.
+    local = lathe([(radius, height - base) for radius, height in points], segments)
+    vertices = [
+        _cycle((u + max_radius, v + max_radius, w + base), axis) for u, v, w in local.vertices
+    ]
+    faces: list[Face] = []
+    for face in local.faces:
+        if len(face) == 3:
+            faces.append((face[0], face[1], face[2]))
+        elif len(face) == 4:
+            a, b, c, d = face
+            faces.append((a, b, c))
+            faces.append((a, c, d))
+        else:  # lathe only emits triangles and quads.
+            raise PartOperationsError("revolve produced an unexpected face")
+    _check_metric_vertices(vertices, "metric revolve")
+    return vertices, faces
+
+
+def metric_loft(params: dict[str, Any]) -> tuple[list[Vec3], list[Face]]:
+    """Loft physical sections ``[height_m, full_width_m, full_depth_m]``.
+
+    Heights are absolute and only need to strictly increase. The perpendicular
+    plane is centered at half the widest section's full width and depth, so a
+    section keeps its authored size instead of being fit to a unit box.
+    """
+    if not isinstance(params, Mapping):
+        raise PartOperationsError("loft parameters must be an object")
+    keys = {"axis", "sections", "power", "segments"}
+    _require_keys(params, keys | {"wave"} if "wave" in params else keys, "loft")
+    axis = _axis(params["axis"], "loft.axis")
+    segments = _segments(params["segments"], "loft.segments")
+    power = _number(params["power"], "loft.power")
+    if not 2.0 <= power <= 8.0:
+        raise PartOperationsError("loft.power must be in [2, 8]")
+    raw_sections = params["sections"]
+    if not isinstance(raw_sections, (list, tuple)) or not 2 <= len(raw_sections) <= _MAX_LOFT_SECTIONS:
+        raise PartOperationsError(f"loft.sections must contain 2 to {_MAX_LOFT_SECTIONS} sections")
+    sections: list[Vec3] = []
+    for i, raw in enumerate(raw_sections):
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+            raise PartOperationsError(f"sections[{i}] must be [height_m, width_m, depth_m]")
+        height, width, depth = (_number(x, f"sections[{i}]") for x in raw)
+        if width <= _EPS or depth <= _EPS:
+            raise PartOperationsError(f"sections[{i}] needs positive width and depth in meters")
+        if sections and height <= sections[-1][0]:
+            raise PartOperationsError("loft section heights must strictly increase")
+        sections.append((height, width, depth))
+    if not math.isfinite(sections[-1][0] - sections[0][0]):
+        raise PartOperationsError("loft height span must be finite")
+
+    wave = _wave(params["wave"], segments) if "wave" in params else None
+    rim = _loft_rim(power, wave, segments)
+    center_u = max(width for _, width, _ in sections) / 2
+    center_v = max(depth for _, _, depth in sections) / 2
+    vertices = [
+        _cycle((center_u + u * width, center_v + v * depth, z), axis)
+        for z, width, depth in sections for u, v in rim
+    ]
+    bottom, top = len(vertices), len(vertices) + 1
+    vertices.extend((
+        _cycle((center_u, center_v, sections[0][0]), axis),
+        _cycle((center_u, center_v, sections[-1][0]), axis),
+    ))
+    faces = list(_ring_sides(segments, len(sections)))
+    upper = bottom - segments
+    for i in range(segments):
+        j = (i + 1) % segments
+        faces.extend(((bottom, j, i), (top, upper + i, upper + j)))
+    _check_metric_vertices(vertices, "metric loft")
+    return vertices, faces

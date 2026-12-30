@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "seeds": [42],
+  "holdout": ["inverted-support", "organic-neck", "relief-pattern"],
+  "exclusions": {},
+  "cases": {
+    "plaque-single": {
+      "required": "Single black plaque, specified XYZ spans",
+      "allowed": "Edge profile and gloss",
+      "absent": "Separate mounts",
+      "views": ["front", "side"]
+    },
+    "table-four-legs": {
+      "required": "Top supported from below by four grounded legs; overall XYZ",
+      "allowed": "Cross sections and finish",
+      "absent": "Floating legs",
+      "views": ["front", "below", "side"]
+    },
+    "stool-four-legs": {
+      "required": "Four corner supports, thin seat, specified height; oiled oak needs visual review",
+      "allowed": "Grain direction, edge rounding",
+      "absent": "Backrest",
+      "views": ["above", "below", "front", "surface close-up"]
+    },
+    "bench-asymmetry": {
+      "required": "A thin backrest with an asymmetric left offset and specified width",
+      "allowed": "Support layout and finish",
+      "absent": "Right-side mirror extension",
+      "views": ["front", "above"]
+    },
+    "panel-joint-middle": {
+      "required": "Two equal boards in contact at 0.60 m",
+      "allowed": "Depth and finish",
+      "absent": "Gap or overlap",
+      "views": ["front", "joint close-up"]
+    },
+    "panel-joint-end": {
+      "required": "0.10 m lower board and 1.10 m upper board in contact",
+      "allowed": "Depth and finish",
+      "absent": "Mid-height joint",
+      "views": ["front", "joint close-up"]
+    },
+    "panel-joint-shift": {
+      "required": "Horizontal joint at 0.10 m measured independently of estimated board heights",
+      "allowed": "Depth and finish",
+      "absent": "Mid-height joint",
+      "views": ["front", "joint close-up"]
+    },
+    "console-dimensions": {
+      "required": "Four grounded supports; exact envelope within size tolerances",
+      "allowed": "Top thickness and finish",
+      "absent": "Overhanging geometry outside the envelope",
+      "views": ["above", "front", "side", "below"]
+    },
+    "table-glossy-white": {
+      "required": "White glossy top and four legs; gloss needs visual review",
+      "allowed": "Leg color and section",
+      "absent": "Colored coating on the top",
+      "views": ["above", "below", "grazing light"]
+    },
+    "shelves-five": {
+      "required": "Five horizontal shelves and two side rails",
+      "allowed": "Spacing and finish",
+      "absent": "Sixth shelf",
+      "views": ["front", "side"]
+    },
+    "column-single": {
+      "required": "Single tall column with square footprint, light grey paint",
+      "allowed": "Subtle bevels",
+      "absent": "Separate base plate",
+      "views": ["above", "front"]
+    },
+    "round-handle": {
+      "required": "Circular transverse section, 0.50 m length, nominal 0.06 m diameter",
+      "allowed": "Wood species and grain",
+      "absent": "Elliptical or square grip",
+      "views": ["axial", "side"]
+    },
+    "taper-panel": {
+      "required": "Width varies linearly with height, straight left edge checked visually",
+      "allowed": "Thickness and finish",
+      "absent": "Symmetric narrowing or vertical right edge",
+      "views": ["front", "section"]
+    },
+    "tee-finish": {
+      "required": "T joint, distinct finishes assigned to the correct parts",
+      "allowed": "Edge treatment",
+      "absent": "Coating transferred to the neighboring part",
+      "views": ["front", "joint close-up"]
+    },
+    "open-bore": {
+      "required": "Unobstructed through opening",
+      "allowed": "Outer surface finish",
+      "absent": "Cap or membrane blocking the bore",
+      "views": ["axial", "section"]
+    },
+    "organic-neck": {
+      "required": "Organic transition through a narrower section",
+      "allowed": "Profile interpolation and finish",
+      "absent": "Straight constant-width replacement",
+      "views": ["front", "side", "section"]
+    },
+    "cushion-seam": {
+      "required": "Soft rounded form with a geometric seam",
+      "allowed": "Fabric color and weave",
+      "absent": "Smooth uninterrupted edge in the seam region",
+      "views": ["side", "seam close-up", "grazing light"]
+    },
+    "relief-pattern": {
+      "required": "Contrasting pattern and fine surface relief",
+      "allowed": "Pattern phase",
+      "absent": "Zero-contrast pattern",
+      "views": ["surface close-up", "grazing light"]
+    },
+    "inverted-support": {
+      "required": "Support below the supported element",
+      "allowed": "Surface finish",
+      "absent": "Inverted support",
+      "views": ["front", "side", "below"]
+    }
+  }
+}

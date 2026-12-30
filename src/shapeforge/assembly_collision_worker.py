@@ -108,7 +108,7 @@ def evaluate(request: CollisionRequest) -> dict[str, object]:
             return cached
         design = request.designs[part]
         try:
-            solid = manifold3d.Manifold(manifold3d.Mesh64(design.vertices, design.faces))
+            solid = design.native_solid()
             volume = float(solid.volume())
         except manifold3d.ManifoldError as exc:
             raise _Failure("design", part, None, f"{type(exc).__name__}: {exc}") from exc
@@ -200,6 +200,11 @@ def main() -> int:
     payload = _read_request(MAX_REQUEST_BYTES)
     if payload is None:
         _report({**_error("request", None, None, "request is not bounded JSON"), LIMITS_KEY: limits})
+        return 0
+    if payload.get("kind") == "boolean":
+        from shapeforge.boolean_worker import respond
+
+        sys.stdout.buffer.write(respond(payload, limits))
         return 0
     try:
         request = parse_request(payload)

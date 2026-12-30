@@ -10,6 +10,10 @@ from shapeforge.part_operations import (
     MAX_VERTICES,
     PartOperationsError,
     build_part_operations,
+    metric_extrude,
+    metric_loft,
+    metric_outline,
+    metric_revolve,
 )
 
 SQUARE = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
@@ -438,3 +442,296 @@ def test_loft_waves_change_silhouette_without_moving_cap_anchors():
         build_part_operations([{**loft, "wave": {"count": 9, "amount": .1}}])
     with pytest.raises(PartOperationsError, match="strictly increase"):
         build_part_operations([{**loft, "sections": [[0, 1, 1], [0, 1, 1], [1, 1, 1]]}])
+
+
+# --------------------------------------------------------------------------- metric kernels
+
+# A rectangle in local metres, deliberately off the origin.
+PANEL = ((0.1, 0.2), (0.5, 0.2), (0.5, 0.6), (0.1, 0.6))
+
+
+def _assert_metric_closed(vertices, faces):
+    """Closure and orientation without the unit-cube assumption of v1."""
+    directed: Counter[tuple[int, int]] = Counter()
+    for a, b, c in faces:
+        assert len({a, b, c}) == 3
+        directed[(a, b)] += 1
+        directed[(b, c)] += 1
+        directed[(c, a)] += 1
+    for edge, count in directed.items():
+        assert count == 1, f"directed edge {edge} is used {count} times"
+        assert directed[(edge[1], edge[0])] == 1, f"edge {edge} has no opposite"
+    assert _volume(vertices, faces) > 0
+
+
+def test_metric_outline_keeps_local_metres_without_fitting_or_translating():
+    outline = metric_outline({"outline": [[0.1, 0.2], [0.5, 0.2], [0.5, 0.6], [0.1, 0.6]]})
+    assert outline == PANEL
+
+    # A two-metre part is legal in local metres; a v1 recipe would reject it.
+    large = metric_outline({"outline": [[0.0, 0.0], [2.5, 0.0], [2.5, 1.0], [0.0, 1.0]]})
+    assert max(u for u, _ in large) == 2.5 and max(v for _, v in large) == 1.0
+
+    # Clockwise input is normalized in place without moving any corner.
+    reversed_outline = metric_outline({"outline": [list(point) for point in reversed(PANEL)]})
+    assert set(reversed_outline) == set(PANEL)
+
+
+def test_metric_outline_samples_a_closed_bezier_in_metres():
+    radius, center = 0.2, 0.3
+    k = 0.5523 * radius
+    curves = [
+        [[center + radius, center + k], [center + k, center + radius], [center, center + radius]],
+        [[center - k, center + radius], [center - radius, center + k], [center - radius, center]],
+        [[center - radius, center - k], [center - k, center - radius], [center, center - radius]],
+        [[center + k, center - radius], [center + radius, center - k], [center + radius, center]],
+    ]
+    outline = metric_outline({"start": [center + radius, center], "curves": curves, "steps": 8})
+    assert min(u for u, _ in outline) == pytest.approx(center - radius)
+    assert max(u for u, _ in outline) == pytest.approx(center + radius)
+    assert min(v for _, v in outline) == pytest.approx(center - radius)
+    assert max(v for _, v in outline) == pytest.approx(center + radius)
+    assert not any(u > 1.0 or v > 1.0 for u, v in outline)
+
+
+def test_metric_outline_rejects_an_open_bezier_contour():
+    curves = [
+        [[0.4, 0.0], [0.4, 0.4], [0.0, 0.4]],
+        [[0.0, 0.4], [0.0, 0.4], [0.4, 0.4]],
+    ]
+    with pytest.raises(PartOperationsError, match="end at start"):
+        metric_outline({"start": [0.0, 0.0], "curves": curves, "steps": 4})
+
+
+def test_metric_extrude_keeps_metres_and_bevels_one_cap():
+    amount = 0.02
+    vertices, faces = metric_extrude(PANEL, "z", 0.5, (amount, 1), None)
+    _assert_metric_closed(vertices, faces)
+    assert (len(vertices), len(faces)) == (len(PANEL) * 3, 2 * len(PANEL) * 3 - 4)
+
+    assert min(z for _, _, z in vertices) == 0.0
+    assert max(z for _, _, z in vertices) == 0.5
+    assert max(x for x, _, _ in vertices) == 0.5
+    assert min(y for _, y, _ in vertices) == 0.2
+
+    # The untreated cap is the full outline; the chamfered one is inset in metres.
+    assert {(x, y) for x, y, z in vertices if z == 0.0} == {
+        (0.1 + amount, 0.2 + amount),
+        (0.5 - amount, 0.2 + amount),
+        (0.5 - amount, 0.6 - amount),
+        (0.1 + amount, 0.6 - amount),
+    }
+    assert {(x, y) for x, y, z in vertices if z == 0.5} == set(PANEL)
+
+    area = polygon_area(list(PANEL))
+    inset = (0.4 - 2 * amount) * (0.4 - 2 * amount)
+    chamfer = amount / 3 * (area + math.sqrt(area * inset) + inset)
+    assert _volume(vertices, faces) == pytest.approx(area * (0.5 - amount) + chamfer)
+
+
+def test_metric_extrude_bevels_both_caps_independently():
+    start, end = 0.02, 0.03
+    vertices, faces = metric_extrude(PANEL, "z", 0.5, (start, 1), (end, 1))
+    _assert_metric_closed(vertices, faces)
+    assert (len(vertices), len(faces)) == (len(PANEL) * 4, 2 * len(PANEL) * 4 - 4)
+
+    assert {(x, y) for x, y, z in vertices if z == 0.0} == {
+        (0.1 + start, 0.2 + start),
+        (0.5 - start, 0.2 + start),
+        (0.5 - start, 0.6 - start),
+        (0.1 + start, 0.6 - start),
+    }
+    assert {(x, y) for x, y, z in vertices if z == 0.5} == {
+        (0.1 + end, 0.2 + end),
+        (0.5 - end, 0.2 + end),
+        (0.5 - end, 0.6 - end),
+        (0.1 + end, 0.6 - end),
+    }
+    # The straight band keeps the full authored outline at both intermediate levels.
+    for height in (start, 0.5 - end):
+        assert {(x, y) for x, y, z in vertices if z == pytest.approx(height)} == set(PANEL)
+
+
+def test_metric_extrude_rounds_one_cap_with_steps():
+    vertices, faces = metric_extrude(PANEL, "z", 0.5, None, (0.05, 3))
+    _assert_metric_closed(vertices, faces)
+    assert (len(vertices), len(faces)) == (len(PANEL) * 5, 2 * len(PANEL) * 5 - 4)
+    assert {round(z, 12) for _, _, z in vertices} == {
+        0.0,
+        round(0.5 - 0.05, 12),
+        round(0.5 - 0.05 * (1 - math.cos(math.pi / 6)), 12),
+        round(0.5 - 0.05 * (1 - math.cos(math.pi / 3)), 12),
+        0.5,
+    }
+
+
+@pytest.mark.parametrize(("axis", "planar"), [("x", (1, 2)), ("y", (2, 0)), ("z", (0, 1))])
+def test_metric_extrude_maps_planar_coordinates_on_each_axis(axis, planar):
+    vertices, faces = metric_extrude(PANEL, axis, 0.5, None, None)
+    _assert_metric_closed(vertices, faces)
+    first, second = planar
+    assert {vertex[first] for vertex in vertices} == {0.1, 0.5}
+    assert {vertex[second] for vertex in vertices} == {0.2, 0.6}
+    assert {vertex[next(index for index in range(3) if index not in planar)] for vertex in vertices} == {0.0, 0.5}
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ((0.0, 1), None),
+        ((-0.01, 1), None),
+        ((0.5, 1), None),
+        ((0.04, 0), None),
+        ((0.04, 9), None),
+        ((0.04, True), None),
+        ((0.25, 1), (0.25, 1)),
+        ((0.3, 1), (0.3, 1)),
+        (True, None),
+        ((0.02, 1, 2), None),
+    ],
+)
+def test_metric_extrude_validates_cap_treatments(start, end):
+    with pytest.raises(PartOperationsError):
+        metric_extrude(PANEL, "z", 0.5, start, end)
+
+
+def test_metric_extrude_requires_a_positive_depth():
+    for depth in (0.0, -0.5, float("nan"), True, "0.5"):
+        with pytest.raises(PartOperationsError):
+            metric_extrude(PANEL, "z", depth, None, None)
+
+
+def test_metric_extrude_rejects_a_bevel_on_a_concave_outline():
+    with pytest.raises(PartOperationsError, match="convex"):
+        metric_extrude(((0.0, 0.0), (0.4, 0.0), (0.4, 0.2), (0.2, 0.2), (0.2, 0.4), (0.0, 0.4)),
+                       "z", 0.5, (0.01, 1), None)
+
+
+def test_metric_revolve_keeps_absolute_heights_and_physical_radii():
+    profile = [[0.03, -0.1], [0.05, 0.1], [0.04, 0.3]]
+    vertices, faces = metric_revolve(profile, "z", 8)
+    _assert_metric_closed(vertices, faces)
+    assert (len(vertices), len(faces)) == (8 * 3 + 2, 2 * 8 * 2 + 2 * 8)
+    heights = sorted({z for _, _, z in vertices})
+    assert heights == pytest.approx([-0.1, 0.1, 0.3])
+
+    # The widest ring is centered at (max_radius, max_radius) in metres.
+    widest = [(x, y) for x, y, z in vertices if z == pytest.approx(0.1)]
+    assert max(x for x, _ in widest) == pytest.approx(0.1)
+    assert min(x for x, _ in widest) == pytest.approx(0.0)
+    assert max(y for _, y in widest) == pytest.approx(0.1)
+    assert min(y for _, y in widest) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(("axis", "axis_index"), [("x", 0), ("y", 1), ("z", 2)])
+def test_metric_revolve_axis_mapping_keeps_metric_extents(axis, axis_index):
+    vertices, faces = metric_revolve([[0.02, 0.1], [0.06, 0.4]], axis, 8)
+    _assert_metric_closed(vertices, faces)
+    heights = sorted({vertex[axis_index] for vertex in vertices})
+    assert heights == pytest.approx([0.1, 0.4])
+    for index in range(3):
+        if index != axis_index:
+            assert min(vertex[index] for vertex in vertices) == pytest.approx(0.0)
+            assert max(vertex[index] for vertex in vertices) == pytest.approx(0.12)
+
+
+@pytest.mark.parametrize(
+    ("profile", "message"),
+    [
+        ([[0.03, 0.1], [0.03, 0.1]], "strictly increase"),
+        ([[0.03, 0.2], [0.03, 0.1]], "strictly increase"),
+        ([[-0.01, 0.0], [0.02, 0.1]], "must not be negative"),
+        ([[0.0, 0.0], [0.0, 0.1]], "positive radius"),
+    ],
+)
+def test_metric_revolve_validates_its_profile(profile, message):
+    with pytest.raises(PartOperationsError, match=message):
+        metric_revolve(profile, "z", 8)
+
+
+def test_metric_revolve_closes_a_physical_apex_without_a_duplicate_ring():
+    vertices, faces = metric_revolve([[0.0, 0.2], [0.05, 0.3], [0.0, 0.4]], "z", 8)
+    _assert_metric_closed(vertices, faces)
+    # Two apexes are shared vertices, not eight coincident ring vertices each.
+    assert len(vertices) == 8 + 2
+    assert len({vertex for vertex in vertices}) == len(vertices)
+    assert {z for _, _, z in vertices} == {0.2, 0.3, 0.4}
+
+
+def test_metric_revolve_rejects_an_interior_ring_too_thin_to_tessellate():
+    with pytest.raises(PartOperationsError, match=r"profile\[1\] radius .* too thin"):
+        metric_revolve([[0.05, 0.0], [1e-12, 0.5], [0.05, 1.0]], "z", 16)
+
+
+@pytest.mark.parametrize("radius", [1e-7, 1e-9, 1e-12])
+def test_metric_revolve_closes_a_thin_end_in_a_shared_apex(radius):
+    vertices, faces = metric_revolve([[radius, 0.0], [0.05, 0.05]], "z", 16)
+    _assert_metric_closed(vertices, faces)
+    assert len(vertices) == 16 + 2
+    assert len({vertex for vertex in vertices}) == len(vertices)
+    assert min(z for _, _, z in vertices) == 0.0
+
+
+def test_metric_loft_uses_absolute_heights_and_full_section_widths():
+    params = {
+        "axis": "z", "segments": 8, "power": 2.0,
+        "sections": [[-0.2, 0.4, 0.2], [0.4, 0.8, 0.4]],
+    }
+    vertices, faces = metric_loft(params)
+    _assert_metric_closed(vertices, faces)
+    assert (len(vertices), len(faces)) == (8 * 2 + 2, 2 * 8 * 2)
+
+    assert {z for _, _, z in vertices} == {-0.2, 0.4}
+    assert (min(x for x, _, _ in vertices), max(x for x, _, _ in vertices)) == (0.0, 0.8)
+    assert (min(y for _, y, _ in vertices), max(y for _, y, _ in vertices)) == (0.0, 0.4)
+
+    # A narrower section keeps its own full width around the widest-section centre.
+    narrow = [(x, y) for x, y, z in vertices if z == -0.2 and (x, y) != (0.4, 0.2)]
+    assert min(x for x, _ in narrow) == pytest.approx(0.4 - 0.2)
+    assert max(x for x, _ in narrow) == pytest.approx(0.4 + 0.2)
+    assert min(y for _, y in narrow) == pytest.approx(0.2 - 0.1)
+    assert max(y for _, y in narrow) == pytest.approx(0.2 + 0.1)
+
+
+def test_metric_loft_wave_modulates_without_rescaling_the_sections():
+    params = {
+        "axis": "x", "segments": 8, "power": 4.0,
+        "sections": [[0.0, 0.6, 0.4], [0.5, 0.6, 0.4], [1.2, 0.6, 0.4]],
+    }
+    plain = metric_loft(params)
+    wavy = metric_loft({**params, "wave": {"count": 2, "amount": 0.1}})
+    assert _volume(*plain) > _volume(*wavy) > 0
+    for vertices, faces in (plain, wavy):
+        _assert_metric_closed(vertices, faces)
+        assert {vertex[0] for vertex in vertices} == {0.0, 0.5, 1.2}
+        assert max(vertex[1] for vertex in vertices) == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize(
+    "sections",
+    [
+        [[0.0, 0.4, 0.4], [0.0, 0.4, 0.4]],
+        [[0.2, 0.4, 0.4], [0.1, 0.4, 0.4]],
+        [[0.0, 0.0, 0.4], [0.2, 0.4, 0.4]],
+        [[0.0, 0.4, -0.1], [0.2, 0.4, 0.4]],
+        [[0.0, 0.4], [0.2, 0.4]],
+    ],
+)
+def test_metric_loft_validates_its_sections(sections):
+    with pytest.raises(PartOperationsError):
+        metric_loft({"axis": "z", "segments": 8, "power": 2.0, "sections": sections})
+
+
+def test_metric_extrude_over_unit_square_matches_the_v1_volume():
+    vertices, faces = metric_extrude(tuple(map(tuple, SQUARE)), "z", 1.0, None, None)
+    _assert_metric_closed(vertices, faces)
+    assert _volume(vertices, faces) == pytest.approx(1.0)
+
+
+def test_v1_recipes_keep_their_normalized_contract():
+    with pytest.raises(PartOperationsError, match="unit square"):
+        build_part_operations([_extrude([[0.0, 0.0], [2.5, 0.0], [2.5, 0.3], [0.0, 0.3]])])
+    vertices, faces = build_part_operations([_extrude(SQUARE), {"op": "bevel", "amount": 0.02}])
+    _assert_closed(vertices, faces)
+    assert (len(vertices), len(faces)) == (16, 28)
+    assert _volume(vertices, faces) == pytest.approx(0.9984213333333333)

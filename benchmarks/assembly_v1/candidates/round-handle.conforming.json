@@ -866,6 +866,8 @@
     "status": "ok",
     "checks": {
       "handle-length": "ok",
+      "diameter-x": "ok",
+      "diameter-y": "ok",
       "round-section": "ok"
     }
   }

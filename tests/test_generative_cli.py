@@ -56,6 +56,9 @@ class FakeDaemon:
 
 
 def install_orchestrator(monkeypatch: pytest.MonkeyPatch, daemon: FakeDaemon) -> None:
+    from photo_to_3d.config import BlenderConfig
+
+    monkeypatch.setattr(BlenderConfig, "resolve_executable", lambda self: Path("/fake/blender"))
     monkeypatch.setattr(
         cli,
         "Orchestrator",

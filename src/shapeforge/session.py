@@ -24,6 +24,37 @@ from shapeforge.types import (
 )
 
 logger = logging.getLogger("shapeforge.session")
+CHECKPOINT_VERSION = 1
+#: In-memory values above this size are replaced by a reference marker.
+MAX_INLINE_CHARS = 4096
+
+
+def _reference(value: Any) -> Any:
+    """Keep small values inline; replace a heavy payload with a typed reference.
+
+    A checkpoint is an index, not a copy: the payload already exists in the
+    cache or the attempt directory, and duplicating it here would make
+    ``.shapeforge_sessions`` grow with geometry.
+    """
+    try:
+        encoded = json.dumps(value, cls=DataclassJSONEncoder)
+    except (TypeError, ValueError):
+        return {"$reference": "unserializable", "type": type(value).__name__}
+    if len(encoded) <= MAX_INLINE_CHARS:
+        return value
+    return {"$reference": "cache", "type": type(value).__name__, "bytes": len(encoded)}
+
+
+def _dereference(value: Any) -> Any:
+    """Drop reference markers: the payload is owned by the cache, not the checkpoint."""
+    if isinstance(value, dict):
+        if "$reference" in value:
+            return None
+        return {name: _dereference(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_dereference(item) for item in value]
+    return value
+
 
 
 class DataclassJSONEncoder(json.JSONEncoder):
@@ -101,6 +132,10 @@ class SessionStore:
                     "error": s.error,
                     "started_at": s.started_at.isoformat() if s.started_at else None,
                     "completed_at": s.completed_at.isoformat() if s.completed_at else None,
+                    "pass_name": s.pass_name,
+                    "key": s.key,
+                    "executor": s.executor,
+                    "outcome": s.outcome,
                 }
                 for s in plan.steps
             ],
@@ -172,6 +207,10 @@ class SessionStore:
                 status=StepStatus(s_data.get("status", "pending")),
                 result=s_data.get("result"),
                 error=s_data.get("error"),
+                pass_name=s_data.get("pass_name"),
+                key=s_data.get("key"),
+                executor=s_data.get("executor"),
+                outcome=s_data.get("outcome"),
             )
             if s_data.get("started_at"):
                 step.started_at = datetime.fromisoformat(s_data["started_at"])
@@ -205,27 +244,45 @@ class SessionStore:
         )
 
     def checkpoint(self, context: ExecutionContext, step_id: str) -> None:
-        """Create a checkpoint after a step completes."""
-        # Save context with checkpoint metadata
+        """Record a resumable position: references and small state, never payloads.
+
+        A checkpoint must stay small (F06). Heavy artifacts already live in the
+        cache or the attempt directory, so the checkpoint stores their keys and
+        paths and replaces large in-memory values with a reference marker.
+        """
         checkpoint_data = {
             "type": "checkpoint",
+            "version": CHECKPOINT_VERSION,
             "session_id": context.session_id,
             "step_id": step_id,
             "timestamp": datetime.now().isoformat(),
-            "context": {
-                "session_id": context.session_id,
-                "user_prompt": context.user_prompt,
-                "branch": context.branch.value,
-                "variables": context.variables,
-                "artifacts": context.artifacts,
-                "step_results": context.step_results,
-                "metadata": context.metadata,
+            "codes": {
+                "identity": context.metadata.get("code_identity"),
+                "profile": context.variables.get("quality_profile") or "preview",
+                "schema": context.metadata.get("cache_schema"),
+            },
+            "cache_keys": dict(context.metadata.get("cache_keys") or {}),
+            "gates": dict(context.metadata.get("gates") or {}),
+            "metadata": {
+                name: _reference(value) for name, value in context.metadata.items()
+                if name != "nodes" and (isinstance(value, (dict, list, str, int, float, bool)) or value is None)
+            },
+            "completed": [
+                {"id": step.id, "key": step.key, "pass": step.pass_name}
+                for step in context.metadata.get("_completed_steps", ())
+            ],
+            "artifacts": {
+                name: _reference(value) for name, value in context.artifacts.items()
+            },
+            "variables": {
+                name: _reference(value) for name, value in context.variables.items()
+                if isinstance(value, (str, int, float, bool)) or value is None
             },
         }
-
-        # Save to checkpoint file
         checkpoint_path = self.base_path / f"{context.session_id}_checkpoint_{step_id}.json"
-        checkpoint_path.write_text(json.dumps(checkpoint_data, indent=2, cls=DataclassJSONEncoder))
+        temporary = checkpoint_path.with_name(f".{checkpoint_path.name}.tmp")
+        temporary.write_text(json.dumps(checkpoint_data, indent=2, cls=DataclassJSONEncoder))
+        temporary.replace(checkpoint_path)
         logger.debug(f"Checkpoint saved for session {context.session_id} at step {step_id}")
 
     def list_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
@@ -243,6 +300,18 @@ class SessionStore:
                 pass
         return checkpoints
 
+    def latest_checkpoint(self, session_id: str) -> dict[str, Any] | None:
+        """The newest readable checkpoint for a session, or ``None``."""
+        found: list[tuple[str, dict[str, Any]]] = []
+        for path in self.base_path.glob(f"{session_id}_checkpoint_*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict) and data.get("type") == "checkpoint":
+                found.append((str(data.get("timestamp") or ""), data))
+        return max(found, key=lambda item: item[0])[1] if found else None
+
     def load_checkpoint(self, session_id: str, step_id: str) -> ExecutionContext | None:
         """Load context from a specific checkpoint."""
         checkpoint_path = self.base_path / f"{session_id}_checkpoint_{step_id}.json"
@@ -250,20 +319,63 @@ class SessionStore:
             return None
 
         try:
-            data = json.loads(checkpoint_path.read_text())
-            ctx_data = data.get("context", {})
+            data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            # F06 writes the resumable keys at the top level; an older
+            # checkpoint nested them under "context". Read both, never payloads.
+            ctx_data = data.get("context", data)
             return ExecutionContext(
-                session_id=ctx_data["session_id"],
-                user_prompt=ctx_data["user_prompt"],
-                branch=PipelineBranch(ctx_data["branch"]),
-                variables=ctx_data.get("variables", {}),
-                artifacts=ctx_data.get("artifacts", {}),
+                session_id=str(ctx_data["session_id"]),
+                user_prompt=str(ctx_data.get("user_prompt", "")),
+                branch=PipelineBranch(ctx_data.get("branch", "generative")),
+                variables=_dereference(ctx_data.get("variables", {})),
+                artifacts=_dereference(ctx_data.get("artifacts", {})),
                 step_results=ctx_data.get("step_results", {}),
-                metadata=ctx_data.get("metadata", {}),
+                metadata=_dereference(ctx_data.get("metadata", {})),
             )
         except Exception as e:
             logger.error(f"Failed to load checkpoint: {e}")
             return None
+
+    # ------------------------------------------------------------------ revisions
+
+    def _revision_file(self, session_id: str) -> Path:
+        return self.base_path / f"{session_id}_revisions.json"
+
+    def record_revision(self, session_id: str, key: str, entry: dict[str, Any]) -> None:
+        """Record a validated node revision by reference, never by value.
+
+        Cache records already point at heavy data through F04 paths, so the index
+        stays small. A revision is only written after its node was validated, and
+        the file is replaced atomically so a crash cannot leave a half index.
+        """
+        if not isinstance(key, str) or not key:
+            raise ValueError("revision key must be a non-empty string")
+        if not isinstance(entry, dict):
+            raise ValueError("revision entry must be an object")
+        path = self._revision_file(session_id)
+        data: dict[str, Any] = {"version": 1, "session_id": session_id, "revisions": {}}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                raise ValueError("revision index is unreadable; move it aside to rebuild") from None
+            if isinstance(loaded, dict) and isinstance(loaded.get("revisions"), dict):
+                data = loaded
+        data["revisions"][key] = entry
+        temporary = path.with_name(f".{path.name}.tmp")
+        temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        temporary.replace(path)
+
+    def revisions(self, session_id: str) -> dict[str, Any]:
+        """The session's revision index; an absent index is simply empty."""
+        path = self._revision_file(session_id)
+        if not path.exists():
+            return {}
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raise ValueError("revision index is unreadable") from None
+        return loaded.get("revisions", {}) if isinstance(loaded, dict) else {}
 
     def list_sessions(self) -> list[str]:
         """List all session IDs."""

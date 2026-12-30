@@ -40,6 +40,7 @@ __all__ = [
     "AnchorSpec",
     "AssemblyDraft",
     "AssemblyPlan",
+    "DetailIntent",
     "InstanceSpec",
     "JointEnd",
     "JointSpec",
@@ -96,6 +97,41 @@ class AnchorSpec(_AssemblyModel):
 class SurfaceIntent(_AssemblyModel):
     description: Purpose
     visible_pattern: StrictBool
+    #: FIX-11: the finish still needs an artistic choice beyond what the request
+    #: states, so colour, pattern and coating are decided as separate questions.
+    artistic_choice: StrictBool = False
+
+
+class SoftIntent(_AssemblyModel):
+    """Which soft-body path a part takes, in the terms the solver accepts."""
+
+    kind: Literal["drape", "cushion"]
+    sim_edge_m: float = Field(gt=0, le=0.5)
+    render_edge_m: float = Field(gt=0, le=0.25)
+    hem_m: float = Field(default=0.0, ge=0, le=0.05)
+    fold_frequency_m: float | None = Field(default=None, gt=0, le=2.0)
+    attachments: Annotated[tuple[tuple[int, int], ...], Field(max_length=4)] = ()
+    colliders: Annotated[tuple[Identifier, ...], Field(max_length=8)] = ()
+
+    @model_validator(mode="after")
+    def _shape(self) -> SoftIntent:
+        if self.render_edge_m >= self.sim_edge_m:
+            raise ValueError("render_edge_m must be finer than sim_edge_m")
+        for low, high in self.attachments:
+            if not 0 <= low < high:
+                raise ValueError("soft attachments must be [low, high) with low < high")
+        return self
+
+
+class DetailIntent(_AssemblyModel):
+    """What to refine, before the primary mesh supplies the working region."""
+
+    id: Identifier
+    purpose: Purpose
+    face: SignedAxis
+    kind: Literal["groove", "ribs", "bevel", "pad", "micro", "color"]
+    priority: Literal["requested", "necessary", "optional"]
+    depends_on: Annotated[tuple[Identifier, ...], Field(max_length=8)] = ()
 
 
 class _PartLayout(_AssemblyModel):
@@ -107,16 +143,37 @@ class _PartLayout(_AssemblyModel):
     up: SignedAxis
     front: SignedAxis
     surface: SurfaceIntent | None = None
+    detail: Annotated[tuple[DetailIntent, ...], Field(max_length=8)] = ()
+    #: Only a part that is fabric or upholstery asks for a simulation. A rigid
+    #: part leaves this empty and never pays for cloth, colliders or a bake.
+    soft: SoftIntent | None = None
+    #: FIX-09: the body class and the build approach, decided before any parameter.
+    #: They let geometry generation pick a fitting method instead of defaulting to a
+    #: box, and they never carry dimensions.
+    shape_kind: Literal["rigid", "soft_volume", "flexible_surface", "revolved", "curved", "organic"] | None = None
+    shape_method: Literal["extrude", "revolve", "loft", "sweep", "bend", "sculpt", "mesh"] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unspecified_surface(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data = handler(self)
         if self.surface is None:
             data.pop("surface", None)
+        if not self.detail:
+            data.pop("detail", None)
+        if self.soft is None:
+            data.pop("soft", None)
+        if self.shape_kind is None:
+            data.pop("shape_kind", None)
+        if self.shape_method is None:
+            data.pop("shape_method", None)
         return data
 
     @model_validator(mode="after")
     def _validate_local_frame(self) -> Self:
+        if self.detail:
+            from .detail_plan import order_plans
+
+            order_plans(list(self.detail))
         if self.up[1] == self.front[1]:
             raise ValueError("up and front must be orthogonal signed axes")
         return self

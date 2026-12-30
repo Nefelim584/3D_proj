@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {
+      "id": "passage",
+      "kind": "clearance",
+      "part": "sleeve",
+      "axis": "z",
+      "min_radius_m": 0.02
+    },
+    {
+      "id": "one",
+      "kind": "count",
+      "count": 1
+    }
+  ]
+}

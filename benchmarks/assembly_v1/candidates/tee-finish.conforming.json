@@ -1,0 +1,396 @@
+{
+  "schema_version": 1,
+  "case_id": "tee-finish",
+  "kind": "conforming",
+  "source": "authored",
+  "scene": {
+    "schema_version": 1,
+    "prompt": "A T-shaped stand with a red stem below a blue crossbar.",
+    "plan": {
+      "name": "fixture",
+      "size_m": [
+        0.24,
+        0.05,
+        0.34
+      ],
+      "root": "stem",
+      "parts": [
+        {
+          "id": "stem",
+          "purpose": "stem",
+          "size_m": [
+            0.04,
+            0.04,
+            0.3
+          ],
+          "up": "+z",
+          "front": "-y",
+          "anchors": [
+            {
+              "id": "cap",
+              "position": [
+                0.5,
+                0.5,
+                1
+              ],
+              "normal": "+z"
+            }
+          ]
+        },
+        {
+          "id": "bar",
+          "purpose": "bar",
+          "size_m": [
+            0.24,
+            0.05,
+            0.04
+          ],
+          "up": "+z",
+          "front": "-y",
+          "anchors": [
+            {
+              "id": "base",
+              "position": [
+                0.5,
+                0.5,
+                0
+              ],
+              "normal": "-z"
+            }
+          ]
+        }
+      ],
+      "instances": [
+        {
+          "id": "stem",
+          "part": "stem"
+        },
+        {
+          "id": "bar",
+          "part": "bar"
+        }
+      ],
+      "joints": [
+        {
+          "parent": {
+            "instance": "stem",
+            "anchor": "cap"
+          },
+          "child": {
+            "instance": "bar",
+            "anchor": "base"
+          }
+        }
+      ]
+    },
+    "parts": [
+      {
+        "part_id": "stem",
+        "geometry": {
+          "method": "mesh",
+          "vertices_m": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0.04,
+              0,
+              0
+            ],
+            [
+              0.04,
+              0.04,
+              0
+            ],
+            [
+              0,
+              0.04,
+              0
+            ],
+            [
+              0,
+              0,
+              0.3
+            ],
+            [
+              0.04,
+              0,
+              0.3
+            ],
+            [
+              0.04,
+              0.04,
+              0.3
+            ],
+            [
+              0,
+              0.04,
+              0.3
+            ]
+          ],
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        },
+        "material": {
+          "base_color": "#cc2222",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      },
+      {
+        "part_id": "bar",
+        "geometry": {
+          "method": "mesh",
+          "vertices_m": [
+            [
+              0,
+              0,
+              0
+            ],
+            [
+              0.24,
+              0,
+              0
+            ],
+            [
+              0.24,
+              0.05,
+              0
+            ],
+            [
+              0,
+              0.05,
+              0
+            ],
+            [
+              0,
+              0,
+              0.04
+            ],
+            [
+              0.24,
+              0,
+              0.04
+            ],
+            [
+              0.24,
+              0.05,
+              0.04
+            ],
+            [
+              0,
+              0.05,
+              0.04
+            ]
+          ],
+          "faces": [
+            [
+              0,
+              2,
+              1
+            ],
+            [
+              0,
+              3,
+              2
+            ],
+            [
+              4,
+              5,
+              6
+            ],
+            [
+              4,
+              6,
+              7
+            ],
+            [
+              0,
+              1,
+              5
+            ],
+            [
+              0,
+              5,
+              4
+            ],
+            [
+              1,
+              2,
+              6
+            ],
+            [
+              1,
+              6,
+              5
+            ],
+            [
+              2,
+              3,
+              7
+            ],
+            [
+              2,
+              7,
+              6
+            ],
+            [
+              3,
+              0,
+              4
+            ],
+            [
+              3,
+              4,
+              7
+            ]
+          ]
+        },
+        "material": {
+          "base_color": "#2244cc",
+          "roughness": 0.6,
+          "metallic": 0.0
+        }
+      }
+    ],
+    "instances": [
+      {
+        "id": "stem",
+        "part": "stem",
+        "location": [
+          0,
+          0,
+          0.15
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ]
+      },
+      {
+        "id": "bar",
+        "part": "bar",
+        "location": [
+          0,
+          0,
+          0.32
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ]
+      }
+    ],
+    "bounds": {
+      "min": [
+        -0.12,
+        -0.025,
+        0
+      ],
+      "max": [
+        0.12,
+        0.025,
+        0.34
+      ]
+    },
+    "size_m": [
+      0.24,
+      0.05,
+      0.34
+    ],
+    "warnings": [],
+    "render_settings": {
+      "render": {
+        "engine": "CYCLES",
+        "resolution_x": 1200,
+        "resolution_y": 800,
+        "samples": 128,
+        "denoise": true
+      },
+      "camera": {
+        "direction": [
+          0.35,
+          -0.5,
+          0.95
+        ],
+        "focal_length": 50.0
+      },
+      "lighting": {
+        "rig": "THREE_POINT",
+        "params": {}
+      }
+    }
+  },
+  "expected": {
+    "status": "ok",
+    "checks": {
+      "below": "ok",
+      "stem-color": "ok",
+      "bar-color": "ok"
+    }
+  }
+}

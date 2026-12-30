@@ -161,7 +161,7 @@ def test_geometry_cli_runs_planner_and_parts_without_blender(
 
     assert code == 0
     assert orchestrator.calls == [
-        ("writing desk", PipelineBranch.ASSEMBLY, {"assembly_stage": "geometry"}),
+        ("writing desk", PipelineBranch.ASSEMBLY, {"assembly_stage": "geometry", "quality_profile": "preview"}),
     ]
     assert orchestrator.closed is True
     assert json.loads((output / "assembly_plan.json").read_text(encoding="utf-8")) == PLAN

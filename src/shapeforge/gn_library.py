@@ -11,6 +11,24 @@ _GEOMETRY_INPUT = {"name": "Geometry", "type": "NodeSocketGeometry"}
 _GEOMETRY_OUTPUT = {"name": "Geometry", "type": "NodeSocketGeometry"}
 
 GN_LIBRARY: dict[str, dict[str, Any]] = {
+    "line": {
+        "name": "gn_line",
+        "version": 1,
+        "interface": {"inputs": [_GEOMETRY_INPUT], "outputs": [_GEOMETRY_OUTPUT]},
+        "nodes": [
+            {"id": "source", "type": "NodeGroupInput", "location": [-400, -160]},
+            {"id": "line", "type": "GeometryNodeMeshLine", "location": [-400, 180],
+             "inputs": {"Count": 3, "Offset": [.1, 0., 0.]}},
+            {"id": "copies", "type": "GeometryNodeInstanceOnPoints"},
+            {"id": "group_output", "type": "NodeGroupOutput", "location": [260, 0]},
+        ],
+        "links": [
+            {"from_node": "line", "from_socket": "Mesh", "to_node": "copies", "to_socket": "Points"},
+            {"from_node": "source", "from_socket": "Geometry", "to_node": "copies", "to_socket": "Instance"},
+            {"from_node": "copies", "from_socket": "Instances", "to_node": "group_output", "to_socket": "Geometry"},
+        ],
+        "output_node": "group_output",
+    },
     "cube": {
         "name": "gn_cube",
         "version": 1,

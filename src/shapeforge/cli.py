@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import base64
 import json
+import logging
 import math
 import os
 import re
@@ -13,7 +14,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import MISSING
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from .assembly_acceptance import verify_assembly_acceptance
+from .assembly_brief import DesignBrief, build_design_brief, design_record, read_project
 from .assembly_export import (
     AssemblyScene,
     AssemblySceneError,
@@ -33,9 +35,11 @@ from .assembly_inputs import read_requirements, requirements_from_prompt
 from .assembly_limits import MAX_SCENE_BYTES, check_artifact_size, check_prompt_budget
 from .assembly_measurements import REPLAY_NAME, MeasuredAssemblyClient, ReplayAssemblyClient, assembly_configuration
 from .assembly_publication import AssemblyAttempt, stage_assembly_attempt
-from .assembly_quality import AssemblyRequirements, evaluate_requirements
+from .assembly_quality import AssemblyRequirements, bind_roles, evaluate_design, evaluate_requirements
+from .assembly_scene_file import write_scene
 from .assets import AssetDatabase, AssetError
 from .core import REGISTRY, StructureError
+from .instance_geometry import blender_input, points, triangle_count
 from .llm_clients import (
     LOCAL_LLAMA_REPLY_TOKENS,
     LLMClient,
@@ -44,11 +48,20 @@ from .llm_clients import (
     create_llm_client,
 )
 from .orchestrator import Orchestrator
+from .quality_profile import (
+    BudgetExceeded,
+    ProfileResolution,
+    QualityProfile,
+    RunBudget,
+    resolution_from_scene,
+    resolve_profile,
+    scene_quality_report,
+    use_profile,
+)
 from .scene import Scene
 from .tracing import observation, redact_content, trace_pipeline
 from .types import ExecutionContext, PipelineBranch
 from .units import UnitError, format_length, parse_length
-from .wire_json import read_json_object
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 ENTRY = PACKAGE_DIR / "blender" / "entry.py"
@@ -451,6 +464,20 @@ async def _execute_pipeline(
         await orchestrator.aclose()
 
 
+def _write_scene_file(output_dir: Path, document: dict[str, Any]) -> Path:
+    """Keep the readable JSON form while it fits; use the binary container above it."""
+    encoded = json.dumps(document, separators=(",", ":")).encode("utf-8")
+    path = output_dir / ASSEMBLY_SCENE_FILENAME
+    if len(encoded) <= MAX_SCENE_BYTES:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(document, indent=2, default=str) + "\n", encoding="utf-8")
+        return path
+    write_scene(output_dir / CONTAINER_SCENE_FILENAME, document)
+    if path.exists():
+        path.unlink()
+    return output_dir / CONTAINER_SCENE_FILENAME
+
+
 def _write_report(output_dir: Path, filename: str, report: dict[str, Any]) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / filename
@@ -714,6 +741,7 @@ async def _run_generative(
             report["langfuse_trace_id"] = span.trace_id
             span.update(output={
                 "status": report["status"], "session_id": report["session_id"],
+                **({key: report[key] for key in ("failed_step", "error") if report.get(key)}),
                 "report": report["outputs"]["report"],
             })
             if report["status"] != "ok":
@@ -823,12 +851,19 @@ def cmd_rebuild(args: argparse.Namespace) -> int:
 
 ASSEMBLY_COMPLETION_OPTIONS: dict[str, Any] = {
     "response_format": {"type": "json_object"},
-    "temperature": 0.0,
+    # Thinking mode degrades into verbatim loops under greedy (temperature=0.0)
+    # decoding; fixed seed preserves reproducibility on the same llama.cpp build.
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 1.5,
+    "dry_multiplier": 0.8,
     "max_tokens": LOCAL_LLAMA_REPLY_TOKENS,
     "seed": 42,
     # Every call is independent: never reuse a previous prompt's KV cache.
     "cache_prompt": False,
-    "chat_template_kwargs": {"enable_thinking": False},
+    "chat_template_kwargs": {"enable_thinking": True},
 }
 # A full 15,000-token reply takes about 8 minutes at 31 tokens/s. The default
 # 120 s timeout covered the old 3,600-token cap only by a few seconds.
@@ -838,6 +873,8 @@ ASSEMBLY_BLEND_FILENAME = "parts.blend"
 ASSEMBLY_MATERIALS_FILENAME = "assembly_materials.json"
 ASSEMBLY_GLB_FILENAME = "parts.glb"
 ASSEMBLY_SCENE_FILENAME = "assembly_scene.json"
+ASSEMBLY_DIAGNOSTICS_FILENAME = "assembly_diagnostics.json"
+CONTAINER_SCENE_FILENAME = "assembly_scene.sfsc"
 _AssemblyStage = Literal["plan", "geometry", "materials", "compose"]
 
 
@@ -852,15 +889,40 @@ def _assembly_seed(value: str) -> int:
     return seed
 
 
+def _assembly_max_replans(value: str) -> int:
+    limit = int(value)
+    if not 0 <= limit <= 20:
+        raise argparse.ArgumentTypeError("max-replans must be between 0 and 20")
+    return limit
+
+
+def _mark_diagnostics_interrupted(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data["status"] = "interrupted"
+            data["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+    except (OSError, ValueError):
+        pass
+
+
 def _assembly_decoding(args: argparse.Namespace) -> dict[str, Any]:
-    return {**ASSEMBLY_COMPLETION_OPTIONS, "seed": getattr(args, "seed", ASSEMBLY_COMPLETION_OPTIONS["seed"])}
+    seed = getattr(args, "seed", None)
+    if seed is None:
+        seed = ASSEMBLY_COMPLETION_OPTIONS["seed"]
+    return {**ASSEMBLY_COMPLETION_OPTIONS, "seed": seed}
 
 
 def _build_assembly_orchestrator(args: argparse.Namespace) -> Orchestrator:
     provider = (args.provider or "llamacpp").lower().strip()
     client: LLMClient
     if replay := getattr(args, "replay", None):
-        return Orchestrator(llm_client=MeasuredAssemblyClient(ReplayAssemblyClient(Path(replay))))
+        return Orchestrator(llm_client=MeasuredAssemblyClient(ReplayAssemblyClient(Path(replay)), budget=args.budget))
     if getattr(args, "visual_review", False) and provider == "gemini":
         raise ValueError("--visual-review requires an OpenAI-compatible endpoint accepting images")
     if provider in {"llamacpp", "llama.cpp"}:
@@ -888,7 +950,10 @@ def _build_assembly_orchestrator(args: argparse.Namespace) -> Orchestrator:
             model=args.model or "qwen2.5-coder:7b",
         )
     if getattr(args, "measure_assembly", False):
-        client = MeasuredAssemblyClient(client, capture=args.record_replay, secrets=_assembly_report_secrets(args))
+        client = MeasuredAssemblyClient(
+            client, capture=args.record_replay, secrets=_assembly_report_secrets(args),
+            budget=getattr(args, "budget", None),
+        )
     return Orchestrator(llm_client=client)
 
 
@@ -903,7 +968,8 @@ def _build_assembly_report(
     metadata = execution.metadata if execution else {}
     geometry = stage != "plan"
     plan: dict[str, Any] = {}
-    designs = []
+    designs: dict[str, dict[str, Any]] = {}
+    rank: dict[str, int] = {}
     materials = []
     composition: dict[str, Any] = {}
     if execution is not None:
@@ -914,15 +980,27 @@ def _build_assembly_report(
                 materials.append(artifact)
             elif "composition" in artifact:
                 composition = artifact
-            elif "part_id" in artifact:
-                designs.append(artifact)
+            elif "part_id" in artifact and "instance" not in artifact:
+                key = artifact["part_id"]
+                geometry = artifact.get("geometry")
+                if geometry is None:
+                    # A design record without a mesh is a brief, not a built part;
+                    # it must not displace one that was actually produced.
+                    designs.setdefault(key, artifact)
+                    rank.setdefault(key, -1)
+                    continue
+                score = (2 if "soft" in geometry else
+                         1 if "ledger" in artifact or "details" in geometry else 0)
+                if key not in designs or score >= rank.get(key, -1):
+                    designs[key] = artifact
+                    rank[key] = score
     report: dict[str, Any] = {
         "status": "ok",
         "session_id": execution.session_id if execution else None,
         "prompt": prompt,
         "branch": execution.branch.value if execution else PipelineBranch.ASSEMBLY.value,
         "plan": plan,
-        "part_geometries" if geometry else "part_designs": designs,
+        "part_geometries" if geometry else "part_designs": list(designs.values()),
         "steps": metadata.get("steps", []),
         "outputs": {
             "plan": None,
@@ -931,6 +1009,31 @@ def _build_assembly_report(
     }
     if "assembly_planning" in metadata:
         report["planning"] = metadata["assembly_planning"]
+    if "assembly_repair" in metadata:
+        report["repair"] = metadata["assembly_repair"]
+    for section in ("nodes", "blockout", "unfinished", "budget_exceeded", "primary_acceptance", "details", "soft"):
+        if section in metadata:
+            report[section] = metadata[section]
+    if stage == "plan":
+        diag_path = output_dir / ASSEMBLY_DIAGNOSTICS_FILENAME
+        if diag_path.is_file():
+            report["outputs"]["diagnostics"] = str(diag_path)
+    # The independent scene verdict, kept apart from the technical ones. A missing
+    # reading is "unverified", so an unrun check never reads as an approval.
+    review = metadata.get("visual_review") or {}
+    report["scene"] = {
+        "status": review.get("scene_status", "unverified"),
+        # Whether this run asked for a scene verdict at all: an unrequested check is
+        # not a failed one, but a requested and unrun check is unverified.
+        "requested": bool(metadata.get("visual_review") or metadata.get("visual_review_requested")),
+        "reading": review.get("reading"),
+        "verdict": review.get("scene_verdict"),
+        **(
+            {"diagnostic": review["visual_diagnostic"]}
+            if "visual_diagnostic" in review
+            else {}
+        ),
+    }
     if geometry:
         report["geometry"] = metadata.get("geometry", {})
         report["outputs"].update(geometry=None, blend=None)
@@ -943,8 +1046,6 @@ def _build_assembly_report(
     if stage == "compose":
         report["composition"] = composition
         report["composition_trace"] = metadata.get("composition", {})
-        if "assembly_repair" in metadata:
-            report["repair"] = metadata["assembly_repair"]
         report["outputs"].update(scene=None, render=None)
     error = setup_error or metadata.get("error")
     if error:
@@ -959,7 +1060,8 @@ def _build_assembly_report(
 
 async def _run_assembly(
     args: argparse.Namespace, output_dir: Path, orchestrator: Orchestrator, *, stage: _AssemblyStage,
-    requirements: AssemblyRequirements | None,
+    requirements: AssemblyRequirements | None, brief: DesignBrief | None,
+    quality: ProfileResolution,
     attempt: AssemblyAttempt | None = None,
 ) -> int:
     prompt = args.prompt
@@ -969,27 +1071,100 @@ async def _run_assembly(
     secrets = _assembly_report_secrets(args)
     measured = getattr(orchestrator, "llm_client", None)
     replay = measured.client if isinstance(measured, MeasuredAssemblyClient) else None
+    diag_path = output_dir / ASSEMBLY_DIAGNOSTICS_FILENAME if stage == "plan" else None
+    orch_logger = logging.getLogger("shapeforge.orchestrator")
+    progress_handler: logging.Handler | None = None
+    prev_level: int | None = None
+    if stage == "plan" and not orch_logger.handlers:
+        progress_handler = logging.StreamHandler(sys.stderr)
+        progress_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt="%H:%M:%S"))
+        prev_level = orch_logger.level
+        orch_logger.setLevel(logging.INFO)
+        orch_logger.addHandler(progress_handler)
     with trace_pipeline(prompt, secrets=secrets) as span:
         try:
-            if geometry:
-                context: dict[str, Any] = {"assembly_stage": stage}
-                if getattr(args, "visual_review", False):
-                    context["visual_review"] = True
-                execution = await orchestrator.run(
-                    prompt, branch=PipelineBranch.ASSEMBLY, context=context,
-                )
-            else:
-                execution = await orchestrator.run(prompt, branch=PipelineBranch.ASSEMBLY)
+            from .cli_control import (
+                ExitCode,
+                TerminalProgressReporter,
+                build_failure_continuations,
+                extract_four_verdicts,
+                format_user_error,
+                generate_offline_user_report,
+                resolve_exit_code,
+                save_interrupt_checkpoint,
+                stop_pass_to_dag_pass,
+            )
+
+            stop_after_user = getattr(args, "stop_after", None)
+            context: dict[str, Any] = {"assembly_stage": stage, "quality_profile": quality.effective.name}
+            if stop_after_user:
+                context["stop_after"] = stop_pass_to_dag_pass(stop_after_user)
+            if diag_path is not None:
+                context["diagnostics_path"] = str(diag_path)
+                if getattr(args, "max_replans", None) is not None:
+                    context["max_replans"] = args.max_replans
+            if geometry and getattr(args, "visual_review", False):
+                context["visual_review"] = True
+            execution = await orchestrator.run(
+                brief.planner_prompt() if (geometry and brief) else prompt,
+                branch=PipelineBranch.ASSEMBLY,
+                context=context,
+            )
             if isinstance(replay, ReplayAssemblyClient) and not execution.metadata.get("error"):
                 replay.require_complete()
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            # Stop any Blender child cleanly & persist confirmed steps outside accepted/.
+            daemon = getattr(orchestrator, "daemon_client", None)
+            if daemon is not None and getattr(daemon, "is_running", False):
+                try:
+                    await daemon.stop_daemon()
+                except Exception:
+                    pass
+            ckpt_root = attempt.root if attempt is not None else output_dir
+            run_cfg = getattr(args, "run_config", None)
+            try:
+                ckpt = save_interrupt_checkpoint(
+                    ckpt_root,
+                    prompt=prompt,
+                    session_id=attempt.attempt_id if attempt is not None else None,
+                    completed_steps=(),
+                    stopped_stage=stage,
+                    reason="interrupted",
+                    saved_settings=run_cfg.to_dict() if run_cfg is not None else {},
+                )
+                print(
+                    f"Interrupted. Checkpoint saved: {ckpt.checkpoint_path}\n"
+                    f"Resume with: {ckpt.resume_command}",
+                    file=sys.stderr,
+                )
+            except OSError:
+                pass
+            if diag_path is not None:
+                _mark_diagnostics_interrupted(diag_path)
+                if diag_path.is_file():
+                    print(f"Diagnostics: {diag_path}", file=sys.stderr)
+            raise
         except Exception as exc:
             setup_error = str(exc)
         finally:
+            if progress_handler is not None:
+                orch_logger.removeHandler(progress_handler)
+                if prev_level is not None:
+                    orch_logger.setLevel(prev_level)
             try:
                 await orchestrator.aclose()
             except Exception as exc:
                 setup_error = setup_error or f"failed to close the LLM client: {exc}"
         report = _build_assembly_report(prompt, execution, output_dir, setup_error=setup_error, stage=stage)
+        report["quality"] = scene_quality_report(quality)
+        if getattr(args, "run_config", None) is not None:
+            report["run_config"] = args.run_config.to_dict()
+        halted_after = execution.metadata.get("halted_after") if execution is not None else None
+        stopped_pass = getattr(args, "stop_after", None)
+        if halted_after or (stopped_pass and report["status"] == "ok"):
+            report["stopped_after_pass"] = stopped_pass or str(halted_after)
+            if halted_after:
+                report["halted_after"] = halted_after
         for item in report.get("repair", {}).get("rounds", []):
             if (review := item.get("visual_review")) and (preview := review.pop("preview_png", None)):
                 output_dir.mkdir(parents=True, exist_ok=True)
@@ -1013,15 +1188,51 @@ async def _run_assembly(
                     },
                 ))
         scene = None
-        if geometry and report["status"] == "ok":
+        deliberate_stop = bool(report.get("stopped_after_pass")) and stage == "compose"
+        if deliberate_stop:
+            report["export"] = {"status": "skipped", "reason": f"stopped after {report['stopped_after_pass']}"}
+        elif geometry and report["status"] == "ok":
             if stage == "compose":
-                scene = await _export_assembly_composition(args, report, output_dir, orchestrator)
+                # Instancing multiplies the placed cost even though the mesh is stored once.
+                faces = {part["part_id"]: triangle_count(part["geometry"]) for part in report["part_geometries"]}
+                estimated = sum(faces[item["part"]] for item in report["plan"]["instances"])
+                # The baked-map cost is reserved inside the exporter, after the
+                # scene-only and missing-Blender paths have already returned:
+                # those runs never allocate a map and must not be rejected here.
+                try:
+                    args.budget.check_time()
+                    args.budget.charge("triangles", estimated)
+                except BudgetExceeded as exc:
+                    report.update(status="failed", failed_step="Assembly export", error=str(exc),
+                                  budget_exceeded=exc.detail())
+                    report["export"] = {"status": "skipped", "reason": "budget exceeded"}
+                else:
+                    export_meter: AbstractContextManager[dict[str, Any]] = (
+                        measured.measure_step("export") if isinstance(measured, MeasuredAssemblyClient)
+                        else nullcontext({})
+                    )
+                    try:
+                        with export_meter as sample:
+                            scene = await _export_assembly_composition(args, report, output_dir, orchestrator)
+                            sample["status"] = report["export"]["status"]
+                    except BudgetExceeded as exc:
+                        report.update(status="failed", failed_step="Assembly export", error=str(exc),
+                                      budget_exceeded=exc.detail())
+                        report["export"] = {"status": "skipped", "reason": "budget exceeded"}
             else:
                 await _preview_assembly_parts(args, report, output_dir, orchestrator)
+        if budget := getattr(args, "budget", None):
+            report["budget"] = budget.snapshot().to_dict()
         if attempt is not None:
             report["acceptance"] = verify_assembly_acceptance(report)
+            assert brief is not None
+            report["design_brief"] = brief.report()
+            report["design_record"] = design_record(report, brief)
             inferred = requirements_from_prompt(prompt) if requirements is None else None
-            report["conformance"] = evaluate_requirements(scene, requirements or inferred)
+            report["brief_validation"], report["conformance"] = evaluate_design(
+                scene, brief.checks(), requirements or inferred, brief.bindings(),
+            )
+            report["brief_validation"]["mandatory"] = any(item.kind != "preference" for item in brief.constraints)
             report["conformance"]["source"] = "file" if requirements is not None else "prompt" if inferred else "none"
             if inferred is not None and report["conformance"]["status"] == "ok":
                 report["conformance"].update(
@@ -1050,11 +1261,23 @@ async def _run_assembly(
             report = redact_content(report, secrets=secrets)
             report_path = _write_report(output_dir, "assembly_report.json", report)
         else:
+            if not getattr(args, "no_html_report", False):
+                html_rep = generate_offline_user_report(report, output_dir)
+                report["outputs"]["user_report"] = html_rep.html_path
             report, report_path = attempt.publish(report, strict=args.strict_acceptance, secrets=secrets)
+            # Re-render HTML report inside destination so links & final verdicts match published state!
+            if not getattr(args, "no_html_report", False) and (report_path.parent / "user_report.html").is_file():
+                try:
+                    # Update only when diagnostic (accepted manifest hash covers user_report.html).
+                    if report["publication"]["status"] != "accepted":
+                        generate_offline_user_report(report, report_path.parent)
+                except OSError:
+                    pass
         if span is not None:
             span.update(output={
                 "status": report["status"],
                 "session_id": report["session_id"],
+                **({key: report[key] for key in ("failed_step", "error") if report.get(key)}),
                 **report["outputs"],
                 **({key: report[key]["status"] for key in ("assembly", "export", "conformance")}
                    if stage == "compose" else {}),
@@ -1064,7 +1287,7 @@ async def _run_assembly(
             })
             if report["status"] != "ok":
                 span.update(level="ERROR", status_message=report["error"])
-    specs = (("Plan", "plan"), ("Geometry", "geometry"), ("Materials", "materials"))
+    specs = (("Plan", "plan"), ("Diagnostics", "diagnostics"), ("Geometry", "geometry"), ("Materials", "materials"))
     artifacts = (("Scene", "scene"), ("Render", "render"), ("Blend", "blend"), ("GLB", "glb"))
     for part_id, trace in report.get("materials", {}).items():
         for warning in trace.get("warnings", []):
@@ -1075,11 +1298,87 @@ async def _run_assembly(
         problems = ", ".join(item["id"] for item in conformance["checks"] if item["status"] != "ok")
         export_reason = f" ({export['reason']})" if "reason" in export else ""
         reason = problems or conformance.get("reason")
-        print(f"Assembly: {report['assembly']['status']}")
-        print(f"Export: {export['status']}{export_reason}")
+        four = extract_four_verdicts(report)
+        plan_parts = (report.get("plan") or {}).get("parts") or []
+        geom_parts = report.get("part_geometries") or []
+        last_part = (
+            str(geom_parts[-1]["part_id"])
+            if geom_parts and isinstance(geom_parts[-1], dict) and geom_parts[-1].get("part_id")
+            else (str(plan_parts[-1]["id"]) if plan_parts and isinstance(plan_parts[-1], dict) else None)
+        )
+        repair_raw = report.get("repair")
+        repair_block: dict[str, Any] = repair_raw if isinstance(repair_raw, dict) else {}
+        budget_raw = report.get("budget")
+        budget_used_raw = budget_raw.get("used") if isinstance(budget_raw, dict) else None
+        budget_used: dict[str, Any] = budget_used_raw if isinstance(budget_used_raw, dict) else {}
+        metrics_raw = report.get("metrics")
+        metrics_block: dict[str, Any] = metrics_raw if isinstance(metrics_raw, dict) else {}
+        retry_limit = int(
+            repair_block.get("max_replans")
+            or getattr(quality.effective.budget, "retries", 3)
+            or 3
+        )
+        retries_used = int(repair_block.get("retry_calls") or budget_used.get("retries") or 0)
+        model_calls = int(
+            repair_block.get("model_calls")
+            or metrics_block.get("model_calls")
+            or budget_used.get("model_calls")
+            or 0
+        )
+        elapsed_s = float(budget_used.get("seconds") or 0.0)
+        glb_meas = export.get("glb_measurement") if isinstance(export, dict) else None
+        glb_tris = glb_meas.get("triangles") if isinstance(glb_meas, dict) else 0
+        tris_used = int(glb_tris or budget_used.get("triangles") or 0)
+        first_fail = (
+            report.get("error")
+            or (
+                next(
+                    (
+                        f"{c.get('id')}: {c.get('detail')}"
+                        for c in conformance.get("checks", [])
+                        if isinstance(c, dict) and c.get("status") != "ok"
+                    ),
+                    None,
+                )
+            )
+            or (export.get("error") if isinstance(export, dict) else None)
+        )
+        progress_pass = str(
+            report.get("stopped_after_pass")
+            or ("export" if export.get("status") == "ok" else "micro")
+        )
+        reporter = TerminalProgressReporter(retry_limit=retry_limit)
+        print(
+            reporter.update(
+                current_pass=progress_pass,
+                part_name=last_part,
+                completed_branches=len(geom_parts),
+                total_branches=len(plan_parts),
+                retries_used=retries_used,
+                model_calls=model_calls,
+                elapsed_seconds=elapsed_s,
+                triangles_used=tris_used,
+                failure_reason=str(first_fail) if first_fail else None,
+            ),
+            file=sys.stderr,
+        )
+        print(f"Assembly: {four['built']}")
+        print(f"Export: {four['exported']}{export_reason}")
         print(f"Pipeline checks: {report['acceptance']['status']}")
-        print(f"Requirements: {conformance['status']}" + (f" ({reason})" if reason else ""))
+        print(f"Design brief: {report['brief_validation']['status']}")
+        print(f"Final visual assessment: {four['visually_evaluated']}")
+        for verdict in (report["brief_validation"], conformance):
+            for item in verdict["checks"]:
+                if item["status"] == "failed":
+                    print(f"{item['id']}: {item['detail']}")
+        print(f"Requirements: {four['requirements_verified']}" + (f" ({reason})" if reason else ""))
         print(f"Publication: {report['publication']['status']}")
+        for fc in build_failure_continuations(report, report_dir=report_path.parent):
+            part_hint = f" part={fc.part_id}" if fc.part_id else ""
+            print(
+                f"Failure [{fc.check_id}]{part_hint}: measured={fc.measured} target={fc.target} "
+                f"-> continue: {fc.continue_command}"
+            )
         if "repair" in report:
             repair = report["repair"]
             print(
@@ -1094,15 +1393,42 @@ async def _run_assembly(
                         print(f"Visual layout review: {review['verdict']}{detail}")
                     break
 
+    exit_code = resolve_exit_code(report, strict=getattr(args, "strict_acceptance", False))
+    if exit_code == ExitCode.STOPPED_AT_PASS:
+        ckpt_root = attempt.root if attempt is not None else output_dir
+        ckpt = save_interrupt_checkpoint(
+            ckpt_root,
+            prompt=prompt,
+            session_id=report.get("session_id") or (attempt.attempt_id if attempt is not None else None),
+            completed_steps=[
+                str(s.get("id") or s.get("name"))
+                for s in (report.get("steps") or [])
+                if isinstance(s, dict) and s.get("status") == "completed"
+            ],
+            stopped_stage=str(report.get("stopped_after_pass")),
+            reason="stop_after_pass",
+            saved_settings=args.run_config.to_dict() if getattr(args, "run_config", None) is not None else {},
+            plan=report.get("plan") or None,
+            scene_path=report["outputs"].get("scene"),
+        )
+        print(f"Stopped after pass: {report['stopped_after_pass']}")
+        print(f"Checkpoint: {ckpt.checkpoint_path}")
+        print(f"Continue with: {ckpt.resume_command}")
+        print(f"Report: {report_path}")
+        return int(ExitCode.STOPPED_AT_PASS)
+
     if report["status"] != "ok":
         print(
-            f"Assembly pipeline failed at {report.get('failed_step')}: {report.get('error')}",
+            format_user_error(
+                f"Assembly pipeline failed at {report.get('failed_step')}: {report.get('error')}",
+                stage=str(report.get("failed_step") or stage),
+            ),
             file=sys.stderr,
         )
-        for label, key in (("Report", "report"), *specs, *artifacts):
+        for label, key in (("Report", "report"), *specs, *artifacts, ("User report", "user_report")):
             if path := report["outputs"].get(key):
                 print(f"{label}: {path}", file=sys.stderr)
-        return 1
+        return int(exit_code)
 
     if geometry:
         print(f"Designed geometry for {len(report['part_geometries'])} part(s)")
@@ -1114,15 +1440,21 @@ async def _run_assembly(
         if stage != "compose" and report["export"]["status"] == "skipped":
             print(f"Blender skipped: {report['export']['reason']}")
     else:
+        if "repair" in report:
+            repair = report["repair"]
+            print(
+                f"Model calls: {repair['model_calls']} ({repair['retry_calls']} in retries); "
+                f"pipeline replans: {repair['replans']}/{repair.get('max_replans', '?')}"
+            )
         print(
             f"Planned {len(report['plan'].get('parts') or [])} unique part(s); "
             f"designed {len(report['part_designs'])} part(s)"
         )
-    for label, key in (*specs, *artifacts):
+    for label, key in (*specs, *artifacts, ("User report", "user_report")):
         if path := report["outputs"].get(key):
             print(f"  {label}: {path}")
     print(f"  Report: {report_path}")
-    return 0
+    return int(exit_code)
 
 
 def _assembly_report_secrets(args: argparse.Namespace) -> tuple[str, ...]:
@@ -1130,26 +1462,195 @@ def _assembly_report_secrets(args: argparse.Namespace) -> tuple[str, ...]:
 
 
 def _cmd_assembly(args: argparse.Namespace, *, stage: _AssemblyStage) -> int:
+    from .cli_control import (
+        ExitCode,
+        apply_budget_overrides,
+        apply_local_scene_edit,
+        compute_revision_diff,
+        discover_revisions,
+        format_edit_impact_preview,
+        format_revisions_table,
+        generate_offline_user_report,
+        load_resume_state,
+        parse_set_assignments,
+        preview_edit_impact,
+        resolve_run_config,
+        run_dry_run,
+    )
+
     output_dir = _assembly_output_dir(args.output)
+    if getattr(args, "list_revisions", False):
+        target_dir = Path(args.resume) if getattr(args, "resume", None) else output_dir
+        revs = discover_revisions(target_dir)
+        if getattr(args, "json", False):
+            print(json.dumps([r.to_dict() for r in revs], indent=2, ensure_ascii=False))
+        else:
+            print(format_revisions_table(revs))
+        return int(ExitCode.OK)
+
     try:
+        resume_state: dict[str, Any] | None = None
+        resume_arg = getattr(args, "resume", None)
+        if resume_arg:
+            resume_state = load_resume_state(resume_arg)
+
+        saved_settings = resume_state.get("saved_settings") if isinstance(resume_state, dict) else None
+        cli_cfg = {
+            "quality": getattr(args, "quality", None),
+            "stop_after": getattr(args, "stop_after", None),
+            "resume": resume_arg,
+            "seed": getattr(args, "seed", None),
+            "max_seconds": getattr(args, "max_seconds", None),
+            "max_triangles": getattr(args, "max_triangles", None),
+            "max_map_size": getattr(args, "max_map_size", None),
+            "max_texels": getattr(args, "max_texels", None),
+        }
+        run_config = resolve_run_config(
+            cli_values=cli_cfg,
+            saved=saved_settings,
+            default_seed=ASSEMBLY_COMPLETION_OPTIONS["seed"],
+        )
+        args.run_config = run_config
+        args.quality = run_config.quality
+        args.seed = run_config.seed
+        args.stop_after = run_config.stop_after
+
+        if not getattr(args, "prompt", None):
+            if resume_state and resume_state.get("prompt"):
+                args.prompt = str(resume_state["prompt"])
+            else:
+                raise ValueError(
+                    "prompt is required unless --resume provides a saved prompt or --list-revisions is set"
+                )
         check_prompt_budget(args.prompt)
+
+        quality = resolve_profile(run_config.quality)
+        quality, budget_caps = apply_budget_overrides(quality, run_config)
+        args.resolved_quality = quality
+
+        targets = list(getattr(args, "target", None) or ())
+        edit_scope = getattr(args, "edit_scope", None)
+        set_updates = parse_set_assignments(getattr(args, "set_values", None))
+        edit_impact = None
+        if targets or edit_scope or set_updates:
+            if not (resume_state and isinstance(resume_state.get("scene"), dict)):
+                raise ValueError(
+                    "Targeted edits (--target/--edit-scope/--set) require --resume pointing to a saved scene"
+                )
+            has_shape = bool(set(set_updates) & {"size_m", "width", "depth", "height", "scale"})
+            scope_val = edit_scope or ("material-only" if set_updates and not has_shape else "all-copies")
+            edit_impact = preview_edit_impact(resume_state["scene"], targets, scope_val, set_updates)
+
+        if getattr(args, "dry_run", False):
+            plan_out = run_dry_run(
+                prompt=args.prompt,
+                config=run_config,
+                resume_state=resume_state,
+                blender_executable=getattr(args, "blender", None),
+                no_blender=bool(getattr(args, "no_blender", False)),
+                provider=getattr(args, "provider", "llamacpp") or "llamacpp",
+                model=getattr(args, "model", None),
+                base_url=getattr(args, "base_url", None),
+                brief_path=getattr(args, "brief", None),
+                requirements_path=Path(args.requirements) if getattr(args, "requirements", None) else None,
+                replay_path=Path(args.replay) if getattr(args, "replay", None) else None,
+                edit_impact=edit_impact,
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(plan_out.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(plan_out.format_terminal())
+            return int(ExitCode.OK)
+
+        # Deterministic local edit or quality upgrade on resumed scene: ZERO LLM calls!
+        if (
+            stage == "compose"
+            and resume_state is not None
+            and isinstance(resume_state.get("scene"), dict)
+            and run_config.stop_after is None
+            and getattr(args, "replay", None) is None
+        ):
+            if edit_impact is not None:
+                print(format_edit_impact_preview(edit_impact))
+                edited_doc, impact = apply_local_scene_edit(
+                    resume_state["scene"], targets, edit_impact.scope, set_updates,
+                )
+            else:
+                edited_doc = dict(resume_state["scene"])
+                impact = None
+            edited_doc["quality"] = scene_quality_report(quality)
+            rev_diff = compute_revision_diff(resume_state["scene"], edited_doc)
+            parsed = parse_scene_document(edited_doc)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            scene_out = _write_scene_file(output_dir, edited_doc)
+            export_block: dict[str, Any]
+            if getattr(args, "no_blender", False):
+                export_block = {"status": "skipped", "reason": "--no-blender"}
+            else:
+                blender = getattr(args, "blender", None) or find_blender()
+                with use_profile(quality):
+                    exp_res = asyncio.run(export_scene(parsed, output_dir, blender))
+                export_block = {"status": "ok", **exp_res}
+            edit_report: dict[str, Any] = {
+                "status": "ok",
+                "prompt": edited_doc["prompt"],
+                "assembly": {"status": "ok"},
+                "acceptance": {"status": "ok"},
+                "conformance": {"status": "unverified", "checks": []},
+                "verdicts": {"technical": "ok", "independent": "unverified", "visual": "unverified"},
+                "quality": edited_doc["quality"],
+                "run_config": run_config.to_dict(),
+                **({"edit_impact": impact.to_dict()} if impact is not None else {}),
+                "revision_diff": rev_diff,
+                "llm_calls": 0,
+                "export": export_block,
+                "outputs": {
+                    "scene": str(scene_out),
+                    **({k: export_block[k] for k in ("blend", "glb", "render") if k in export_block}),
+                    "report": str(output_dir / "assembly_report.json"),
+                },
+            }
+            if not getattr(args, "no_html_report", False):
+                html_rep = generate_offline_user_report(
+                    edit_report,
+                    output_dir,
+                    revisions=discover_revisions(Path(resume_arg).parent if resume_arg else output_dir),
+                    revision_diff=rev_diff,
+                )
+                edit_report["outputs"]["user_report"] = html_rep.html_path
+            rep_path = _write_report(output_dir, "assembly_report.json", edit_report)
+            print(f"Scene: {scene_out}")
+            print(f"Report: {rep_path}")
+            return int(ExitCode.OK)
+
+        if stage == "compose":
+            # One ledger spans every model call, retry, replan and export of this attempt.
+            args.budget = RunBudget(budget_caps)
         context = stage_assembly_attempt(output_dir) if stage == "compose" else nullcontext()
         with context as attempt:
             return _start_assembly(args, attempt.staging if attempt else output_dir, stage, attempt)
-    except (OSError, ValueError) as exc:
+    except BudgetExceeded as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
+        return int(ExitCode.INVALID_INPUT)
+    except (OSError, ValueError, AssemblySceneError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return int(ExitCode.INVALID_INPUT)
 
 
 def _start_assembly(
     args: argparse.Namespace, output_dir: Path, stage: _AssemblyStage, attempt: AssemblyAttempt | None,
 ) -> int:
     requirements = None
+    brief = None
+    quality = getattr(args, "resolved_quality", None) or resolve_profile(getattr(args, "quality", None) or "preview")
     try:
         if attempt is not None:
+            brief = build_design_brief(args.prompt, read_project(args.brief))
             requirements = read_requirements(
                 Path(args.requirements) if args.requirements is not None else None, strict=args.strict_acceptance,
             )
+            if requirements:
+                bind_roles(requirements, brief.project.role_map)
         orchestrator = _build_assembly_orchestrator(args)
     except (OSError, ValueError, LLMError) as exc:
         report = _build_assembly_report(args.prompt, None, output_dir, setup_error=str(exc), stage=stage)
@@ -1157,6 +1658,8 @@ def _start_assembly(
         if attempt is not None:
             report["acceptance"] = verify_assembly_acceptance(report)
             report["conformance"] = evaluate_requirements(None, requirements)
+            if brief:
+                report["design_brief"] = brief.report()
             report, report_path = attempt.publish(report, strict=args.strict_acceptance, secrets=secrets)
         else:
             report = redact_content(report, secrets=secrets)
@@ -1164,7 +1667,8 @@ def _start_assembly(
         print(f"Error: {report['error']}\nReport: {report_path}", file=sys.stderr)
         return 2
     return asyncio.run(
-        _run_assembly(args, output_dir, orchestrator, stage=stage, requirements=requirements, attempt=attempt),
+        _run_assembly(args, output_dir, orchestrator, stage=stage, requirements=requirements,
+                      brief=brief, quality=quality, attempt=attempt),
     )
 
 
@@ -1187,10 +1691,10 @@ async def _export_assembly_composition(
     try:
         document = build_scene_document(
             report["prompt"], report["plan"], report["part_geometries"], report["part_materials"],
-            composition["composition"],
+            composition["composition"], quality=report.get("quality"),
         )
         scene = parse_scene_document(document)
-        scene_path = _write_report(output_dir, ASSEMBLY_SCENE_FILENAME, document)
+        scene_path = _write_scene_file(output_dir, document)
     except (AssemblySceneError, OSError) as exc:
         error = str(exc)
         report.update(status="failed", failed_step="Assembly scene", error=error)
@@ -1208,36 +1712,57 @@ async def _export_assembly_composition(
         except SystemExit:
             report["export"] = {"status": "skipped", "reason": "Blender not found"}
             return scene
-    with observation("Assembly composition export", {
-        "instances": len(document["instances"]),
-        "scene": str(scene_path),
-    }) as span:
-        try:
-            result = await export_scene(scene, output_dir, blender, orchestrator.daemon_client)
-        except Exception as exc:
-            report.update(status="failed", failed_step="Assembly export", error=f"Assembly export failed: {exc}")
-            report["export"] = {"status": "failed", "error": str(exc)}
-            report["export"]["isolation"] = orchestrator.daemon_client.isolation_status
-        else:
-            document["render_settings"] = {
-                **document["render_settings"],
-                "camera": dict(result["camera"]),
-            }
-            _write_report(output_dir, ASSEMBLY_SCENE_FILENAME, document)
-            report["outputs"].update(
-                render=result["render"], blend=result["blend"], glb=result["glb"],
-            )
-            report["export"] = {
-                "status": "ok", "render": result["render"],
-                "blend": result["blend"], "glb": result["glb"],
-                "blender_version": result["blender_version"],
-                "isolation": result["isolation"],
-                "exported_glb": result["exported_glb"],
-            }
-        if span is not None:
-            span.update(output=report["export"])
-            if report["status"] != "ok":
-                span.update(level="ERROR", status_message=report["error"])
+    # Only now is a bake certain to happen, so the cost is reserved immediately
+    # before Blender allocates any map; a shortfall stops the export here.
+    budget = getattr(args, "budget", None)
+    textured = sum(1 for item in report["part_materials"] if item["material"].get("texture"))
+    # The scene records the enforced profile, so the charge uses the caps a
+    # rebuild would resolve rather than whatever profile a caller hopes for.
+    baked = resolution_from_scene(report["quality"]).effective.bake
+    reservation = budget.reserve(texels=textured * baked.texels()) if budget else nullcontext({})
+    with reservation:
+        with observation("Assembly composition export", {
+            "instances": len(document["instances"]),
+            "scene": str(scene_path),
+        }) as span:
+            try:
+                result = await export_scene(scene, output_dir, blender, orchestrator.daemon_client)
+            except Exception as exc:
+                report.update(status="failed", failed_step="Assembly export", error=f"Assembly export failed: {exc}")
+                report["export"] = {"status": "failed", "error": str(exc)}
+                report["export"]["isolation"] = orchestrator.daemon_client.isolation_status
+            else:
+                document["render_settings"] = {
+                    **document["render_settings"],
+                    "camera": dict(result["camera"]),
+                }
+                _write_scene_file(output_dir, document)
+                report["outputs"].update(
+                    render=result["render"], blend=result["blend"], glb=result["glb"],
+                )
+                report["export"] = {
+                    "status": "ok", "render": result["render"],
+                    "blend": result["blend"], "glb": result["glb"],
+                    "blender_version": result["blender_version"],
+                    "isolation": result["isolation"],
+                    "exported_glb": result["exported_glb"],
+                    **({"glb_verification": result["glb_verification"]} if result.get("glb_verification") else {}),
+                    **({"blend_hierarchy": result["blend_hierarchy"]} if result.get("blend_hierarchy") else {}),
+                    **(
+                        {"format_compatibility": result["format_compatibility"]}
+                        if result.get("format_compatibility")
+                        else {}
+                    ),
+                    **({"round_trip": result["round_trip"]} if result.get("round_trip") else {}),
+                    **({"uv_reports": result["uv_reports"]} if result.get("uv_reports") else {}),
+                    **({"glb_slots": result["glb_slots"]} if result.get("glb_slots") else {}),
+                }
+                if result.get("format_compatibility"):
+                    report["format_compatibility"] = result["format_compatibility"]
+            if span is not None:
+                span.update(output=report["export"])
+                if report["status"] != "ok":
+                    span.update(level="ERROR", status_message=report["error"])
     return scene
 
 
@@ -1246,34 +1771,168 @@ def cmd_assembly_compose(args: argparse.Namespace) -> int:
 
 
 def cmd_assembly_rebuild(args: argparse.Namespace) -> int:
+    from .cli_control import (
+        ExitCode,
+        apply_budget_overrides,
+        apply_local_scene_edit,
+        compute_revision_diff,
+        discover_revisions,
+        format_edit_impact_preview,
+        format_revisions_table,
+        format_user_error,
+        generate_offline_user_report,
+        parse_set_assignments,
+        preview_edit_impact,
+        resolve_run_config,
+        run_dry_run,
+    )
+    from .export_contract import (
+        ExecutorCompatibilityError,
+        RebuildMode,
+        SnapshotIsolationGuard,
+        load_scene_for_rebuild,
+    )
+
     output_dir = _assembly_output_dir(args.output)
+    if getattr(args, "list_revisions", False):
+        revs = discover_revisions(Path(args.scene) if args.scene else output_dir)
+        if getattr(args, "json", False):
+            print(json.dumps([r.to_dict() for r in revs], indent=2, ensure_ascii=False))
+        else:
+            print(format_revisions_table(revs))
+        return int(ExitCode.OK)
+
+    mode = getattr(args, "mode", RebuildMode.AUTO.value)
+    allow_mismatch = bool(getattr(args, "allow_executor_mismatch", False))
+    verify_rt = bool(getattr(args, "verify_round_trip", False))
     try:
-        document = read_json_object(Path(args.scene), max_bytes=MAX_SCENE_BYTES)
-        scene = parse_scene_document(document)
+        if not args.scene:
+            raise ValueError("scene path is required unless --list-revisions is set")
+        prepared = load_scene_for_rebuild(
+            Path(args.scene),
+            mode=mode,
+            allow_executor_mismatch=allow_mismatch,
+        )
+        scene = prepared.scene
+        orig_doc = scene.to_document()
+        saved_q = (scene.quality or {}).get("requested") or (scene.quality or {}).get("profile")
+        run_config = resolve_run_config(
+            cli_values={
+                "quality": getattr(args, "quality", None),
+                "max_seconds": getattr(args, "max_seconds", None),
+                "max_triangles": getattr(args, "max_triangles", None),
+                "max_map_size": getattr(args, "max_map_size", None),
+                "max_texels": getattr(args, "max_texels", None),
+            },
+            saved={"quality": saved_q} if saved_q else None,
+        )
+        resolution = (
+            resolve_profile(run_config.quality)
+            if getattr(args, "quality", None)
+            else (resolution_from_scene(scene.quality) if scene.quality else resolve_profile(run_config.quality))
+        )
+        resolution, _ = apply_budget_overrides(resolution, run_config)
+
+        targets = list(getattr(args, "target", None) or ())
+        edit_scope = getattr(args, "edit_scope", None)
+        set_updates = parse_set_assignments(getattr(args, "set_values", None))
+        edit_impact = None
+        rev_diff = None
+        if targets or edit_scope or set_updates:
+            scope_val = edit_scope or (
+                "material-only"
+                if set_updates and not (set(set_updates) & {"size_m", "width", "depth", "height", "scale"})
+                else "all-copies"
+            )
+            edit_impact = preview_edit_impact(orig_doc, targets, scope_val, set_updates)
+
+        if getattr(args, "dry_run", False):
+            plan_out = run_dry_run(
+                prompt=scene.prompt,
+                config=run_config,
+                resume_state={"plan": orig_doc["plan"], "scene": orig_doc, "completed_steps": ["plan", "materials"]},
+                blender_executable=getattr(args, "blender", None),
+                no_blender=False,
+                edit_impact=edit_impact,
+                rebuild_mode=prepared.resolved_mode,
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(plan_out.to_dict(), indent=2, ensure_ascii=False))
+            else:
+                print(plan_out.format_terminal())
+            return int(ExitCode.OK)
+
+        if edit_impact is not None:
+            print(format_edit_impact_preview(edit_impact))
+            edited_doc, edit_impact = apply_local_scene_edit(orig_doc, targets, edit_impact.scope, set_updates)
+            if getattr(args, "quality", None):
+                edited_doc["quality"] = scene_quality_report(resolution)
+            rev_diff = compute_revision_diff(orig_doc, edited_doc)
+            scene = parse_scene_document(edited_doc, recompute_recipes=(prepared.resolved_mode == "recipe"))
+            output_dir.mkdir(parents=True, exist_ok=True)
+            _write_scene_file(output_dir, edited_doc)
         blender = args.blender or find_blender()
-    except (AssemblySceneError, OSError, ValueError, SystemExit) as exc:
+    except (AssemblySceneError, ExecutorCompatibilityError, OSError, ValueError, SystemExit) as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
+        return int(ExitCode.INVALID_INPUT)
     try:
-        result = asyncio.run(export_scene(scene, output_dir, blender))
+        guard = SnapshotIsolationGuard() if prepared.resolved_mode == "snapshot" else nullcontext()
+        with guard, use_profile(resolution):
+            result = asyncio.run(
+                export_scene(
+                    scene,
+                    output_dir,
+                    blender,
+                    verify_round_trip=verify_rt,
+                    test_relocation=verify_rt,
+                )
+            )
     except Exception as exc:
         path = _write_report(output_dir, "assembly_rebuild_report.json", {
             "status": "failed",
             "scene": str(Path(args.scene).resolve()),
+            **prepared.to_report_block(),
             "error": str(exc),
         })
-        print(f"Assembly rebuild failed: {exc}\nReport: {path}", file=sys.stderr)
-        return 1
-    path = _write_report(output_dir, "assembly_rebuild_report.json", {
-        "status": "ok",
+        print(format_user_error(f"Assembly rebuild failed: {exc}", stage="rebuild"), file=sys.stderr)
+        print(f"Report: {path}", file=sys.stderr)
+        return int(ExitCode.TECHNICAL_FAILURE)
+    rt_block = result.get("round_trip")
+    rebuild_ok = rt_block is None or rt_block.get("passed", False)
+    rebuild_report: dict[str, Any] = {
+        "status": "ok" if rebuild_ok else "failed",
+        "prompt": scene.prompt,
         "scene": str(Path(args.scene).resolve()),
+        "assembly": {"status": "ok"},
+        "export": {"status": "ok", **result},
+        "conformance": {"status": "unverified", "checks": []},
+        "verdicts": {"technical": "ok", "independent": "unverified", "visual": "unverified"},
+        "quality": scene.quality or scene_quality_report(resolution),
+        "outputs": {
+            "scene": str(Path(args.scene).resolve()),
+            "blend": result["blend"],
+            "glb": result["glb"],
+            "render": result["render"],
+            "report": str(output_dir / "assembly_rebuild_report.json"),
+        },
+        **prepared.to_report_block(),
+        **({"edit_impact": edit_impact.to_dict()} if edit_impact is not None else {}),
+        **({"revision_diff": rev_diff} if rev_diff is not None else {}),
         **result,
-    })
+    }
+    if not getattr(args, "no_html_report", False):
+        html_rep = generate_offline_user_report(
+            rebuild_report, output_dir, revision_diff=rev_diff,
+        )
+        rebuild_report["outputs"]["user_report"] = html_rep.html_path
+    path = _write_report(output_dir, "assembly_rebuild_report.json", rebuild_report)
     print(f"Blend: {result['blend']}")
     print(f"GLB: {result['glb']}")
     print(f"Render: {result['render']}")
+    if html_out := rebuild_report["outputs"].get("user_report"):
+        print(f"User report: {html_out}")
     print(f"Report: {path}")
-    return 0
+    return int(ExitCode.OK if rebuild_ok else ExitCode.SCENE_REJECTED)
 
 
 def _assembly_geometry_document(report: dict[str, Any]) -> dict[str, Any]:
@@ -1296,6 +1955,7 @@ async def _export_parts_preview(
     output_dir: Path,
     blender_executable: str,
     materials: dict[str, dict[str, Any]] | None,
+    quality: QualityProfile,
 ) -> tuple[Path, Path | None]:
     """Export isolated meshes; preserve native nodes in BLEND before baking to GLB."""
     daemon = orchestrator.daemon_client
@@ -1314,9 +1974,9 @@ async def _export_parts_preview(
             for artifact in artifacts:
                 part_id = artifact["part_id"]
                 mesh = artifact["geometry"]
-                width = max(v[0] for v in mesh["vertices_m"])
+                width = max(v[0] for v in points(mesh))
                 params = {
-                    "name": f"part_{part_id}", "vertices": mesh["vertices_m"], "faces": mesh["faces"],
+                    "name": f"part_{part_id}", **blender_input(mesh),
                     "smooth_angle": 40.0,
                     "transform": {"location": [cursor, 0.0, 0.0]},
                 }
@@ -1330,7 +1990,8 @@ async def _export_parts_preview(
             check_artifact_size(candidate, "BLEND preview")
             if glb_candidate is not None:
                 await daemon.call(
-                    "export_part_materials_glb", {"path": str(glb_candidate), "objects": objects},
+                    "export_part_materials_glb", {"path": str(glb_candidate), "objects": objects,
+                                                  "resolution": quality.bake.side},
                 )
                 check_artifact_size(glb_candidate, "GLB preview")
         finally:
@@ -1354,6 +2015,7 @@ async def _preview_assembly_parts(
         except SystemExit:
             report["export"] = {"status": "skipped", "reason": "Blender not found"}
             return
+    quality = resolve_profile(getattr(args, "quality", "preview")).effective
     materials = None
     stage = "geometry"
     if "part_materials" in report:
@@ -1367,7 +2029,7 @@ async def _preview_assembly_parts(
     }) as span:
         try:
             path, glb = await _export_parts_preview(
-                orchestrator, report["part_geometries"], output_dir, blender, materials,
+                orchestrator, report["part_geometries"], output_dir, blender, materials, quality,
             )
         except Exception as exc:
             prefix = "Blend export failed" if materials is None else "Material preview export failed"
@@ -1509,6 +2171,229 @@ def cmd_asset_search(args: argparse.Namespace) -> int:
             f"{match.asset.id:<24} {match.score:6.2f}  "
             f"{match.asset.category:<12} {match.asset.name}"
         )
+    return 0
+
+
+def _texture_index_path(args: argparse.Namespace) -> Path:
+    return Path(
+        args.catalog
+        or os.environ.get("SHAPEFORGE_TEXTURE_INDEX", "assets/textures/.shapeforge_textures.json")
+    )
+
+
+def _load_texture_index(args: argparse.Namespace) -> Any:
+    from .texture_library import TextureIndex
+
+    catalog = _texture_index_path(args)
+    if not catalog.is_file():
+        raise FileNotFoundError(f"texture index not found: {catalog}")
+    return TextureIndex.load(catalog)
+
+
+def cmd_texture_scan(args: argparse.Namespace) -> int:
+    from .texture_library import TextureIndex, TextureLibraryError
+
+    catalog = _texture_index_path(args)
+    library = Path(
+        args.directory
+        or os.environ.get("SHAPEFORGE_TEXTURE_LIBRARY", "src/shapeforge/textures")
+    )
+    try:
+        index = TextureIndex.load(catalog) if catalog.is_file() else TextureIndex()
+        imported = index.scan_directory(library, provider=args.provider)
+        index.save(catalog)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"indexed": [s.id for s in imported], "total": len(index)}, indent=2))
+        return 0
+    print(f"Indexed {len(imported)} texture set(s) from {library}")
+    print(f"Index: {catalog} ({len(index)} total)")
+    return 0
+
+
+def cmd_texture_import(args: argparse.Namespace) -> int:
+    from .texture_library import (
+        TextureIndex,
+        TextureLibraryError,
+        import_ambientcg_dir,
+        import_polyhaven_dir,
+        import_texture_dir,
+    )
+
+    catalog = _texture_index_path(args)
+    metadata: dict[str, Any] = {}
+    if args.license:
+        metadata["license"] = args.license
+    if args.author:
+        metadata["author"] = args.author
+    if args.tile:
+        metadata["tile_size_m"] = [args.tile[0], args.tile[1]]
+    try:
+        if args.provider == "polyhaven":
+            tset = import_polyhaven_dir(args.directory, set_id=args.id, metadata=metadata)
+        elif args.provider == "ambientcg":
+            tset = import_ambientcg_dir(args.directory, set_id=args.id, metadata=metadata)
+        else:
+            tset = import_texture_dir(args.directory, set_id=args.id, metadata=metadata, provider=args.provider)
+        index = TextureIndex.load(catalog) if catalog.is_file() else TextureIndex()
+        index.add(tset)
+        index.save(catalog)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(tset.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"Imported texture set {tset.id!r} ({tset.category}, {tset.license.spdx}, {tset.max_resolution}px)")
+    if tset.missing_maps:
+        print(f"  missing_maps: {', '.join(tset.missing_maps)}")
+    if tset.provenance_warnings:
+        for warning in tset.provenance_warnings:
+            print(f"  warning: {warning}")
+    return 0
+
+
+def cmd_texture_list(args: argparse.Namespace) -> int:
+    from .texture_library import TextureLibraryError
+
+    try:
+        index = _load_texture_index(args)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    sets = index.all_sets()
+    if args.category:
+        sets = [s for s in sets if s.category == args.category.lower()]
+    if args.tone:
+        sets = [s for s in sets if s.tone == args.tone.lower()]
+    if args.license:
+        sets = [s for s in sets if s.license.spdx.upper() == args.license.upper()]
+    if args.json:
+        print(json.dumps([s.to_dict() for s in sets], indent=2, ensure_ascii=False))
+        return 0
+    if not sets:
+        print("No texture sets in index.")
+        return 0
+    print(f"{'id':<24} {'category':<10} {'tone':<10} {'res':>6}  {'license':<12} maps")
+    for s in sets:
+        print(
+            f"{s.id:<24} {s.category:<10} {s.tone:<10} {s.max_resolution:>6}  "
+            f"{s.license.spdx:<12} {','.join(sorted(s.maps))}"
+        )
+    return 0
+
+
+def cmd_texture_info(args: argparse.Namespace) -> int:
+    from .texture_library import TextureLibraryError
+
+    try:
+        index = _load_texture_index(args)
+        tset = index.get(args.set_id, verify_files=args.verify)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(tset.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"{tset.id} ({tset.category}, {tset.tone}, {tset.sample_hex})")
+    print(f"  license: {tset.license.spdx} (proven={tset.license.proven}, redist={tset.license.redistributable})")
+    print(f"  tile_size_m: {tset.tile_size_m[0]:.3f} x {tset.tile_size_m[1]:.3f}")
+    print(f"  normal_convention: {tset.normal_convention}")
+    print(f"  maps: {', '.join(sorted(tset.maps))}")
+    if tset.missing_maps:
+        print(f"  missing_maps: {', '.join(tset.missing_maps)}")
+    if tset.provenance_warnings:
+        print(f"  warnings: {'; '.join(tset.provenance_warnings)}")
+    return 0
+
+
+def cmd_texture_search(args: argparse.Namespace) -> int:
+    from .texture_library import TextureLibraryError
+
+    try:
+        index = _load_texture_index(args)
+        hits = index.search(
+            args.query,
+            category=args.category,
+            tone=args.tone,
+            direction=args.direction,
+            min_resolution=args.min_res,
+            license_filter=args.license,
+            limit=args.limit,
+        )
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(
+            [{"id": h.texture_set.id, "score": h.score, "matched_terms": list(h.matched_terms)} for h in hits],
+            indent=2,
+            ensure_ascii=False,
+        ))
+        return 0
+    if not hits:
+        print("No matching texture sets.")
+        return 0
+    print(f"{'id':<24} {'score':>6}  {'category':<10} {'tone':<10} matched")
+    for h in hits:
+        print(
+            f"{h.texture_set.id:<24} {h.score:6.2f}  {h.texture_set.category:<10} "
+            f"{h.texture_set.tone:<10} {', '.join(h.matched_terms)}"
+        )
+    return 0
+
+
+def cmd_texture_bundle(args: argparse.Namespace) -> int:
+    from .texture_library import RedistributionBlockedError, TextureLibraryError, package_portable_bundle
+
+    try:
+        index = _load_texture_index(args)
+        sets = [index.get(sid, verify_files=True) for sid in args.set_ids]
+        manifest = package_portable_bundle(
+            args.output_dir, sets, target_resolution=args.resolution,
+        )
+    except (RedistributionBlockedError, TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"Packaged {len(manifest.sets)} texture set(s) to {args.output_dir}")
+    print(f"Manifest: {manifest.manifest_path}")
+    return 0
+
+
+def cmd_texture_download(args: argparse.Namespace) -> int:
+    from .texture_library import (
+        TextureIndex,
+        TextureLibraryError,
+        download_ambientcg_set,
+        download_polyhaven_set,
+    )
+
+    try:
+        if args.provider == "polyhaven":
+            tset = download_polyhaven_set(
+                args.asset_id, args.dest_dir, resolution=args.resolution, explicit_download=True,
+            )
+        else:
+            tset = download_ambientcg_set(
+                args.asset_id, args.dest_dir, resolution=args.resolution, explicit_download=True,
+            )
+        if args.catalog:
+            catalog = _texture_index_path(args)
+            index = TextureIndex.load(catalog) if catalog.is_file() else TextureIndex()
+            index.add(tset)
+            index.save(catalog)
+    except (TextureLibraryError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(tset.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    print(f"Downloaded and indexed {tset.id!r} ({tset.license.spdx}) into {args.dest_dir}")
     return 0
 
 
@@ -1818,6 +2703,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", help="LLM model name (default: qwen2.5-coder:7b)")
     p.add_argument("--base-url", help="Custom API base URL for --provider")
     p.add_argument("--api-key", help="API key for cloud providers")
+    p.add_argument(
+        "--max-replans",
+        type=_assembly_max_replans,
+        default=None,
+        help="Maximum repair replan rounds in A1 planning (default: 3)",
+    )
     p.set_defaults(func=cmd_assembly_plan)
     for command, handler, help_text, files, description in (
         ("assembly-geometry", cmd_assembly_geometry,
@@ -1839,19 +2730,56 @@ def main(argv: list[str] | None = None) -> int:
             epilog=f'Example: shapeforge {command} "oak writing desk" --provider llamacpp '
                    "--base-url http://127.0.0.1:8080/v1 --model qwen3.5-4b -o out/desk",
         )
-        p.add_argument("prompt", help="Text description of the object")
+        if command == "assembly-compose":
+            p.add_argument(
+                "prompt", nargs="?",
+                help="Text description of the object (optional with --resume/--list-revisions)",
+            )
+        else:
+            p.add_argument("prompt", help="Text description of the object")
         p.add_argument("-o", "--output", help="Output directory (default: out/assembly/<timestamp>)")
         p.add_argument("--provider", choices=["local", "ollama", "openai", "llamacpp", "gemini"],
                        default="llamacpp", help="LLM provider (default: llamacpp)")
         p.add_argument("--model", help="LLM model name (default: qwen2.5-coder:7b)")
         p.add_argument("--base-url", help="Custom API base URL for --provider")
         p.add_argument("--api-key", help="API key for cloud providers")
-        p.add_argument("--seed", type=_assembly_seed, default=ASSEMBLY_COMPLETION_OPTIONS["seed"],
-                       help="llama.cpp decoding seed (default: %(default)s)")
+        p.add_argument("--seed", type=_assembly_seed, default=None,
+                       help=f"llama.cpp decoding seed (CLI > env > saved > {ASSEMBLY_COMPLETION_OPTIONS['seed']})")
         blender = p.add_mutually_exclusive_group()
         blender.add_argument("--blender", help="Blender executable for preview exports (default: autodetect)")
         blender.add_argument("--no-blender", action="store_true", help="Write JSON only, without preview exports")
         if command == "assembly-compose":
+            p.add_argument("--brief", type=Path, metavar="JSON", help="User design inputs shared with the planner")
+            p.add_argument("--quality", choices=("preview", "standard", "high"), default=None,
+                           help="Quality profile (precedence: CLI > env > saved > preview)")
+            p.add_argument(
+                "--stop-after", choices=("blockout", "primary", "secondary", "micro"), default=None,
+                help="Stop cleanly after the chosen pass and write a resumable checkpoint (exit code 4)",
+            )
+            p.add_argument("--resume", metavar="PATH", help="Resume from an attempt dir, report, scene, or checkpoint")
+            p.add_argument("--max-seconds", type=float, default=None, help="Wall-clock time limit in seconds")
+            p.add_argument("--max-triangles", type=int, default=None, help="Maximum total triangle budget")
+            p.add_argument("--max-map-size", type=int, default=None, help="Maximum texture map side in pixels")
+            p.add_argument("--max-texels", type=int, default=None, help="Maximum total baked texel budget")
+            p.add_argument(
+                "--dry-run", action="store_true",
+                help="Show upcoming nodes, cache hits, cost range & missing resources",
+            )
+            p.add_argument("--list-revisions", action="store_true", help="List revisions and stable part/instance IDs")
+            p.add_argument(
+                "--target", action="append", metavar="ID",
+                help="Target stable part or instance ID (repeatable)",
+            )
+            p.add_argument(
+                "--edit-scope",
+                choices=("all-copies", "this-instance", "preserve-shape", "material-only"),
+                default=None,
+                help="Edit scope: all-copies, this-instance, preserve-shape, or material-only",
+            )
+            p.add_argument("--set", dest="set_values", action="append", metavar="KEY=VAL",
+                           help="Parameter edit (e.g. width=0.8, size_m=0.8,0.4,0.05, base_color=#2b4c7e)")
+            p.add_argument("--no-html-report", action="store_true", help="Skip generating user_report.html")
+            p.add_argument("--json", action="store_true", help="Emit JSON for --dry-run or --list-revisions")
             p.add_argument(
                 "--visual-review", action="store_true",
                 help="Review renders of the generated meshes with a vision-capable model before composition",
@@ -1875,9 +2803,47 @@ def main(argv: list[str] | None = None) -> int:
         description="Load assembly_scene.json and export .blend, baked .glb and a preview with no model calls.",
         epilog="Example: shapeforge assembly-rebuild out/desk/assembly_scene.json -o out/desk/rebuilt",
     )
-    p.add_argument("scene", help="Path to assembly_scene.json")
+    p.add_argument("scene", nargs="?", help="Path to assembly_scene.json or assembly_scene.sfsc")
     p.add_argument("-o", "--output", help="Output directory (default: out/assembly/<timestamp>)")
     p.add_argument("--blender", help="Blender executable (default: autodetect)")
+    p.add_argument("--quality", choices=("preview", "standard", "high"), default=None,
+                   help="Override quality profile for offline rebuild")
+    p.add_argument("--max-seconds", type=float, default=None, help="Wall-clock time limit in seconds")
+    p.add_argument("--max-triangles", type=int, default=None, help="Maximum triangle cap")
+    p.add_argument("--max-map-size", type=int, default=None, help="Maximum texture map side in pixels")
+    p.add_argument("--max-texels", type=int, default=None, help="Maximum total baked texel cap")
+    p.add_argument(
+        "--dry-run", action="store_true",
+        help="Preview rebuild nodes, cache hits & edit impact without running",
+    )
+    p.add_argument("--list-revisions", action="store_true", help="List revisions under the given path")
+    p.add_argument("--target", action="append", metavar="ID", help="Target stable part or instance ID for local edit")
+    p.add_argument(
+        "--edit-scope",
+        choices=("all-copies", "this-instance", "preserve-shape", "material-only"),
+        default=None,
+        help="Edit scope: all-copies, this-instance, preserve-shape, or material-only",
+    )
+    p.add_argument("--set", dest="set_values", action="append", metavar="KEY=VAL",
+                   help="Local edit assignment (e.g. height=0.8, base_color=#2b4c7e, roughness=0.3)")
+    p.add_argument("--no-html-report", action="store_true", help="Skip generating user_report.html")
+    p.add_argument("--json", action="store_true", help="Emit JSON for --dry-run or --list-revisions")
+    p.add_argument(
+        "--mode",
+        choices=("auto", "snapshot", "recipe"),
+        default="auto",
+        help="Replay frozen snapshot arrays (snapshot) or recompute from recipe with executor check (recipe)",
+    )
+    p.add_argument(
+        "--allow-executor-mismatch",
+        action="store_true",
+        help="Allow recipe recomputation when recorded executor versions differ",
+    )
+    p.add_argument(
+        "--verify-round-trip",
+        action="store_true",
+        help="Open exported BLEND and re-import GLB in clean relocated Blender processes to verify fidelity",
+    )
     p.set_defaults(func=cmd_assembly_rebuild)
     p = sub.add_parser("asset", help="Manage the asset catalog")
     asset_sub = p.add_subparsers(dest="asset_command", required=True)
@@ -1910,6 +2876,71 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--limit", type=int, default=10, help="Maximum results (default: 10)")
     sp.add_argument("--json", action="store_true", help="Print results with scores as JSON")
     sp.set_defaults(func=cmd_asset_search)
+
+    tp = sub.add_parser("texture", help="Manage the local PBR texture library (F23)")
+    tex_sub = tp.add_subparsers(dest="texture_command", required=True)
+
+    t_scan = tex_sub.add_parser("scan", help="Scan a directory of PBR texture sets into the index")
+    t_scan.add_argument("directory", nargs="?", help="Texture root directory")
+    t_scan.add_argument("--catalog", help="Texture index JSON path")
+    t_scan.add_argument("--provider", default="local", choices=["local", "polyhaven", "ambientcg"])
+    t_scan.add_argument("--json", action="store_true")
+    t_scan.set_defaults(func=cmd_texture_scan)
+
+    t_imp = tex_sub.add_parser("import", help="Import one local texture set directory")
+    t_imp.add_argument("directory", help="Directory containing image maps")
+    t_imp.add_argument("--id", help="Explicit texture set ID")
+    t_imp.add_argument("--catalog", help="Texture index JSON path")
+    t_imp.add_argument("--provider", default="local", choices=["local", "polyhaven", "ambientcg"])
+    t_imp.add_argument("--license", help="SPDX license identifier (e.g. CC0-1.0)")
+    t_imp.add_argument("--author", help="Author or attribution string")
+    t_imp.add_argument("--tile", nargs=2, type=float, metavar=("W", "H"), help="Physical tile size in meters")
+    t_imp.add_argument("--json", action="store_true")
+    t_imp.set_defaults(func=cmd_texture_import)
+
+    t_list = tex_sub.add_parser("list", help="List indexed PBR texture sets")
+    t_list.add_argument("--catalog", help="Texture index JSON path")
+    t_list.add_argument("--category", help="Filter by category")
+    t_list.add_argument("--tone", help="Filter by tone")
+    t_list.add_argument("--license", help="Filter by SPDX license")
+    t_list.add_argument("--json", action="store_true")
+    t_list.set_defaults(func=cmd_texture_list)
+
+    t_info = tex_sub.add_parser("info", help="Show metadata and provenance for one texture set")
+    t_info.add_argument("set_id", help="Texture set ID")
+    t_info.add_argument("--catalog", help="Texture index JSON path")
+    t_info.add_argument("--verify", action="store_true", help="Verify SHA-256 hashes of every map on disk")
+    t_info.add_argument("--json", action="store_true")
+    t_info.set_defaults(func=cmd_texture_info)
+
+    t_search = tex_sub.add_parser("search", help="Search indexed PBR texture sets (zero-match returns empty)")
+    t_search.add_argument("query", nargs="?", default="", help="Free-text RU/EN search query")
+    t_search.add_argument("--catalog", help="Texture index JSON path")
+    t_search.add_argument("--category", help="Filter by category")
+    t_search.add_argument("--tone", help="Filter by tone")
+    t_search.add_argument("--direction", help="Filter by texture direction")
+    t_search.add_argument("--min-res", type=int, help="Minimum resolution in pixels")
+    t_search.add_argument("--license", help="Filter by SPDX license")
+    t_search.add_argument("--limit", type=int, default=10)
+    t_search.add_argument("--json", action="store_true")
+    t_search.set_defaults(func=cmd_texture_search)
+
+    t_bundle = tex_sub.add_parser("bundle", help="Package permitted texture sets into a portable offline bundle")
+    t_bundle.add_argument("output_dir", help="Destination bundle directory")
+    t_bundle.add_argument("set_ids", nargs="+", help="Texture set IDs to include")
+    t_bundle.add_argument("--catalog", help="Texture index JSON path")
+    t_bundle.add_argument("--resolution", type=int, help="Optional max side resolution for packaged maps")
+    t_bundle.add_argument("--json", action="store_true")
+    t_bundle.set_defaults(func=cmd_texture_bundle)
+
+    t_dl = tex_sub.add_parser("download", help="Explicitly download a Poly Haven or ambientCG texture set")
+    t_dl.add_argument("provider", choices=["polyhaven", "ambientcg"])
+    t_dl.add_argument("asset_id", help="Upstream asset ID (e.g. oak_veneer_01, Wood049)")
+    t_dl.add_argument("dest_dir", help="Local destination directory")
+    t_dl.add_argument("--resolution", default="1k", help="Target resolution (e.g. 1k, 2k, 4k)")
+    t_dl.add_argument("--catalog", help="Optionally add downloaded set to this index JSON")
+    t_dl.add_argument("--json", action="store_true")
+    t_dl.set_defaults(func=cmd_texture_download)
 
     p = sub.add_parser(
         "reconstruct",
@@ -1961,4 +2992,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

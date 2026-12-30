@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {
+      "id": "woven",
+      "kind": "surface",
+      "part": "tile",
+      "pattern": "weave"
+    },
+    {
+      "id": "contrast",
+      "kind": "texture",
+      "part": "tile",
+      "min_rgb_delta": 32,
+      "min_relief_m": 0.0003
+    }
+  ]
+}

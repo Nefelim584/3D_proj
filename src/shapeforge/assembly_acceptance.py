@@ -15,9 +15,17 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-__all__ = ["acceptance_summary", "verify_assembly_acceptance"]
+__all__ = ["acceptance_summary", "verify_assembly_acceptance", "verify_combined_acceptance"]
 
-_METHODS = frozenset({"mesh", "procedural"})
+_METHODS = frozenset({"mesh", "procedural", "recipe"})
+_VALID_VERIFICATION_METHODS = frozenset({
+    "analytic",
+    "mesh_measurement",
+    "map_analysis",
+    "image_comparison",
+    "vlm_observation",
+    "manual",
+})
 
 
 def verify_assembly_acceptance(report: Mapping[str, Any]) -> dict[str, Any]:
@@ -77,9 +85,11 @@ def verify_assembly_acceptance(report: Mapping[str, Any]) -> dict[str, Any]:
             method_errors.append(f"{part_id}: method {method!r}")
         if any(key in geometry for key in ("family", "preset", "catalog_id")):
             method_errors.append(f"{part_id}: geometry refers to a family or preset")
+        if method == "recipe" and not isinstance(geometry.get("recipe"), dict):
+            method_errors.append(f"{part_id}: recipe geometry has no recipe object")
     record(
         "model_chosen_construction",
-        "The model chose mesh or procedural for every part, without a family fallback",
+        "The model chose mesh, procedural or recipe for every part, without a family fallback",
         not method_errors and bool(methods),
         "; ".join(method_errors) if method_errors else ", ".join(sorted(set(methods.values()))),
     )
@@ -118,7 +128,14 @@ def verify_assembly_acceptance(report: Mapping[str, Any]) -> dict[str, Any]:
         part_traces = _mapping(report.get(section))
         for part_id in part_ids:
             trace = part_traces.get(part_id)
+            shared = _mapping(trace).get("shared_with") if section == "materials" else None
+            if isinstance(shared, str) and shared in part_ids and shared != part_id:
+                trace = part_traces.get(shared)
             source = _mapping(trace).get("reused_from_round")
+            if source == "checkpoint":
+                if _mapping(trace).get("error") or _mapping(trace).get("attempts") != 0:
+                    trace_errors.append(f"{label} {part_id}: invalid reused artifact")
+                continue
             if source is not None:
                 if type(source) is not int or not 1 <= source < len(rounds):
                     trace_errors.append(f"{label} {part_id}: invalid reuse source")
@@ -136,6 +153,74 @@ def verify_assembly_acceptance(report: Mapping[str, Any]) -> dict[str, Any]:
         not trace_errors,
         "; ".join(trace_errors) if trace_errors else "all traces present",
     )
+
+    failed = [check["id"] for check in checks if not check["ok"]]
+    return {
+        "status": "ok" if not failed else "failed",
+        "checks": checks,
+        "failed": failed,
+    }
+
+
+def verify_combined_acceptance(report: Mapping[str, Any]) -> dict[str, Any]:
+    """F27 acceptance gate combining A5 technical checks with measurement & visual-critic invariants."""
+    base = verify_assembly_acceptance(report)
+    checks: list[dict[str, Any]] = list(base["checks"])
+
+    def record(identifier: str, description: str, ok: bool, detail: str) -> None:
+        checks.append({"id": identifier, "description": description, "ok": ok, "detail": detail})
+
+    scene = _mapping(report.get("scene"))
+    diag = _mapping(scene.get("diagnostic"))
+    requested = bool(scene.get("requested"))
+    if requested:
+        unavailable = diag.get("status") == "unavailable" or scene.get("status") == "unverified"
+        if diag.get("status") == "unavailable":
+            record(
+                "visual_review_executed",
+                "Requested visual review must not pass silently when projector, model, or frame is unavailable",
+                False,
+                str(diag.get("detail") or diag.get("reason") or "visual review unavailable"),
+            )
+        else:
+            record(
+                "visual_review_executed",
+                "Requested visual review completed with an explicit verdict",
+                not unavailable and scene.get("status") == "approved",
+                f"scene status={scene.get('status')!r}",
+            )
+
+    combined = _mapping(report.get("combined_review"))
+    if combined:
+        raw_results = _sequence(combined.get("results"))
+        bad_methods = [
+            str(item.get("check_id"))
+            for item in raw_results
+            if isinstance(item, Mapping) and item.get("method") not in _VALID_VERIFICATION_METHODS
+        ]
+        record(
+            "verification_methods_bound",
+            "Every F27 review result binds one explicit non-substitutable verification method",
+            bool(raw_results) and not bad_methods,
+            "invalid method on: " + ", ".join(bad_methods) if bad_methods else f"{len(raw_results)} bound check(s)",
+        )
+        overall = combined.get("overall_status")
+        pub_status = combined.get("publication_status")
+        unverified_or_fail = [
+            str(item.get("check_id"))
+            for item in raw_results
+            if isinstance(item, Mapping) and item.get("required", True) and item.get("status") != "pass"
+        ]
+        gate_ok = overall == "pass" and not unverified_or_fail and pub_status == "accepted"
+        record(
+            "combined_review_verdict",
+            "Measurements and independent visual critic agree without unverified or failing required checks",
+            gate_ok,
+            (
+                f"overall={overall!r}, publication={pub_status!r}, "
+                f"non-passing={', '.join(unverified_or_fail) or 'none'}"
+            ),
+        )
 
     failed = [check["id"] for check in checks if not check["ok"]]
     return {

@@ -33,7 +33,6 @@ import subprocess
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +50,8 @@ from .assembly_collision_ipc import (
     parse_result,
 )
 from .assembly_collision_sandbox import isolation_profile, log_isolation, worker_command
+from .instance_geometry import realized
+from .runtime_perf import SpatialIndex3D
 
 __all__ = [
     "Mat3",
@@ -128,7 +129,11 @@ def mesh_bounds_and_overlaps(
     designs: dict[str, _Design] = {}
     affines: dict[str, np.ndarray] = {}
     bounds: dict[str, tuple[Vec3, Vec3]] = {}
-    for instance_id, pose in poses.items():
+    instance_ids = list(poses)
+    mins_arr = np.empty((len(instance_ids), 3), dtype=np.float64)
+    maxs_arr = np.empty((len(instance_ids), 3), dtype=np.float64)
+    for idx, instance_id in enumerate(instance_ids):
+        pose = poses[instance_id]
         design = designs.get(pose.part)
         if design is None:
             design = _design(pose.part, sizes, geometries)
@@ -141,24 +146,30 @@ def mesh_bounds_and_overlaps(
             raise MeshCollisionError(f"instance {instance_id!r} has a non-finite placement")
         affines[instance_id] = np.column_stack((matrix, center))
         world = design.vertices @ matrix.T + center
+        wmin = world.min(axis=0)
+        wmax = world.max(axis=0)
+        mins_arr[idx] = wmin
+        maxs_arr[idx] = wmax
         bounds[instance_id] = (
-            (float(world[:, 0].min()), float(world[:, 1].min()), float(world[:, 2].min())),
-            (float(world[:, 0].max()), float(world[:, 1].max()), float(world[:, 2].max())),
+            (float(wmin[0]), float(wmin[1]), float(wmin[2])),
+            (float(wmax[0]), float(wmax[1]), float(wmax[2])),
         )
 
+    # Vectorized O(N log N) sweep-and-prune spatial index replaces quadratic pair scans.
+    spatial = SpatialIndex3D(mins_arr, maxs_arr)
     pairs = [
-        (first, second)
-        for first, second in combinations(poses, 2)
-        if _boxes_overlap(bounds[first], bounds[second])
+        (instance_ids[i], instance_ids[j])
+        for i, j in spatial.overlapping_pairs(tolerance=0.0)
+        if _boxes_overlap(bounds[instance_ids[i]], bounds[instance_ids[j]])
     ]
     if pairs:
         _check_overlaps(poses, designs, affines, bounds, pairs)
 
-    lows = [box[0] for box in bounds.values()]
-    highs = [box[1] for box in bounds.values()]
+    gmin = mins_arr.min(axis=0)
+    gmax = maxs_arr.max(axis=0)
     return (
-        (min(point[0] for point in lows), min(point[1] for point in lows), min(point[2] for point in lows)),
-        (max(point[0] for point in highs), max(point[1] for point in highs), max(point[2] for point in highs)),
+        (float(gmin[0]), float(gmin[1]), float(gmin[2])),
+        (float(gmax[0]), float(gmax[1]), float(gmax[2])),
     )
 
 
@@ -171,6 +182,7 @@ def _design(
     geometry = geometries.get(part)
     if geometry is None:
         raise MeshCollisionError(f"part {part!r} has no geometry")
+    geometry = realized(geometry)
     return _Design(
         np.asarray(geometry["vertices_m"], dtype=np.float64) - np.asarray(size) / 2.0,
         np.asarray(geometry["faces"], dtype=np.uint64),
@@ -257,7 +269,15 @@ def _failure_error(failure: WorkerFailure) -> MeshCollisionError:
 
 
 def _run_worker(payload: bytes) -> WorkerResult:
-    """Run the isolated worker with a hard deadline and always clean up."""
+    data = run_native_worker(payload, result_limit=MAX_RESULT_BYTES)
+    try:
+        return parse_result(_decode(data))
+    except CollisionProtocolError as exc:
+        raise MeshCollisionError(f"collision worker returned an invalid result: {exc}") from exc
+
+
+def run_native_worker(payload: bytes, *, result_limit: int) -> bytes:
+    """Run a bounded collision or modeling request. Never accept output after an abnormal exit."""
     workspace = Path(tempfile.mkdtemp(prefix=_WORKSPACE_PREFIX))
     try:
         profile = isolation_profile(workspace)
@@ -288,7 +308,7 @@ def _run_worker(payload: bytes) -> WorkerResult:
                 f"collision check did not finish within {_WORKER_DEADLINE_SECONDS:g}s; "
                 "the worker was killed"
             )
-        data = _read_bounded(stdout_path)
+        data = _read_bounded(stdout_path, result_limit)
         if data is None:
             raise MeshCollisionError(
                 "collision worker wrote an oversized result" + (f": {stderr_text}" if stderr_text else "")
@@ -298,15 +318,11 @@ def _run_worker(payload: bytes) -> WorkerResult:
                 f"collision worker exited with code {process.returncode} and no result"
                 + (f": {stderr_text}" if stderr_text else "")
             )
-        try:
-            result = parse_result(_decode(data))
-        except CollisionProtocolError as exc:
-            raise MeshCollisionError(f"collision worker returned an invalid result: {exc}") from exc
-        if process.returncode != 0 and result.failure is None:
+        if process.returncode != 0:
             raise MeshCollisionError(
                 f"collision worker exited with code {process.returncode} after reporting a verdict"
             )
-        return result
+        return data
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
@@ -355,13 +371,13 @@ def _terminate(process: subprocess.Popen[bytes]) -> None:
             process.wait(timeout=5)
 
 
-def _read_bounded(path: Path) -> bytes | None:
+def _read_bounded(path: Path, limit: int) -> bytes | None:
     try:
         with path.open("rb") as handle:
-            data = handle.read(MAX_RESULT_BYTES + 1)
+            data = handle.read(limit + 1)
     except OSError:
         return b""
-    return None if len(data) > MAX_RESULT_BYTES else data
+    return None if len(data) > limit else data
 
 
 def _tail(path: Path) -> str:

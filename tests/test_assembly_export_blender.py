@@ -188,6 +188,78 @@ def test_saved_scene_with_the_fitted_camera_rebuilds_identically(tmp_path: Path)
     assert first["camera"] == second["camera"]
 
 
+def test_offline_rebuild_compiles_a_branched_recipe_without_a_baked_mesh(tmp_path: Path) -> None:
+    from tests.test_geometry_recipe import branched
+
+    assert BLENDER is not None
+    scene = _document()
+    graph = branched()
+    graph["regions"]["joint"] = "cap:end"
+    scene["parts"][0]["geometry"] = {"method": "recipe", "recipe": graph}
+    source = tmp_path / "recipe.json"
+    source.write_text(json.dumps(scene), encoding="utf-8")
+    output = tmp_path / "rebuilt"
+    assert main(["assembly-rebuild", str(source), "-o", str(output), "--blender", BLENDER]) == 0
+    glb, _ = _glb_document(output / "assembly.glb")
+    base = next(n for n in glb["nodes"] if n["name"] == "inst_base")
+    primitives = glb["meshes"][base["mesh"]]["primitives"]
+    assert sum(glb["accessors"][p["indices"]]["count"] for p in primitives) == 44 * 3
+
+
+def test_offline_rebuild_exports_a_curved_handle_with_two_joints(tmp_path: Path) -> None:
+    from tests.test_recipe_paths import handle
+
+    assert BLENDER is not None
+    draft, graph = handle()
+    scene = _document(draft)
+    scene["parts"][1]["geometry"] = {"method": "recipe", "recipe": graph}
+    source = tmp_path / "handle.json"
+    source.write_text(json.dumps(scene), encoding="utf-8")
+    output = tmp_path / "rebuilt"
+    assert main(["assembly-rebuild", str(source), "-o", str(output), "--blender", BLENDER]) == 0
+    glb, _ = _glb_document(output / "assembly.glb")
+    panel = next(n for n in glb["nodes"] if n["name"] == "inst_panel")
+    primitive = glb["meshes"][panel["mesh"]]["primitives"][0]
+    positions = glb["accessors"][primitive["attributes"]["POSITION"]]
+    assert sorted(b - a for a, b in zip(positions["min"], positions["max"])) == pytest.approx([.02, .1, .5])
+    assert glb["accessors"][primitive["indices"]]["count"] > 36
+
+
+@pytest.mark.parametrize("linked_tool", [False, True], ids=["profile", "boolean"])
+def test_offline_rebuild_keeps_both_faces_of_the_panel_cutout(tmp_path: Path, linked_tool: bool) -> None:
+    from tests.test_recipe_booleans import window
+    from tests.test_recipe_profiles import panel_recipe
+
+    assert BLENDER is not None
+    scene = _document()
+    scene["parts"][0]["geometry"] = {"method": "recipe", "recipe": window() if linked_tool else panel_recipe()}
+    source = tmp_path / "panel.json"
+    source.write_text(json.dumps(scene), encoding="utf-8")
+    output = tmp_path / "rebuilt"
+    assert main(["assembly-rebuild", str(source), "-o", str(output), "--blender", BLENDER]) == 0
+    glb, binary = _glb_document(output / "assembly.glb")
+    base = next(n for n in glb["nodes"] if n["name"] == "inst_base")
+    assert {n["name"] for n in glb["nodes"] if "mesh" in n} == {"inst_base", "inst_panel"}
+
+    def read_array(index):
+        accessor = glb["accessors"][index]
+        view = glb["bufferViews"][accessor["bufferView"]]
+        offset = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+        fmt = {5121: "<B", 5123: "<H", 5125: "<I", 5126: "<3f"}[accessor["componentType"]]
+        stride = view.get("byteStride", struct.calcsize(fmt))
+        return [struct.unpack_from(fmt, binary, offset + i * stride) for i in range(accessor["count"])]
+
+    area = 0.0
+    for primitive in glb["meshes"][base["mesh"]]["primitives"]:
+        vertices = read_array(primitive["attributes"]["POSITION"])
+        indices = [i for i, in read_array(primitive["indices"])]
+        for offset in range(0, len(indices), 3):
+            a, b, c = (vertices[i] for i in indices[offset:offset + 3])
+            # Project to XZ (glTF is Y-up); the vertical walls contribute zero.
+            area += abs((b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])) / 2
+    assert area == pytest.approx(2 * (.6 * .4 - .15 * .2), abs=1e-6)
+
+
 def test_offline_rebuild_preserves_tilt_and_anchor_in_glb(tmp_path: Path) -> None:
     assert BLENDER is not None
     draft = deepcopy(DRAFT)
@@ -233,3 +305,55 @@ def test_export_refuses_to_clear_a_running_scene(tmp_path: Path) -> None:
             await client.stop_daemon()
 
     asyncio.run(scenario())
+
+
+def test_fix32_default_export_uses_three_quarter_camera_and_aimed_three_point_lights(tmp_path: Path) -> None:
+    """FIX-32: default export frames a 3/4 angle and aims KeyLight/FillLight/RimLight at the origin."""
+    import subprocess
+
+    from shapeforge.assembly_export import DEFAULT_RENDER_SETTINGS
+
+    assert BLENDER is not None
+    doc = _document()
+    doc["render_settings"] = {
+        "render": {"engine": "CYCLES", "resolution_x": 240, "resolution_y": 160, "samples": 2, "denoise": False},
+        "camera": dict(DEFAULT_RENDER_SETTINGS["camera"]),
+        "lighting": dict(DEFAULT_RENDER_SETTINGS["lighting"]),
+    }
+    scene = parse_scene_document(doc)
+    result = asyncio.run(export_scene(scene, tmp_path, BLENDER))
+    assert Path(result["render"]).is_file()
+
+    inspect_code = "\n".join([
+        "import bpy, json, math",
+        "from mathutils import Vector",
+        "out = {}",
+        "for name in ('KeyLight', 'FillLight', 'RimLight'):",
+        "    obj = bpy.data.objects[name]",
+        "    emit = (obj.matrix_world.to_3x3() @ Vector((0, 0, -1))).normalized()",
+        "    to_origin = (-obj.location).normalized()",
+        "    out[name] = {",
+        "        'type': obj.data.type,",
+        "        'emit': list(emit),",
+        "        'dot_origin': emit.dot(to_origin),",
+        "        'angle_deg': math.degrees(getattr(obj.data, 'angle', 0.0)),",
+        "    }",
+        "print('LIGHT_INFO:' + json.dumps(out))",
+    ])
+    proc = subprocess.run(
+        [BLENDER, "--background", result["blend"], "--python-expr", inspect_code],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    line = next(row for row in proc.stdout.splitlines() if row.startswith("LIGHT_INFO:"))
+    lights = json.loads(line.removeprefix("LIGHT_INFO:"))
+
+    assert set(lights) == {"KeyLight", "FillLight", "RimLight"}
+    # KeyLight must shine diagonally downward (NOT straight down -Z) toward back-right (+X, +Y, -Z).
+    key_emit = lights["KeyLight"]["emit"]
+    assert lights["KeyLight"]["type"] == "SUN"
+    assert key_emit[0] > 0.2 and key_emit[1] > 0.2 and -0.85 < key_emit[2] < -0.35
+    assert lights["KeyLight"]["dot_origin"] > 0.999
+    assert lights["KeyLight"]["angle_deg"] == pytest.approx(5.0, abs=0.1)
+    # FillLight and RimLight must also aim directly toward the origin.
+    assert lights["FillLight"]["dot_origin"] > 0.999
+    assert lights["RimLight"]["dot_origin"] > 0.999

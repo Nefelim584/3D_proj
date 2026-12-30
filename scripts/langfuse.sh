@@ -64,7 +64,10 @@ EOF
 
 if [ ! -f client.env ]; then
     awk '/^LANGFUSE_INIT_PROJECT_(PUBLIC|SECRET)_KEY=/ {sub(/^LANGFUSE_INIT_PROJECT_/, "LANGFUSE_"); print}' .env > client.env
-    printf '%s\n' 'LANGFUSE_BASE_URL=http://127.0.0.1:3000' >> client.env
+    printf '%s\n' \
+        'LANGFUSE_BASE_URL=http://127.0.0.1:3000' \
+        '# Full redacted input/output tracing is enabled by default for local loopback Langfuse.' \
+        '# Set SHAPEFORGE_TRACE_CONTENT=0 to record allowlisted metadata only.' >> client.env
 fi
 
 docker compose -p shapeforge-langfuse -f compose.yml -f compose.local.yml up -d langfuse-web langfuse-worker

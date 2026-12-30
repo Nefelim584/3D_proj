@@ -16,8 +16,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from .assembly_budget import DIRECT_LIMIT, PROCEDURAL_LIMIT, RING_SEGMENTS, revolve_profile_limit
-from .part_operations import MAX_OUTLINE_POINTS
+from pydantic import TypeAdapter
+
+from .assembly import Identifier
+from .assembly_budget import DIRECT_LIMIT, procedural_limit, recipe_caps, revolve_profile_limit
+from .geometry_recipe import MAX_NODES, REGISTRY, Feature, Selector
 
 _MAX_CURVE_SEGMENTS = 16
 _MAX_CURVE_STEPS = 12
@@ -38,23 +41,23 @@ def outline_limit(steps: int | None) -> int:
 
     ``None`` is an unbeveled extrusion, which has two vertex rings.
     """
-    max_vertices, max_triangles = PROCEDURAL_LIMIT
+    max_vertices, max_triangles = procedural_limit("extrude")
     rings = 2 if steps is None else 2 * (steps + 1)
     # The builder checks rings*count vertices and 2*rings*count - 4 triangles.
-    return min(MAX_OUTLINE_POINTS, max_vertices // rings, (max_triangles + 4) // (2 * rings))
+    return min(recipe_caps().max_outline_points, max_vertices // rings, (max_triangles + 4) // (2 * rings))
 
 
 def _curve_budget(steps: int | None) -> int:
     """Sampled outline points an extrusion accepts at these rounding steps."""
-    max_vertices, max_triangles = PROCEDURAL_LIMIT
+    max_vertices, max_triangles = procedural_limit("curve_extrude")
     rings = 2 if steps is None else 2 * (steps + 1)
-    return min(_MAX_CURVE_POINTS, max_vertices // rings, (max_triangles + 4) // (2 * rings))
+    return min(recipe_caps().max_curve_points, max_vertices // rings, (max_triangles + 4) // (2 * rings))
 
 
 def loft_section_limit(segments: int) -> int:
     """Loft sections accepted at this ring count, matching the builder."""
-    max_vertices, max_triangles = PROCEDURAL_LIMIT
-    return min(_MAX_LOFT_SECTIONS, (max_vertices - 2) // segments, max_triangles // (2 * segments))
+    max_vertices, max_triangles = procedural_limit("loft")
+    return min(recipe_caps().max_loft_sections, (max_vertices - 2) // segments, max_triangles // (2 * segments))
 
 
 def _round(steps: int) -> dict[str, Any]:
@@ -94,7 +97,10 @@ def _curve_extrude(steps: int | None) -> dict[str, Any]:
     # product cannot be expressed in JSON Schema, so the curve count is capped
     # by the budget divided by the largest allowed step count: every reachable
     # product then fits, and no fitting recipe is hidden.
-    curves = max(2, min(_MAX_CURVE_SEGMENTS, _curve_budget(steps) // _MAX_CURVE_STEPS))
+    caps = recipe_caps()
+    if caps.max_curve_segments < 2:
+        raise ValueError("curve_extrude needs at least 2 curve segments in this profile")
+    curves = max(2, min(caps.max_curve_segments, _curve_budget(steps) // caps.max_curve_steps))
     return {
         "type": "object",
         "properties": {
@@ -105,7 +111,7 @@ def _curve_extrude(steps: int | None) -> dict[str, Any]:
                 "type": "array", "minItems": 2, "maxItems": curves,
                 "items": {"type": "array", "minItems": 3, "maxItems": 3, "items": _PAIR},
             },
-            "steps": {"type": "integer", "minimum": 2, "maximum": _MAX_CURVE_STEPS},
+            "steps": {"type": "integer", "minimum": 2, "maximum": caps.max_curve_steps},
         },
         "required": ["op", "axis", "start", "curves", "steps"],
         "additionalProperties": False,
@@ -178,11 +184,145 @@ def with_refusal(schema: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def geometry_schema(part_id: str, *, revolve_axes: list[str] | None = None) -> dict[str, Any]:
-    """JSON Schema accepting one closed solid for ``part_id`` or a refusal."""
+def _closed(properties: dict[str, Any], optional: str | None = None) -> dict[str, Any]:
+    return {"type": "object", "properties": properties, "additionalProperties": False,
+            "required": [key for key in properties if key != optional]}
+
+
+def placements_schema(
+    children: list[str], choices: dict[str, tuple[int, int]], *, allow_refusal: bool = True,
+) -> dict[str, Any]:
+    """One position per selecting joint, including parents that are themselves children."""
+    rows = [
+        _closed({"child": {"const": child}, "roll_deg": (
+            {"enum": list(choices[child])} if child in choices
+            else {"type": "number", "minimum": -360, "maximum": 360}
+        )})
+        for child in children
+    ]
+    joints = ({"type": "array", "prefixItems": rows, "minItems": len(rows), "maxItems": len(rows)}
+              if rows else {"const": []})
+    schema = _closed({"joints": joints})
+    return with_refusal(schema) if allow_refusal else schema
+
+
+def _features(part_id: str) -> dict[str, Any]:
+    """Describe wiring only. Concrete parameter grammars follow the checked plan."""
+    name = TypeAdapter(Identifier).json_schema()
+    variants = []
+    for op, spec in REGISTRY.items():
+        if "build_primary" not in spec.passes:
+            continue
+        ports = _closed(dict.fromkeys(spec.inputs, name), spec.optional)
+        variants.append(_closed({"id": name, "op": {"const": op}, "inputs": ports,
+                                 "result": {"const": spec.result}}))
+    return _closed({"part": {"const": part_id}, "method": {"const": "features"},
+                    "operations": {"type": "array", "minItems": 1, "maxItems": MAX_NODES,
+                                   "items": {"anyOf": variants}}, "output": name})
+
+
+def _fragment_fields(schema: dict[str, Any]) -> None:
+    """Feature replies have part dimensions but no caller-provided variable table."""
+    for key in ("anyOf", "oneOf"):
+        if key in schema:
+            choices = [item for item in schema[key]
+                       if item.get("$ref") != "#/$defs/Parameter" and item.get("type") != "null"]
+            if len(choices) == 1:
+                del schema[key]
+                schema.update(choices[0])
+            else:
+                schema[key] = choices
+    for value in schema.values():
+        if isinstance(value, dict):
+            _fragment_fields(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    _fragment_fields(item)
+
+
+def _require_variant(schema: dict[str, Any], required: str, *omit: str) -> dict[str, Any]:
+    properties = {key: value for key, value in schema["properties"].items() if key not in omit}
+    return {**schema, "properties": properties, "required": [*schema.get("required", []), required]}
+
+
+def fragment_schema(
+    feature: Feature, revolve_axes: list[str], *, allow_refusal: bool = True,
+) -> dict[str, Any]:
+    """One already typed node. Never offer an operation name or a change to its links."""
+    spec = REGISTRY[feature.op]
+    params = spec.params.model_json_schema()
+    definitions = params.pop("$defs", {})
+    definitions.pop("Parameter", None)
+    _fragment_fields(params)
+    properties = params["properties"]
+    if "segments" in properties:
+        properties["segments"] = {"enum": list(recipe_caps().segments)}
+    if feature.op == "difference":
+        if "tool" in feature.inputs:
+            del properties["bore"], definitions["Bore"]
+        else:
+            params = _require_variant(params, "bore", "offset_m")
+            params["properties"]["material_from"] = {"const": "body"}
+            bore = definitions["Bore"]
+            bore["properties"]["segments"] = {"enum": list(recipe_caps().segments)}
+            through = {**bore, "properties": {k: v for k, v in bore["properties"].items() if k != "depth_m"}}
+            through["properties"]["mode"] = {"const": "through"}
+            blind = _require_variant(bore, "depth_m")
+            blind["properties"]["mode"] = {"const": "blind"}
+            definitions["Bore"] = {"anyOf": [through, blind]}
+    if feature.op == "intersection":
+        properties.pop("allow_empty")
+    if feature.op == "sweep":
+        if "profile" in feature.inputs:
+            del properties["profile2d"]
+            definitions = {k: v for k, v in definitions.items() if k in {"Path3D", "PathNode", "SectionKey"}}
+        else:
+            params = _require_variant(params, "profile2d")
+    if feature.op in ("extrude", "profile"):
+        if "profile" in feature.inputs:
+            del properties["outline"], properties["profile2d"]
+            definitions = {key: value for key, value in definitions.items() if key == "Fraction"}
+        else:
+            params = {"anyOf": [_require_variant(params, "outline", "profile2d"),
+                                _require_variant(params, "profile2d", "outline")]}
+    if feature.op == "revolve":
+        # A partial sweep can fit a non-square envelope without stretching a ring.
+        variants = []
+        for source in (_require_variant(params, "radii", "profile"),
+                       _require_variant(params, "profile", "radii", "depth_m")):
+            if revolve_axes:
+                variants.append({**source, "properties": {**source["properties"], "axis": {"enum": revolve_axes}}})
+            other = [a for a in "xyz" if a not in revolve_axes]
+            if other:
+                partial = _require_variant(source, "angle_deg")
+                partial["properties"].update(axis={"enum": other},
+                                             angle_deg={"type": "number", "exclusiveMinimum": 0,
+                                                        "exclusiveMaximum": 360})
+                variants.append(partial)
+        params = {"anyOf": variants}
+    fields = {"params": params}
+    if spec.selector and "mask" not in feature.inputs:
+        selector = TypeAdapter(Selector).json_schema()
+        definitions.update(selector.pop("$defs", {}))
+        fields["selector"] = selector
+    schema = _closed(fields)
+    if definitions:
+        schema["$defs"] = definitions
+    return with_refusal(schema) if allow_refusal else schema
+
+
+def geometry_schema(
+    part_id: str,
+    *,
+    revolve_axes: list[str] | None = None,
+    decided_method: str | None = None,
+    allow_refusal: bool = True,
+) -> dict[str, Any]:
+    """JSON Schema accepting one closed solid for ``part_id`` (optionally narrowed by ``decided_method``)."""
     part = {"const": part_id}
     procedural = {"part": part, "method": {"const": "procedural"}}
-    variants: list[dict[str, Any]] = [{
+    mesh_variant: dict[str, Any] = {
         "type": "object",
         "properties": {
             "part": part,
@@ -194,7 +334,7 @@ def geometry_schema(part_id: str, *, revolve_axes: list[str] | None = None) -> d
         },
         "required": ["part", "method", "vertices", "faces"],
         "additionalProperties": False,
-    }]
+    }
 
     def variant(base: dict[str, Any], edge: dict[str, Any] | None = None) -> dict[str, Any]:
         # Edge treatment applies to extrusions only, so it appears in those
@@ -209,16 +349,28 @@ def geometry_schema(part_id: str, *, revolve_axes: list[str] | None = None) -> d
             "additionalProperties": False,
         }
 
-    variants.append(variant(_extrude(None)))
-    variants.append(variant(_extrude(None), _BEVEL))
-    variants.append(variant(_curve_extrude(None)))
-    for steps in range(2, 9):
-        variants.append(variant(_extrude(steps), _round(steps)))
-        variants.append(variant(_curve_extrude(steps), _round(steps)))
     axes = list("xyz") if revolve_axes is None else revolve_axes
-    if axes:
-        for segments in RING_SEGMENTS:
+    include_mesh = decided_method in (None, "extrude", "mesh")
+    include_extrude = decided_method in (None, "extrude")
+    include_revolve = bool(axes) and decided_method in (None, "revolve")
+    include_loft = decided_method in (None, "loft")
+
+    variants: list[dict[str, Any]] = []
+    if include_mesh:
+        variants.append(mesh_variant)
+    if include_extrude:
+        variants.append(variant(_extrude(None)))
+        variants.append(variant(_extrude(None), _BEVEL))
+        variants.append(variant(_curve_extrude(None)))
+        for steps in range(2, 9):
+            variants.append(variant(_extrude(steps), _round(steps)))
+            variants.append(variant(_curve_extrude(steps), _round(steps)))
+    if include_revolve:
+        for segments in recipe_caps().segments:
             variants.append(variant(_revolve(segments, axes, evenly_spaced=True)))
             variants.append(variant(_revolve(segments, axes, evenly_spaced=False)))
-    variants.extend(variant(_loft(segments)) for segments in RING_SEGMENTS)
-    return with_refusal({"anyOf": variants})
+    if include_loft:
+        variants.extend(variant(_loft(segments)) for segments in recipe_caps().segments)
+    variants.append(_features(part_id))
+    schema = {"anyOf": variants}
+    return with_refusal(schema) if allow_refusal else schema

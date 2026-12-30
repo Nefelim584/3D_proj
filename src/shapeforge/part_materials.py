@@ -52,12 +52,15 @@ from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
+    "COORD_SOURCES",
     "Bands",
+    "MaterialCoordinates",
     "Noise",
     "PartMaterial",
     "PartMaterialError",
     "PartTexture",
     "Weave",
+    "parse_material_coordinates",
     "parse_part_material",
     "srgb_to_linear",
 ]
@@ -70,6 +73,9 @@ _MAX_RELIEF_M = 0.01
 _HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 _AXES = frozenset({"x", "y", "z"})
 _OP_NAMES = ("bands", "noise", "weave")
+COORD_SOURCES = ("local_meters", "profile", "uv", "planar", "triplanar")
+_COORD_SOURCE_SET = frozenset(COORD_SOURCES)
+_UV_LAYER_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 
 
 class PartMaterialError(ValueError):
@@ -198,13 +204,88 @@ class Weave:
 
 
 @dataclass(frozen=True, slots=True)
+class MaterialCoordinates:
+    """Explicit coordinate source for authored surface patterns, separate from bake UVs.
+
+    ``local_meters`` samples local mesh space in metres; ``profile`` samples
+    parametric arc-length/perimeter coordinates in metres; ``uv`` samples a
+    named authored UV layer (never a temporary bake UV layer); ``planar``
+    projects local metres onto the plane normal to ``axis``; ``triplanar``
+    blends the three orthogonal local-metre projections by surface normal.
+    """
+
+    source: str = "local_meters"
+    uv_layer: str | None = None
+    axis: str | None = None
+    blend: float | None = None
+    scale_m: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source, str) or self.source not in _COORD_SOURCE_SET:
+            allowed = ", ".join(COORD_SOURCES)
+            raise PartMaterialError(f"coordinates.source must be one of {allowed}")
+        if self.uv_layer is not None:
+            if self.source != "uv":
+                raise PartMaterialError("coordinates.uv_layer is only allowed when source is 'uv'")
+            if not isinstance(self.uv_layer, str):
+                raise PartMaterialError("coordinates.uv_layer must be a valid UV layer name")
+            if self.uv_layer.startswith("__sf_bake_uv_") or self.uv_layer == "SF_BakeUV":
+                raise PartMaterialError("authored material coordinates may not reference an internal bake UV layer")
+            if _UV_LAYER_NAME.fullmatch(self.uv_layer) is None:
+                raise PartMaterialError("coordinates.uv_layer must be a valid UV layer name")
+        if self.axis is not None:
+            if self.source != "planar":
+                raise PartMaterialError("coordinates.axis is only allowed when source is 'planar'")
+            object.__setattr__(self, "axis", _axis(self.axis, "coordinates.axis"))
+        if self.blend is not None:
+            if self.source != "triplanar":
+                raise PartMaterialError("coordinates.blend is only allowed when source is 'triplanar'")
+            object.__setattr__(self, "blend", _unit(self.blend, "coordinates.blend"))
+        if self.scale_m is not None:
+            object.__setattr__(self, "scale_m", _length(self.scale_m, "coordinates.scale_m"))
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"source": self.source}
+        if self.uv_layer is not None:
+            data["uv_layer"] = self.uv_layer
+        if self.axis is not None:
+            data["axis"] = self.axis
+        if self.blend is not None:
+            data["blend"] = self.blend
+        if self.scale_m is not None:
+            data["scale_m"] = self.scale_m
+        return data
+
+
+def parse_material_coordinates(value: object) -> MaterialCoordinates:
+    """Validate an authored material coordinate specification."""
+    if isinstance(value, MaterialCoordinates):
+        return value
+    data = _object(value, "coordinates")
+    _keys(
+        data,
+        "coordinates",
+        required={"source"},
+        allowed={"source", "uv_layer", "axis", "blend", "scale_m"},
+    )
+    return MaterialCoordinates(
+        source=data["source"],
+        uv_layer=data.get("uv_layer"),
+        axis=data.get("axis"),
+        blend=data.get("blend"),
+        scale_m=data.get("scale_m"),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class PartTexture:
-    """One procedural pattern plus its tint, roughness and physical relief."""
+    """One procedural pattern plus its tint, roughness, physical relief and coordinate source."""
 
     pattern: Noise | Bands | Weave
     color: str
     roughness: float
     relief_m: float
+    coordinates: MaterialCoordinates | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.pattern, (Noise, Bands, Weave)):
@@ -216,14 +297,23 @@ class PartTexture:
             "relief_m",
             _number(self.relief_m, "texture.relief_m", minimum=0.0, maximum=_MAX_RELIEF_M),
         )
+        if self.coordinates is not None and not isinstance(self.coordinates, MaterialCoordinates):
+            raise PartMaterialError("texture.coordinates must be a MaterialCoordinates or null")
+
+    @property
+    def effective_coordinates(self) -> MaterialCoordinates:
+        return self.coordinates if self.coordinates is not None else MaterialCoordinates(source="local_meters")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "pattern": self.pattern.to_dict(),
             "color": self.color,
             "roughness": self.roughness,
             "relief_m": self.relief_m,
         }
+        if self.coordinates is not None:
+            data["coordinates"] = self.coordinates.to_dict()
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,13 +384,16 @@ def _parse_texture(value: object) -> PartTexture:
         data,
         "texture",
         required={"pattern", "color", "roughness", "relief_m"},
-        allowed={"pattern", "color", "roughness", "relief_m"},
+        allowed={"pattern", "color", "roughness", "relief_m", "coordinates"},
     )
+    coords_value = data.get("coordinates")
+    coordinates = None if coords_value is None else parse_material_coordinates(coords_value)
     return PartTexture(
         pattern=_parse_pattern(data["pattern"]),
         color=data["color"],
         roughness=data["roughness"],
         relief_m=data["relief_m"],
+        coordinates=coordinates,
     )
 
 
@@ -369,3 +462,38 @@ def srgb_to_linear(color: str) -> tuple[float, float, float, float]:
     channels = [int(normalized[index : index + 2], 16) / 255.0 for index in (1, 3, 5)]
     linear = [channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4 for channel in channels]
     return (linear[0], linear[1], linear[2], 1.0)
+
+
+_NATURAL_TEXTURE_RE = re.compile(
+    r"\b("
+    r"wood|wooden|oak|walnut|pine|birch|maple|ash|beech|cedar|teak|mahogany|cherry|plywood|timber|lumber|"
+    r"bamboo|cork|bark|"
+    r"stone|marble|granite|slate|concrete|brick|terracotta|travertine|sandstone|limestone|"
+    r"fabric|cloth|linen|cotton|wool|denim|canvas|tweed|burlap|velvet|suede|leather|rattan|wicker|woven|knit|"
+    r"дерев\w*|дуб\w*|орех\w*|сосн\w*|бер[её]з\w*|бамбук\w*|"
+    r"кам\w*|мрамор\w*|гранит\w*|бетон\w*|кирпич\w*|"
+    r"ткан\w*|л[её]н|льн\w*|хлоп\w*|шерст\w*|кож\w*|ротанг\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_MATERIAL_RE = re.compile(
+    r"\b("
+    r"metal|metallic|steel|iron|aluminum|aluminium|brass|bronze|copper|chrome|titanium|gold|silver|tin|zinc|"
+    r"plastic|acrylic|nylon|pvc|resin|polymer|rubber|silicone|foam|"
+    r"glass|crystal|ceramic|porcelain|clay|plaster|paint|painted|enamel|lacquer|coating|varnish|matte|glossy|"
+    r"метал\w*|стал\w*|желез\w*|алюмин\w*|латун\w*|бронз\w*|мед\w*|хром\w*|"
+    r"пластик\w*|резин\w*|стекл\w*|керамик\w*|фарфор\w*|крас\w*|эмал\w*|лак\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def has_natural_surface_pattern(description: str) -> bool:
+    """Whether a surface description names a naturally textured substrate (wood, stone, fabric, leather)."""
+    return bool(description and _NATURAL_TEXTURE_RE.search(description))
+
+
+def has_explicit_material(description: str) -> bool:
+    """Whether a surface description names a physical substrate/material rather than only a colour."""
+    return bool(description and (_NATURAL_TEXTURE_RE.search(description) or _EXPLICIT_MATERIAL_RE.search(description)))
