@@ -753,6 +753,75 @@ def test_external_provider_mode_skips_local_llm_and_redacts_api_key(
     asyncio.run(_exercise())
 
 
+def test_terminal_sse_event_fires_only_after_llm_stopped_and_slot_released(tmp_path: Path) -> None:
+    """Receiving terminal SSE event must guarantee LLM stopped & slot immediately reusable."""
+    lease_closed = False
+
+    class _SlowCloseProcess:
+        pid = None
+        returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            time.sleep(0.05)
+            self.returncode = 0
+            nonlocal lease_closed
+            lease_closed = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    class _FastCLI:
+        pid = None
+        stdout = None
+        stderr = None
+        returncode: int | None = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_start_llm(output_dir: Path, _cancel: asyncio.Event) -> LocalLLMLease:
+        return LocalLLMLease(
+            process=_SlowCloseProcess(),
+            pgid=None,
+            base_url="http://127.0.0.1:9998/v1",
+            port=9998,
+            model="mock-qwen",
+            api_key="tok",
+            log_path=output_dir / "llm.log",
+            slots_dir=output_dir / "slots",
+            runtime={},
+        )
+
+    async def _fake_spawn_cli(_cmd: list[str], _env: dict[str, str]) -> _FastCLI:
+        return _FastCLI()
+
+    async def _exercise() -> None:
+        manager = UIJobManager(
+            RunnerConfig(output_root=tmp_path / "ui"),
+            llm_starter=_fake_start_llm,
+            cli_spawner=_fake_spawn_cli,
+            register_atexit=False,
+        )
+        job1 = await manager.submit(JobSpec(prompt="first job"))
+        saw_done = False
+        async for ev in manager.subscribe(job1.job_id):
+            if ev.event == "done":
+                saw_done = True
+                assert lease_closed is True
+                assert manager.active_job_id is None
+                # Immediate follow-up submit upon receiving terminal event must not 409.
+                job2 = await manager.submit(JobSpec(prompt="immediate follow-up"))
+                done2 = await manager.wait_for_job(job2.job_id, timeout=5.0)
+                assert done2.status == JobStatus.COMPLETED
+                break
+        assert saw_done is True
+
+    asyncio.run(_exercise())
+
+
 def test_local_llm_cancelled_before_spawn_raises_immediately(tmp_path: Path) -> None:
     async def _exercise() -> None:
         ev = asyncio.Event()

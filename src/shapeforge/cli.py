@@ -1063,14 +1063,23 @@ def _classify_progress_stage(message: str) -> str:
     lower = message.lower()
     if "a1 " in lower or "planner" in lower or "planning" in lower:
         return "A1 Plan"
-    if "a2 " in lower or "geometry" in lower or "part_" in lower:
-        return "A2 Geometry"
-    if "a3 " in lower or "material" in lower:
+    if "a3 " in lower or "material" in lower or "surface/" in lower:
         return "A3 Materials"
-    if "a4 " in lower or "compose" in lower:
-        return "A4 Compose"
+    if (
+        "a2 " in lower
+        or "geometry" in lower
+        or "build_primary/" in lower
+        or "primary acceptance" in lower
+        or "placement check" in lower
+        or "detail/" in lower
+        or "soft simulation" in lower
+        or "part_" in lower
+    ):
+        return "A2 Geometry"
     if "export" in lower or "blender" in lower:
         return "A4 Export"
+    if "a4 " in lower or "compose" in lower:
+        return "A4 Compose"
     return "Running"
 
 

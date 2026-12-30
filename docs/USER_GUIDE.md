@@ -8,6 +8,7 @@ benchmarks, and test setup moved out of [`README.md`](../README.md).
 
 - [Installation and Environment](#installation-and-environment)
 - [Text-to-3D Assembly Pipeline](#text-to-3d-assembly-pipeline)
+- [Local Browser UI](#local-browser-ui)
 - [Pass Control, Targeted Edits and Offline Rebuild](#pass-control-targeted-edits-and-offline-rebuild)
 - [Geometry Authoring and Recipe v2](#geometry-authoring-and-recipe-v2)
 - [Design Briefs, Requirements and Quality Profiles](#design-briefs-requirements-and-quality-profiles)
@@ -187,6 +188,95 @@ commands.
   sandboxed worker (on macOS: network blocked, writes confined to workspace,
   restricted reads; macOS does not enforce an address-space limit for this
   worker).
+
+---
+
+## Local Browser UI
+
+ShapeForge includes an optional local browser interface (`shapeforge ui` /
+`make ui`) over `assembly-compose` for Text → 3D generation with live progress,
+four verification verdicts, and an offline interactive `.glb` 3D viewer.
+
+### Installation
+
+The web stack (`fastapi`, `uvicorn`) is isolated in the optional `ui` extra so
+base `shapeforge` installations stay dependency-free:
+
+```bash
+uv sync --locked --python 3.12 --extra ui
+```
+
+### Launching the UI
+
+```bash
+# Default loopback server on http://127.0.0.1:7860 with on-demand local LLM
+make ui
+
+# Customize host, port, output directory, or auto-open the browser
+make ui UI_PORT=7861 UI_OUTPUT=out/ui UI_OPEN=1
+
+# Same with local Langfuse tracing (requires `make langfuse-up` first)
+make ui-traced
+
+# Direct CLI invocation
+uv run --locked --python 3.12 --extra ui shapeforge ui --open
+
+# Point the UI at an external OpenAI-compatible or Ollama endpoint instead of local `llm`
+uv run --locked --python 3.12 --extra ui shapeforge ui \
+  --provider openai --base-url http://127.0.0.1:8080/v1 --model <model-id>
+```
+
+### CLI flags (`shapeforge ui`)
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--host` | `127.0.0.1` | Bind host; restricted to loopback (`127.0.0.1`, `localhost`, `::1`) unless `--allow-remote` is passed |
+| `--port` | `7860` | TCP port |
+| `--allow-remote` | off | Explicitly permit binding to a non-loopback network interface |
+| `-o`, `--output-dir` | `out/ui` | Root directory for per-job output folders (`job-<id>/`) |
+| `--open` | off | Open the local URL in the default browser after startup |
+| `--llm-executable` | `llm` | Local launcher executable used in default on-demand mode |
+| `--think-budget` | none | Override `LLAMA_ARG_THINK_BUDGET` for on-demand local LLM runs |
+| `--visual-review` | off | Enable `--visual-review` during `assembly-compose` |
+| `--no-blender` | off | Run `assembly-compose` without Blender export (UI falls back gracefully to diagnostics/report) |
+| `--provider` | none | External provider (`local`, `ollama`, `openai`, `llamacpp`, `gemini`); switches out of on-demand local LLM mode |
+| `--base-url` | none | External OpenAI-compatible API base URL (implies external mode) |
+| `--model` | none | External model identifier (implies external mode) |
+| `--api-key` | none | API key for external provider |
+
+### On-demand LLM lifecycle and single-slot concurrency
+
+- **No idle background model:** starting `shapeforge ui` does **not** spawn
+  `llama-server`. Each submitted job launches a dedicated single-slot
+  (`LLAMA_ARG_N_PARALLEL=1`, `LLAMA_ARG_CACHE_RAM=0`) local `llama.cpp` server
+  on an ephemeral `127.0.0.1` port with a per-job `LLAMA_API_KEY`, runs
+  `assembly-compose`, and terminates the entire process group
+  (`SIGTERM` → timeout → `SIGKILL`) immediately after completion, failure,
+  cancellation, or server shutdown.
+- **Single-slot execution:** strictly **1 active job** runs at a time to match
+  single-slot `llama.cpp` and unified-memory budgets; concurrent submissions
+  receive HTTP `409 Conflict` with the active `job_id`.
+- **Clean cancellation:** clicking **Cancel** sends `SIGINT` to
+  `assembly-compose` (so checkpointing and Blender worker cleanup run) with
+  timeout escalation to `SIGTERM`/`SIGKILL` and full LLM process-group teardown.
+
+### Offline 3D viewer and security
+
+- **100% offline frontend:** `src/shapeforge/ui/static/index.html` and the
+  vendored Three.js `0.172.0` ESM modules (`src/shapeforge/ui/static/vendor/three/`,
+  MIT) make zero external network/CDN requests.
+- **Interactive 3D inspection:** loads exported `.glb` artifacts into a studio
+  PBR viewport (`ACESFilmicToneMapping`, `SRGBColorSpace`, `RoomEnvironment`
+  IBL, soft directional shadows, auto-centered on `Y=0` with metric grid,
+  `OrbitControls`, `Reset View` / `R`, `Grid`, `Wireframe`, and `W × D × H` +
+  triangle HUD). Previous WebGL geometries, materials, and textures are
+  explicitly disposed between loads. When `.glb` is absent, unreadable, or WebGL
+  is unavailable, the UI automatically falls back to `Render PNG` or `Report`.
+- **Reload recovery:** refreshing the browser reconnects to an active job's SSE
+  stream or restores the latest completed job's verdicts, logs, and artifacts.
+- **File containment:** artifact endpoints serve files strictly inside the
+  target job's output directory using canonical `resolve()` + `is_relative_to`,
+  rejecting `..` traversal, escaping symlinks, and non-allowlisted extensions.
 
 ---
 
@@ -693,6 +783,9 @@ gate), and Blender 5.2.5 LTS integration tests:
 uv run --locked --python 3.12 ruff check src tests
 uv run --locked --python 3.12 mypy src/photo_to_3d src/shapeforge
 uv run --locked --python 3.12 pytest -q -m 'not blender'
+
+# Including optional Web UI HTTP/SSE/API tests:
+uv run --locked --python 3.12 --extra ui pytest -q -m 'not blender'
 ```
 
 Run Blender integration tests (with `PHOTO3D_BLENDER_PYTHONPATH` configured as

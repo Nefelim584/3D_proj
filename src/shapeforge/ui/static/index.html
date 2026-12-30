@@ -1077,7 +1077,7 @@
         el.promptBytes.style.color = bytes > MAX_PROMPT_BYTES ? "var(--err)" : "";
       }
 
-      function stageToStepIndex(status, stage) {
+      function stageToStepIndex(status, stage, hasModel = false) {
         const s = String(stage || "").toLowerCase();
         if (status === "completed") return 5;
         if (status === "starting_llm" || s.includes("starting_llm")) return 0;
@@ -1085,11 +1085,12 @@
         if (s.includes("a3") || s.includes("material") || s.includes("micro")) return 3;
         if (s.includes("a2") || s.includes("geom") || s.includes("primary") || s.includes("secondary")) return 2;
         if (s.includes("a1") || s.includes("plan") || s.includes("blockout") || status === "running") return 1;
+        if (status === "failed" || status === "cancelled") return hasModel ? 1 : 0;
         return -1;
       }
 
-      function renderStepper(status, stage) {
-        const idx = stageToStepIndex(status, stage);
+      function renderStepper(status, stage, hasModel = false) {
+        const idx = stageToStepIndex(status, stage, hasModel);
         const items = el.stepper.querySelectorAll(".step-item");
         items.forEach((node) => {
           const stepIdx = Number(node.dataset.step);
@@ -1112,6 +1113,7 @@
       function statusPresentation(status, stage) {
         if (!status) return { kind: "", text: "Idle" };
         if (stage === "cancelling") return { kind: "warn", text: "Cancelling…" };
+        if (stage === "stopping_llm") return { kind: "active", text: "Stopping LLM…" };
         switch (status) {
           case "starting_llm": return { kind: "active", text: "Starting LLM" };
           case "running": return { kind: "active", text: stage && stage !== "running" ? stage : "Running" };
@@ -1369,17 +1371,19 @@
         el.btnCancel.classList.toggle("hidden", !isActive);
         el.btnCancel.disabled = !isActive || job.stage === "cancelling";
 
+        const progress = job.progress || {};
+        const stepperStage = (job.status === "failed" || job.status === "cancelled")
+          ? (progress.stage || progress.current_pass || job.stage)
+          : job.stage;
         const pres = statusPresentation(job.status, job.stage);
         setPill(el.statusPill, pres.kind, pres.text);
-        renderStepper(job.status, job.stage);
+        renderStepper(job.status, stepperStage, Boolean(job.model));
 
         if (isActive) {
           if (state.timerId === null) startTimer(job.started_at);
         } else {
           stopTimer(job.elapsed_seconds);
         }
-
-        const progress = job.progress || {};
         if (typeof progress.model_calls === "number") {
           el.metricCalls.textContent = progress.model_calls + " calls";
           el.metricCalls.classList.remove("hidden");
@@ -1393,7 +1397,9 @@
           el.metricTris.classList.add("hidden");
         }
 
-        if (job.status === "starting_llm") {
+        if (job.stage === "stopping_llm") {
+          el.stageDetail.textContent = "Stopping local LLM server…";
+        } else if (job.status === "starting_llm") {
           el.stageDetail.textContent = "Starting local LLM server on demand (auto-stops after job)…";
         } else if (job.stage === "cancelling") {
           el.stageDetail.textContent = "Cancelling generation and stopping local LLM + Blender…";
@@ -1425,6 +1431,8 @@
           setPill(el.pubPill, "ok", "accepted");
         } else if (pub === "diagnostic") {
           setPill(el.pubPill, "warn", "diagnostic");
+        } else if (pub === "failed") {
+          setPill(el.pubPill, "err", "failed");
         } else if (pub) {
           setPill(el.pubPill, "", pub);
         } else {

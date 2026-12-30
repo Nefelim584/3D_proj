@@ -576,16 +576,18 @@ class UIJobManager:
                 "triangles_used": int(match.group("tris")),
                 "first_failure_reason": match.group("failure"),
             }
-            job.progress = progress
-            job.stage = str(progress["current_pass"])
-            self._emit(job, "progress", progress)
+            job.progress.update(progress)
+            if job.stage not in {"cancelling", "stopping_llm"}:
+                job.stage = str(progress["current_pass"])
+            self._emit(job, "progress", dict(job.progress))
             return
-        for pattern, label in _STAGE_HINTS:
-            if pattern.search(line):
-                if job.stage != label:
-                    job.stage = label
-                    self._emit(job, "state", {"status": str(job.status), "stage": job.stage})
-                break
+        if job.stage not in {"cancelling", "stopping_llm"}:
+            for pattern, label in _STAGE_HINTS:
+                if pattern.search(line):
+                    if job.stage != label:
+                        job.stage = label
+                        self._emit(job, "state", {"status": str(job.status), "stage": job.stage})
+                    break
         self._emit(job, "log", {"stream": stream_name, "line": line[:1000]})
 
     async def _drain_stream(
@@ -646,8 +648,11 @@ class UIJobManager:
                 message = payload.get("message")
                 cleaned: dict[str, Any] = {}
                 if isinstance(stage, str) and stage.strip():
-                    cleaned["stage"] = _redact_line(stage.strip(), secrets_to_hide)
-                    job.stage = cleaned["stage"]
+                    normalized_stage = _redact_line(stage.strip(), secrets_to_hide)
+                    if normalized_stage != "Running" or job.stage in {"starting_llm", "running"}:
+                        cleaned["stage"] = normalized_stage
+                        if job.stage not in {"cancelling", "stopping_llm"}:
+                            job.stage = normalized_stage
                 if isinstance(step, str) and step.strip():
                     cleaned["step"] = _redact_line(step.strip(), secrets_to_hide)
                 if isinstance(message, str) and message.strip():
@@ -715,6 +720,7 @@ class UIJobManager:
         cli_proc: Any = None
         cli_pgid: int | None = None
         secrets_to_hide: tuple[str, ...] = ()
+        terminal_outcome: tuple[JobStatus, str, str] | None = None
 
         try:
             if self.config.mode == "local_llm":
@@ -737,10 +743,7 @@ class UIJobManager:
                 secrets_to_hide = (api_key,) if api_key else ()
 
             if cancel_event.is_set():
-                job.status = JobStatus.CANCELLED
-                job.stage = "cancelled"
-                job.finished_at = time.time()
-                self._emit(job, "cancelled", {"stage": job.stage})
+                terminal_outcome = (JobStatus.CANCELLED, "cancelled", "cancelled")
                 return
 
             job.status = JobStatus.RUNNING
@@ -808,43 +811,28 @@ class UIJobManager:
             self._collect_artifacts(job)
 
             if cancel_event.is_set() or job.exit_code == int(ExitCode.INTERRUPTED):
-                job.status = JobStatus.CANCELLED
-                job.stage = "cancelled"
-                job.finished_at = time.time()
-                self._emit(job, "cancelled", job.to_dict())
+                terminal_outcome = (JobStatus.CANCELLED, "cancelled", "cancelled")
             elif job.exit_code in (int(ExitCode.OK), int(ExitCode.STOPPED_AT_PASS)):
-                job.status = JobStatus.COMPLETED
-                job.stage = "completed"
-                job.finished_at = time.time()
-                self._emit(job, "done", job.to_dict())
+                terminal_outcome = (JobStatus.COMPLETED, "completed", "done")
             else:
-                job.status = JobStatus.FAILED
-                job.stage = "failed"
                 if job.error is None:
                     job.error = f"assembly-compose завершился с кодом {job.exit_code}"
-                job.finished_at = time.time()
-                self._emit(job, "error", job.to_dict())
+                terminal_outcome = (JobStatus.FAILED, "failed", "error")
         except LocalLLMCancelledError:
-            job.status = JobStatus.CANCELLED
-            job.stage = "cancelled"
-            job.finished_at = time.time()
             self._collect_artifacts(job)
-            self._emit(job, "cancelled", job.to_dict())
+            terminal_outcome = (JobStatus.CANCELLED, "cancelled", "cancelled")
         except (LocalLLMError, OSError, ValueError, RuntimeError) as exc:
-            job.status = JobStatus.FAILED
-            job.stage = "failed"
             job.error = _redact_line(str(exc), secrets_to_hide)
-            job.finished_at = time.time()
             self._collect_artifacts(job)
-            self._emit(job, "error", job.to_dict())
+            terminal_outcome = (JobStatus.FAILED, "failed", "error")
         except asyncio.CancelledError:
-            job.status = JobStatus.CANCELLED
-            job.stage = "cancelled"
-            job.finished_at = time.time()
-            self._emit(job, "cancelled", job.to_dict())
+            terminal_outcome = (JobStatus.CANCELLED, "cancelled", "cancelled")
         finally:
             # Always kill any surviving CLI / Blender process group first,
-            # then unconditionally terminate the on-demand LLM server group.
+            # then unconditionally terminate the on-demand LLM server group and
+            # release the single-slot lock BEFORE publishing the terminal event.
+            # This guarantees that the moment a client observes completed/failed/
+            # cancelled, no subprocesses remain and a follow-up submit succeeds.
             if cli_proc is not None or cli_pgid is not None:
                 try:
                     await async_terminate_process_group(
@@ -856,8 +844,8 @@ class UIJobManager:
                 except Exception:
                     logger.exception("Failed while terminating CLI process group for %s", job.job_id)
             if lease is not None:
-                if not job.status.is_terminal:
-                    job.stage = "stopping_llm"
+                job.stage = "stopping_llm"
+                self._emit(job, "state", {"status": str(job.status), "stage": job.stage})
                 try:
                     await lease.aclose(timeout=5.0)
                 except Exception:
@@ -869,4 +857,14 @@ class UIJobManager:
             if self._active_job_id == job.job_id:
                 self._active_job_id = None
                 self._active_task = None
+
+            final_status, final_stage, final_event = terminal_outcome or (
+                JobStatus.FAILED,
+                "failed",
+                "error",
+            )
+            job.status = final_status
+            job.stage = final_stage
+            job.finished_at = time.time()
+            self._emit(job, final_event, job.to_dict())
             self._close_subscribers(job.job_id)

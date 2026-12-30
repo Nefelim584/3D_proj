@@ -273,6 +273,35 @@ def _parse_sse(text: str) -> list[dict[str, Any]]:
     return frames
 
 
+def test_classify_progress_stage_handles_materials_primary_and_export() -> None:
+    from shapeforge.cli import _classify_progress_stage
+
+    assert _classify_progress_stage("Executing step: A1 intent: root") == "A1 Plan"
+    assert (
+        _classify_progress_stage(
+            "Executing step: Part Material: flat_wooden_block (generative.assembly_part_material)"
+        )
+        == "A3 Materials"
+    )
+    assert (
+        _classify_progress_stage("[assembly r2] surface/flat_wooden_block/material status=completed")
+        == "A3 Materials"
+    )
+    assert (
+        _classify_progress_stage(
+            "Executing step: Part Geometry: flat_wooden_block (generative.assembly_part_geometry)"
+        )
+        == "A2 Geometry"
+    )
+    assert _classify_progress_stage("Executing step: Primary Acceptance (generative.assembly_primary)") == "A2 Geometry"
+    assert _classify_progress_stage("Executing step: Placement Check: leg_1") == "A2 Geometry"
+    assert _classify_progress_stage("Exporting assembled scene via Blender") == "A4 Export"
+    assert (
+        _classify_progress_stage("Executing step: Assembly Composition (generative.assembly_compose)")
+        == "A4 Compose"
+    )
+
+
 @pytest.mark.skipif(not HAS_FASTAPI, reason="requires optional extra shapeforge[ui]")
 def test_api_full_job_lifecycle_sse_and_safe_artifact_serving(tmp_path: Path) -> None:
     from shapeforge.ui.app import create_app
