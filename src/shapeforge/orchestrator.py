@@ -55,7 +55,13 @@ from shapeforge.assembly_passes import (
     instance_placements,
     validate_steps,
 )
-from shapeforge.assembly_planning import compile_plan, decide, decision_input, expand_planning, planning_step
+from shapeforge.assembly_planning import (
+    compile_plan,
+    decide,
+    expand_planning,
+    planning_step,
+    prepare_decision_input,
+)
 from shapeforge.assembly_repair import (
     PATCH_FIELDS,
     BlockoutLock,
@@ -669,6 +675,14 @@ class GenerativeAgent(ToolAgent):
         if accepted and not blockout.accepted:
             blockout = blockout.accept(note="clean first pass")
             report = blockout.report()
+        deferred_envelope_axes = [
+            axis for axis, name in enumerate("xyz")
+            if any(
+                item.check == "envelope" and item.severity == "possible"
+                and item.chain and item.chain[0].startswith(f"plan.size_m[{name}]")
+                for item in blockout.conflicts
+            )
+        ]
         trace = {
             "status": blockout.verdict.status,
             "accepted": accepted,
@@ -679,6 +693,7 @@ class GenerativeAgent(ToolAgent):
             "possible": list(blockout.verdict.possible),
             "advisory": list(blockout.verdict.advisory),
             "tasks": [item.task for item in blockout.conflicts if item.task],
+            "deferred_envelope_axes": deferred_envelope_axes,
             "size_m": report["size_m"], "gates": gates,
         }
         # The lock freezes what the first pass fixed; later passes must request a
@@ -855,7 +870,33 @@ class GenerativeAgent(ToolAgent):
         except (GenerativeError, LLMError) as exc:
             trace["error"] = str(exc)
             raise
-        self._accept_primary(result["composition"], geometries, context, planner["assembly_plan"])
+        assembly_plan = planner["assembly_plan"]
+        deferred_axes = (context.metadata.get("blockout") or {}).get("deferred_envelope_axes") or ()
+        if deferred_axes:
+            measured_size = result["composition"]["size_m"]
+            planned_size = assembly_plan["size_m"]
+            tol = _envelope_tolerance_m(assembly_plan)
+            overflows = [
+                f"composed scene on {'xyz'[axis]} spans {measured_size[axis]:.4f} m, "
+                f"beyond the planned {planned_size[axis]:.4f} m by {measured_size[axis] - planned_size[axis]:.4f} m"
+                for axis in deferred_axes
+                if measured_size[axis] - planned_size[axis] > max(tol, abs(planned_size[axis]) * 0.02)
+            ]
+            if overflows:
+                offenders = envelope_offenders(AssemblyPlan.model_validate(assembly_plan), tol)
+                affected = sorted({name for names in offenders.values() for name in names}) or [assembly_plan["root"]]
+                diagnostic = "; ".join(overflows)
+                trace["error"] = diagnostic
+                context.variables["_axis_failure"] = (assembly_plan, {
+                    "source": "envelope",
+                    "instances": affected,
+                    "diagnostic": diagnostic,
+                    "expected": {"size_m": list(planned_size)},
+                    "measured": {"size_m": list(measured_size)},
+                    "tolerance": tol,
+                })
+                raise GenerativeError("composition exceeded the planned envelope: " + diagnostic)
+        self._accept_primary(result["composition"], geometries, context, assembly_plan)
         return result
 
     def _accept_primary(self, composition: Any, geometries: dict[str, Any],
@@ -2976,10 +3017,15 @@ class Orchestrator:
         try:
             resolved_params = self._resolve_params(step.params, context)
             if step.function == "assembly_decision" and step.executor == Executor.LLM.value:
-                request = decision_input(step.params, context)
+                request, base_request = prepare_decision_input(step.params, context)
                 resolved_params["input"] = request
+                base_digest = digest_inputs(base_request)
+                input_digest = base_digest if request is base_request else digest_inputs(request)
                 context.metadata["decision_traces"][step.id] = {
-                    "attempts": 0, "validation_errors": [], "input_digest": digest_inputs(request),
+                    "attempts": 0,
+                    "validation_errors": [],
+                    "input_digest": input_digest,
+                    "base_input_digest": base_digest,
                 }
             cache, identity = self._cache_identity(step, context)
             if cache is not None and identity is not None and (hit := cache.lookup(identity)) is not None:

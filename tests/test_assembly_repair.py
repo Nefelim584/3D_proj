@@ -584,3 +584,56 @@ def test_repair_of_one_part_keeps_unrelated_frame_and_support_change_recomputes_
     assert resize_summary["first_affected"] == ["plan/base/dimensions"]
     assert any(item["key"] == "build_primary/panel/geometry" and item["source"] in ("disk", "checkpoint")
                and item["reason"] for item in resize_summary["cached"])
+
+
+def test_unrelated_plan_signature_ignores_anchor_id_renumbering_on_shared_parent() -> None:
+    """Splitting a shared affected parent anchor renumbers unaffected anchors a1->a2 without altering geometry."""
+    before = {
+        "name": "pencil",
+        "size_m": [0.008, 0.008, 0.19],
+        "root": "barrel",
+        "parts": [
+            {
+                "id": "barrel", "purpose": "main body", "size_m": [0.008, 0.008, 0.14],
+                "anchors": [
+                    {"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"},
+                    {"id": "a1", "position": [0.5, 1.0, 0.5], "normal": "+y"},
+                ],
+            },
+            {"id": "tip", "purpose": "tip", "size_m": [0.008, 0.008, 0.03],
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+            {"id": "cap", "purpose": "cap", "size_m": [0.008, 0.008, 0.02],
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+            {"id": "clip", "purpose": "side clip", "size_m": [0.002, 0.002, 0.04],
+             "anchors": [{"id": "a0", "position": [0.5, 0.0, 0.5], "normal": "-y"}]},
+        ],
+        "instances": [
+            {"id": "barrel", "part": "barrel"},
+            {"id": "tip", "part": "tip"},
+            {"id": "cap", "part": "cap"},
+            {"id": "clip", "part": "clip"},
+        ],
+        "joints": [
+            {"parent": {"instance": "barrel", "anchor": "a0"}, "child": {"instance": "tip", "anchor": "a0"}},
+            {"parent": {"instance": "barrel", "anchor": "a0"}, "child": {"instance": "cap", "anchor": "a0"}},
+            {"parent": {"instance": "barrel", "anchor": "a1"}, "child": {"instance": "clip", "anchor": "a0"}},
+        ],
+    }
+    # Repair moves cap onto barrel's +z face -> clip's anchor on barrel renumbers a1 -> a2 with identical geometry.
+    after = deepcopy(before)
+    after["parts"][0]["anchors"] = [
+        {"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"},
+        {"id": "a1", "position": [0.5, 0.5, 1.0], "normal": "+z"},
+        {"id": "a2", "position": [0.5, 1.0, 0.5], "normal": "+y"},
+    ]
+    after["joints"] = [
+        {"parent": {"instance": "barrel", "anchor": "a0"}, "child": {"instance": "tip", "anchor": "a0"}},
+        {"parent": {"instance": "barrel", "anchor": "a1"}, "child": {"instance": "cap", "anchor": "a0"}},
+        {"parent": {"instance": "barrel", "anchor": "a2"}, "child": {"instance": "clip", "anchor": "a0"}},
+    ]
+    assert unrelated_plan_signature(before, ["tip", "cap"]) == unrelated_plan_signature(after, ["tip", "cap"])
+
+    # Moving the unaffected clip anchor actually changes geometry and MUST change the signature.
+    altered_clip = deepcopy(after)
+    altered_clip["parts"][0]["anchors"][2] = {"id": "a2", "position": [0.5, 0.0, 0.5], "normal": "-y"}
+    assert unrelated_plan_signature(before, ["tip", "cap"]) != unrelated_plan_signature(altered_clip, ["tip", "cap"])

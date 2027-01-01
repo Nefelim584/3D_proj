@@ -579,3 +579,202 @@ def test_a_pillow_under_its_mattress_does_not_satisfy_supported_by() -> None:
     assert underneath, "a pillow beneath the mattress is not supported by it"
     assert underneath[0].severity == "proven"
     assert "does not hold" in underneath[0].detail
+
+
+def test_envelope_overflow_along_roll_axis_is_proven_even_with_offcenter_child_uv() -> None:
+    """Rolling about +-Z cannot reduce a Z overflow, even if a child anchor is off-center in XY."""
+    pencil = plan({
+        "name": "pencil", "size_m": [0.042, 0.0062, 0.18], "root": "body",
+        "parts": [
+            {"id": "body", "purpose": "cylindrical body", "size_m": [0.042, 0.006, 0.18],
+             "up": "+z", "front": "-y",
+             "anchors": [
+                 {"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"},
+                 {"id": "a1", "position": [0.5, 0.5, 1.0], "normal": "+z"},
+             ]},
+            {"id": "eraser", "purpose": "eraser", "size_m": [0.028, 0.004, 0.18],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.2, 0.0], "normal": "-z"}]},
+            {"id": "tip", "purpose": "tip", "size_m": [0.007, 0.001, 0.18],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.6, 0.0], "normal": "-z"}]},
+        ],
+        "instances": [
+            {"id": "body", "part": "body"},
+            {"id": "eraser", "part": "eraser"},
+            {"id": "tip", "part": "tip"},
+        ],
+        "joints": [
+            {"parent": {"instance": "body", "anchor": "a0"}, "child": {"instance": "eraser", "anchor": "a0"}},
+            {"parent": {"instance": "body", "anchor": "a1"}, "child": {"instance": "tip", "anchor": "a0"}},
+        ],
+    })
+    blockout = build_blockout(pencil)
+    z_conflicts = [c for c in blockout.conflicts if c.check == "envelope" and "on z spans" in c.detail]
+    assert z_conflicts and all(c.severity == "proven" for c in z_conflicts)
+    assert not blockout.verdict.accepted
+
+    # By contrast, an off-center side joint along +x CAN swing its child in Z,
+    # so Z overflow stays possible while X overflow along the roll axis is proven.
+    side_arm = plan({
+        "name": "bracket", "size_m": [0.10, 0.10, 0.14], "root": "body",
+        "parts": [
+            {"id": "body", "purpose": "main block", "size_m": [0.10, 0.10, 0.10],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "side", "position": [1.0, 0.5, 0.5], "normal": "+x"}]},
+            {"id": "arm", "purpose": "offset arm", "size_m": [0.08, 0.04, 0.16],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "mount", "position": [0.0, 0.5, 0.2], "normal": "-x"}]},
+        ],
+        "instances": [{"id": "body", "part": "body"}, {"id": "arm", "part": "arm"}],
+        "joints": [{"parent": {"instance": "body", "anchor": "side"}, "child": {"instance": "arm", "anchor": "mount"}}],
+    })
+    side_blockout = build_blockout(side_arm)
+    x_conflicts = [c for c in side_blockout.conflicts if c.check == "envelope" and "on x spans" in c.detail]
+    z_side = [c for c in side_blockout.conflicts if c.check == "envelope" and "on z spans" in c.detail]
+    assert x_conflicts and x_conflicts[0].severity == "proven"
+    assert z_side and z_side[0].severity == "possible"
+
+
+def test_roll_invariant_core_overflow_is_proven_despite_unrelated_offcenter_side_joint() -> None:
+    """An unrelated off-center child cannot downgrade an already roll-invariant axis overflow to possible."""
+    overflow = plan({
+        "name": "pencil", "size_m": [0.007, 0.002, 0.19], "root": "barrel",
+        "parts": [
+            {"id": "barrel", "purpose": "main barrel", "size_m": [0.002, 0.002, 0.19],
+             "up": "+z", "front": "-y",
+             "anchors": [
+                 {"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"},
+                 {"id": "a1", "position": [0.5, 1.0, 0.5], "normal": "+y"},
+             ]},
+            {"id": "tip", "purpose": "conical tip", "size_m": [0.002, 0.002, 0.19],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.1, 0.0], "normal": "-z"}]},
+            {"id": "cap", "purpose": "rear cap", "size_m": [0.00665, 0.0019, 0.19],
+             "up": "+z", "front": "-y",
+             "anchors": [
+                 {"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"},
+                 {"id": "a1", "position": [0.5, 0.5, 1.0], "normal": "+z"},
+             ]},
+            {"id": "eraser", "purpose": "eraser", "size_m": [0.0011, 0.0011, 0.0342],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+            {"id": "core", "purpose": "side rod", "size_m": [0.00056, 0.00056, 0.19],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 1.0, 0.0], "normal": "-z"}]},
+        ],
+        "instances": [
+            {"id": "barrel", "part": "barrel"},
+            {"id": "tip", "part": "tip"},
+            {"id": "cap", "part": "cap"},
+            {"id": "eraser", "part": "eraser"},
+            {"id": "core", "part": "core"},
+        ],
+        "joints": [
+            {"parent": {"instance": "barrel", "anchor": "a0"}, "child": {"instance": "tip", "anchor": "a0"}},
+            {"parent": {"instance": "barrel", "anchor": "a0"}, "child": {"instance": "cap", "anchor": "a0"}},
+            {"parent": {"instance": "barrel", "anchor": "a1"}, "child": {"instance": "core", "anchor": "a0"}},
+            {"parent": {"instance": "cap", "anchor": "a1"}, "child": {"instance": "eraser", "anchor": "a0"}},
+        ],
+    })
+    blockout = build_blockout(overflow)
+    y_conflicts = [c for c in blockout.conflicts if c.check == "envelope" and "on y spans" in c.detail]
+    z_conflicts = [c for c in blockout.conflicts if c.check == "envelope" and "on z spans" in c.detail]
+    assert y_conflicts and y_conflicts[0].severity == "proven"
+    assert z_conflicts and z_conflicts[0].severity == "proven"
+    assert not blockout.verdict.accepted
+
+
+def test_roll_invariant_overflow_chains_extracts_exact_stacked_part_paths() -> None:
+    """roll_invariant_overflow_chains names only the stacked designs causing each overflowing axis."""
+    from shapeforge.assembly_blockout import roll_invariant_overflow_chains
+
+    pencil = plan({
+        "name": "pencil", "size_m": [0.07, 0.025, 0.18], "root": "main_barrel",
+        "parts": [
+            {"id": "main_barrel", "purpose": "barrel", "size_m": [0.07, 0.025, 0.07],
+             "up": "+z", "front": "-y",
+             "anchors": [
+                 {"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"},
+                 {"id": "a1", "position": [0.0, 0.5, 0.5], "normal": "-x"},
+                 {"id": "a2", "position": [0.5, 0.5, 1.0], "normal": "+z"},
+             ]},
+            {"id": "conical_tip", "purpose": "tip", "size_m": [0.025, 0.025, 0.0236],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+            {"id": "lead_core", "purpose": "core", "size_m": [0.025, 0.025, 0.18],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+            {"id": "rear_end_cap", "purpose": "cap", "size_m": [0.035, 0.025, 0.0126],
+             "up": "+z", "front": "-y",
+             "anchors": [
+                 {"id": "a0", "position": [1.0, 0.5, 0.5], "normal": "+x"},
+                 {"id": "a1", "position": [0.5, 0.5, 0.0], "normal": "-z"},
+             ]},
+            {"id": "eraser", "purpose": "eraser", "size_m": [0.024, 0.024, 0.0144],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+        ],
+        "instances": [
+            {"id": "main_barrel", "part": "main_barrel"},
+            {"id": "conical_tip", "part": "conical_tip"},
+            {"id": "lead_core", "part": "lead_core"},
+            {"id": "rear_end_cap", "part": "rear_end_cap"},
+            {"id": "eraser", "part": "eraser"},
+        ],
+        "joints": [
+            {
+                "parent": {"instance": "main_barrel", "anchor": "a0"},
+                "child": {"instance": "conical_tip", "anchor": "a0"},
+            },
+            {
+                "parent": {"instance": "main_barrel", "anchor": "a1"},
+                "child": {"instance": "rear_end_cap", "anchor": "a0"},
+            },
+            {"parent": {"instance": "main_barrel", "anchor": "a2"}, "child": {"instance": "lead_core", "anchor": "a0"}},
+            {"parent": {"instance": "rear_end_cap", "anchor": "a1"}, "child": {"instance": "eraser", "anchor": "a0"}},
+        ],
+    })
+    chains = roll_invariant_overflow_chains(pencil, tolerance_m=0.001)
+    assert set(chains) == {"x", "z"}
+    assert set(chains["x"]) == {"rear_end_cap", "main_barrel"}
+    assert set(chains["z"]) == {"conical_tip", "main_barrel", "lead_core"}
+
+    # Four parallel legs under a seat count the leg design once in the Z stack, not four times.
+    chair = plan({
+        "name": "chair", "size_m": [0.5, 0.5, 0.9], "root": "seat",
+        "parts": [
+            {"id": "seat", "purpose": "seat", "size_m": [0.45, 0.45, 0.10],
+             "up": "+z", "front": "-y",
+             "anchors": [
+                 {"id": "a0", "position": [0.1, 0.1, 0.0], "normal": "-z"},
+                 {"id": "a1", "position": [0.9, 0.1, 0.0], "normal": "-z"},
+                 {"id": "a2", "position": [0.1, 0.9, 0.0], "normal": "-z"},
+                 {"id": "a3", "position": [0.9, 0.9, 0.0], "normal": "-z"},
+                 {"id": "a4", "position": [0.5, 0.9, 1.0], "normal": "+z"},
+             ]},
+            {"id": "leg", "purpose": "leg", "size_m": [0.05, 0.05, 0.50],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+            {"id": "backrest", "purpose": "backrest", "size_m": [0.45, 0.05, 0.50],
+             "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+        ],
+        "instances": [
+            {"id": "seat", "part": "seat"},
+            {"id": "leg_1", "part": "leg"},
+            {"id": "leg_2", "part": "leg"},
+            {"id": "leg_3", "part": "leg"},
+            {"id": "leg_4", "part": "leg"},
+            {"id": "backrest", "part": "backrest"},
+        ],
+        "joints": [
+            {"parent": {"instance": "seat", "anchor": "a0"}, "child": {"instance": "leg_1", "anchor": "a0"}},
+            {"parent": {"instance": "seat", "anchor": "a1"}, "child": {"instance": "leg_2", "anchor": "a0"}},
+            {"parent": {"instance": "seat", "anchor": "a2"}, "child": {"instance": "leg_3", "anchor": "a0"}},
+            {"parent": {"instance": "seat", "anchor": "a3"}, "child": {"instance": "leg_4", "anchor": "a0"}},
+            {"parent": {"instance": "seat", "anchor": "a4"}, "child": {"instance": "backrest", "anchor": "a0"}},
+        ],
+    })
+    chair_chains = roll_invariant_overflow_chains(chair, tolerance_m=0.001)
+    assert chair_chains == {"z": ["leg", "seat", "backrest"]}

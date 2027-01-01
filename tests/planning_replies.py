@@ -79,16 +79,13 @@ def planning_reply(draft: dict[str, Any], messages: list[dict[str, Any]]) -> dic
                 other_part = next((i["part"] for i in draft["instances"]
                                    if i["id"] == other["instance"]), None)
                 faces.setdefault(other_part or other["instance"], set()).add(end["normal"])
-        size = request["design"]["size_m"]
         interfaces = []
         for other, normals in faces.items():
             # Mirrored copies of one design meet a neighbour on opposite faces, and
             # both anchors exist on the same part, so both faces are legal here.
             for normal in sorted(normals):
-                index = "xyz".index(normal[1])
-                area = [size[other_axis] for other_axis in range(3) if other_axis != index]
                 interfaces.append({"node": other, "kind": "free_contact", "normal": normal,
-                                   "area_m2": min(0.01, round(area[0] * area[1], 6))})
+                                   "area_fraction": 0.5})
         return {"interfaces": interfaces}
     if node in ("shape_class", "shape_method"):
         # The flat scene's pieces are slabs and posts: rigid bodies built by

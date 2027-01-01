@@ -842,23 +842,190 @@ def _supported_share(
     return share
 
 
+def _roll_can_move_on_axis(plan: AssemblyPlan, poses: Mapping[str, Pose], axis: int) -> bool:
+    """Whether any joint roll can change any instance's coordinate along world ``axis``.
+
+    Rotating around a joint whose world roll axis is parallel to ``axis`` leaves
+    every coordinate along ``axis`` strictly invariant for the entire child subtree.
+    """
+    parts = {part.id: part for part in plan.parts}
+    by_instance = {instance.id: parts[instance.part] for instance in plan.instances}
+    children_by_parent: dict[str, list[str]] = {}
+    for joint in plan.joints:
+        children_by_parent.setdefault(joint.parent.instance, []).append(joint.child.instance)
+
+    for joint in plan.joints:
+        parent = by_instance.get(joint.parent.instance)
+        parent_pose = poses.get(joint.parent.instance)
+        if parent is None or parent_pose is None:
+            continue
+        anchor = next((item for item in parent.anchors if item.id == joint.parent.anchor), None)
+        if anchor is None:
+            continue
+        roll_ax = "xyz".index(anchor.normal[1])
+        normal_world = [parent_pose.matrix[i][roll_ax] for i in range(3)]
+        if abs(normal_world[axis]) >= 1.0 - 1e-9:
+            continue
+        anchor_point = [(anchor.position[i] - 0.5) * parent.size_m[i] for i in range(3)]
+        anchor_world = [
+            parent_pose.center[i] + sum(parent_pose.matrix[i][j] * anchor_point[j] for j in range(3))
+            for i in range(3)
+        ]
+        stack = [joint.child.instance]
+        seen: set[str] = set()
+        while stack:
+            inst_id = stack.pop()
+            if inst_id in seen:
+                continue
+            seen.add(inst_id)
+            own = poses.get(inst_id)
+            if own is not None:
+                offset = [own.center[i] - anchor_world[i] for i in range(3)]
+                along = sum(offset[i] * normal_world[i] for i in range(3))
+                perpendicular = [offset[i] - along * normal_world[i] for i in range(3)]
+                if math.dist(perpendicular, [0.0, 0.0, 0.0]) > 1e-9:
+                    return True
+            stack.extend(children_by_parent.get(inst_id, ()))
+    return False
+
+
+def _roll_invariant_subtree(
+    plan: AssemblyPlan, poses: Mapping[str, Pose], axis: int,
+) -> dict[str, str | None]:
+    """Return ``instance -> parent`` for the subtree reachable from ``plan.root`` via ``axis``-parallel joints."""
+    if plan.root not in poses:
+        return {}
+    parts = {part.id: part for part in plan.parts}
+    by_instance = {instance.id: parts[instance.part] for instance in plan.instances}
+    joints_by_parent: dict[str, list[Any]] = {}
+    for joint in plan.joints:
+        joints_by_parent.setdefault(joint.parent.instance, []).append(joint)
+
+    parent_of: dict[str, str | None] = {plan.root: None}
+    queue = [plan.root]
+    while queue:
+        current = queue.pop()
+        parent = by_instance.get(current)
+        parent_pose = poses.get(current)
+        if parent is None or parent_pose is None:
+            continue
+        for joint in joints_by_parent.get(current, ()):
+            anchor = next((item for item in parent.anchors if item.id == joint.parent.anchor), None)
+            if anchor is None:
+                continue
+            roll_ax = "xyz".index(anchor.normal[1])
+            if abs(parent_pose.matrix[axis][roll_ax]) < 1.0 - 1e-9:
+                continue
+            child_id = joint.child.instance
+            if child_id in poses and child_id not in parent_of:
+                parent_of[child_id] = current
+                queue.append(child_id)
+    return parent_of
+
+
+def _roll_invariant_span_on_axis(
+    plan: AssemblyPlan, poses: Mapping[str, Pose], axis: int,
+) -> float:
+    """Lower-bound span along world ``axis`` from the roll-invariant subtree rooted at ``plan.root``.
+
+    Every joint whose world roll axis is parallel to ``axis`` leaves its child's
+    coordinate and rotated half-extent along ``axis`` strictly unchanged under all
+    admissible rolls. If the subset reachable from ``plan.root`` using only such
+    joints already exceeds ``plan.size_m[axis]``, no combination of rolls on other
+    joints can bring the layout inside the planned envelope.
+    """
+    parent_of = _roll_invariant_subtree(plan, poses, axis)
+    if not parent_of:
+        return 0.0
+    parts = {part.id: part for part in plan.parts}
+    by_instance = {instance.id: parts[instance.part] for instance in plan.instances}
+    low = math.inf
+    high = -math.inf
+    for inst_id in parent_of:
+        pose = poses[inst_id]
+        size = by_instance[inst_id].size_m
+        reach = sum(max(size[col] / 2, 1e-12) * abs(pose.matrix[axis][col]) for col in range(3))
+        low = min(low, pose.center[axis] - reach)
+        high = max(high, pose.center[axis] + reach)
+    return round(high - low, 6) if low <= high else 0.0
+
+
+def roll_invariant_overflow_chains(
+    plan: AssemblyPlan, tolerance_m: float = 0.0,
+) -> dict[str, list[str]]:
+    """Return overflowing stacked part chains (by design id) on each axis where roll-invariant layout exceeds envelope.
+
+    Each returned chain is the unique tree path between the two extremal instances
+    in the axis's roll-invariant subtree whenever every member maps world ``axis``
+    directly to its own local ``axis`` and their local extents sum past ``plan.size_m[axis]``.
+    """
+    poses = {key: Pose(key, pose.center, pose.matrix) for key, pose in draft_poses(plan).items()}
+    parts = {part.id: part for part in plan.parts}
+    inst_to_part = {instance.id: instance.part for instance in plan.instances}
+    by_instance = {instance.id: parts[instance.part] for instance in plan.instances}
+    tol = max(tolerance_m, 1e-9)
+    chains: dict[str, list[str]] = {}
+    for axis in range(3):
+        parent_of = _roll_invariant_subtree(plan, poses, axis)
+        if len(parent_of) < 2:
+            continue
+        lows: dict[str, float] = {}
+        highs: dict[str, float] = {}
+        for inst_id in parent_of:
+            pose = poses[inst_id]
+            size = by_instance[inst_id].size_m
+            reach = sum(max(size[col] / 2, 1e-12) * abs(pose.matrix[axis][col]) for col in range(3))
+            lows[inst_id] = pose.center[axis] - reach
+            highs[inst_id] = pose.center[axis] + reach
+        u_min = min(parent_of, key=lambda inst_id: lows[inst_id])
+        u_max = max(parent_of, key=lambda inst_id: highs[inst_id])
+        if round(highs[u_max] - lows[u_min], 6) <= plan.size_m[axis] + tol:
+            continue
+        anc_min: list[str] = []
+        cur: str | None = u_min
+        while cur is not None:
+            anc_min.append(cur)
+            cur = parent_of[cur]
+        min_index = {inst_id: idx for idx, inst_id in enumerate(anc_min)}
+        anc_max: list[str] = []
+        cur = u_max
+        while cur is not None and cur not in min_index:
+            anc_max.append(cur)
+            cur = parent_of[cur]
+        if cur is None:
+            continue
+        path = anc_min[: min_index[cur] + 1] + list(reversed(anc_max))
+        if len(path) < 2:
+            continue
+        if not all(abs(poses[inst_id].matrix[axis][axis]) >= 1.0 - 1e-9 for inst_id in path):
+            continue
+        if sum(by_instance[inst_id].size_m[axis] for inst_id in path) <= plan.size_m[axis] + tol:
+            continue
+        chains["xyz"[axis]] = [inst_to_part[inst_id] for inst_id in path]
+    return chains
+
+
 def _envelope_checks(
     plan: AssemblyPlan, poses: dict[str, Pose], tolerance_m: float,
 ) -> list[BlockoutConflict]:
     """The draft poses must not exceed the planned envelope.
 
     The draft is the zero-roll layout; the placed scene still chooses a roll for
-    every joint. A joint that can swing may bring the layout inside the envelope,
-    so only an immovable overflow is ``proven``. A movable one stays a candidate
-    with the precise task that settles it, exactly as a draft proxy overlap does.
+    every joint. A joint that can swing along the overflowing axis may bring the
+    layout inside the envelope, so only an axis-invariant overflow is ``proven``.
+    A movable one stays a candidate with the precise task that settles it.
     """
     found: list[BlockoutConflict] = []
     measured = _bounds(plan, poses)
-    fixed = not any(_roll_can_move(plan, instance.id) for instance in plan.instances)
     for axis in range(3):
         over = measured[axis] - plan.size_m[axis]
         if over <= max(tolerance_m, 1e-9):
             continue
+        invariant_span = _roll_invariant_span_on_axis(plan, poses, axis)
+        fixed = (
+            invariant_span - plan.size_m[axis] > max(tolerance_m, 1e-9)
+            or not _roll_can_move_on_axis(plan, poses, axis)
+        )
         found.append(BlockoutConflict(
             check="envelope", severity="proven" if fixed else "possible",
             node=plan.root,

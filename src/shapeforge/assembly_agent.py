@@ -133,11 +133,14 @@ or circular, not sharp rectangles. Keep straight structural edges straight. Mode
   Only for uneven spacing replace radii with profile of [radius,height] pairs with strictly increasing heights.
   Use radius 0 only for a pointed tip at the first or last point. Do not sample rings by hand.
 - Oval or varying section: {"op":"loft","axis":"z","segments":24,"sections":[[0,1,1],[1,0.85,0.85]],"power":2}.
-  Each section is [height,width,depth] in fractions. Start at height 0, finish at 1. Power 2 is elliptical,
-  up to 8 is squarer. For radial folds only add "wave":{"count":4,"amount":0.08} inside base.
+  Each section is [height,width,depth] as normalized fractions in (0,1] (NOT metres; 1.0 = full extent_m on
+  that axis, so a straight cylinder/rod is [[0,1,1],[1,1,1]] and a smooth taper scales width and depth
+  proportionally). Start at height 0, finish at 1. Power 2 is elliptical, up to 8 is squarer.
+  Omit "wave" for smooth/straight bodies; add "wave" ONLY for explicitly pleated, fluted, or corrugated surfaces.
   For both revolve and loft choose the length axis, use 8,12,16,24,32,48 or 64 segments and obey mesh_budget.
   Keep full width at a side attachment. Do not approximate round parts with boxes.
 - Rectangular or profiled section: {"op":"extrude","axis":"x","outline":[[0,0],[1,0],[1,1],[0,1]]}.
+  Use normalized coordinates in [0,1] (NOT metres; a plain rectangle is [[0,0],[1,0],[1,1],[0,1]]).
   Choose axis as the direction of CONSTANT section; the 2D outline draws the silhouette in the OTHER two axes:
   * axis="x" (constant along X width): outline [u,v] = [Y_depth, Z_height] (side profile — use for shapes profiled
     front-to-back along Y and height Z, e.g. hammer head, backrest, side wedge).

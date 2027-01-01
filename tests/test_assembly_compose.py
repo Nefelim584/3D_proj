@@ -305,6 +305,7 @@ def test_exhausted_placements_fail_the_composition_step() -> None:
 
 def test_pipeline_allows_a_plan_that_only_fits_after_rolling() -> None:
     draft = deepcopy(DRAFT)
+    draft["size_m"][0] = 1.0
     draft["instances"].append({"id": "second", "part": "panel"})
     draft["joints"][0]["b"]["uv"] = [0, 0]
     second_joint = deepcopy(draft["joints"][0])

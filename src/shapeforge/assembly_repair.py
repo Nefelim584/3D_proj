@@ -264,7 +264,13 @@ def scoped_plan_signature(plan: Mapping[str, Any], instances: Iterable[str]) -> 
 
 
 def unrelated_plan_signature(plan: Mapping[str, Any], instances: Iterable[str]) -> str:
-    """Structural hash of the parts and instances outside the failing scope."""
+    """Structural hash of the parts and instances outside the failing scope.
+
+    Unaffected anchors and joints are canonicalized by geometry (position and
+    normal) rather than auto-generated sequential anchor IDs (``a0``, ``a1``,
+    ...) so splitting or merging an affected joint's anchor on a shared parent
+    never looks like an edit to an unrelated part.
+    """
     affected = set(instances)
     inst_map = {item["id"]: item["part"] for item in plan.get("instances", ())}
     designs = {inst_map[name] for name in affected if name in inst_map}
@@ -273,22 +279,57 @@ def unrelated_plan_signature(plan: Mapping[str, Any], instances: Iterable[str]) 
         if any(end.get("instance") in affected for end in _joint_endpoints(joint))
     ]
     anchor_refs = _incident_anchors(plan, scoped_joints)
+    anchor_geom: dict[tuple[str, str], dict[str, Any]] = {}
+    for part in plan.get("parts", ()):
+        for anchor in part.get("anchors", ()):
+            if isinstance(anchor, Mapping) and isinstance(anchor.get("id"), str):
+                anchor_geom[(part["id"], anchor["id"])] = {
+                    key: value for key, value in anchor.items() if key != "id"
+                }
+
     other_parts = []
     for part in plan.get("parts", ()):
         if part["id"] in designs:
             continue
         cleaned = _structural_part(part)
-        if "anchors" in cleaned and part["id"] in anchor_refs:
-            cleaned["anchors"] = [
-                anchor for anchor in cleaned["anchors"]
-                if anchor.get("id") not in anchor_refs[part["id"]]
+        if "anchors" in cleaned:
+            kept = [
+                {key: value for key, value in anchor.items() if key != "id"}
+                for anchor in cleaned["anchors"]
+                if anchor.get("id") not in anchor_refs.get(part["id"], ())
             ]
+            cleaned["anchors"] = sorted(
+                kept,
+                key=lambda item: (str(item.get("normal", "")), tuple(item.get("position", ()))),
+            )
         other_parts.append(cleaned)
     other_instances = [item for item in plan.get("instances", ()) if item["id"] not in affected]
-    other_joints = [
-        joint for joint in plan.get("joints", ())
-        if not any(end.get("instance") in affected for end in _joint_endpoints(joint))
-    ]
+
+    def _canonical_endpoint(end: Mapping[str, Any]) -> dict[str, Any]:
+        inst = end.get("instance")
+        anchor_id = end.get("anchor")
+        part_id = inst_map.get(inst) if isinstance(inst, str) else None
+        if isinstance(part_id, str) and isinstance(anchor_id, str) and (part_id, anchor_id) in anchor_geom:
+            return {
+                **{key: value for key, value in end.items() if key != "anchor"},
+                **anchor_geom[(part_id, anchor_id)],
+            }
+        return dict(end)
+
+    other_joints = []
+    for joint in plan.get("joints", ()):
+        if any(end.get("instance") in affected for end in _joint_endpoints(joint)):
+            continue
+        if "parent" in joint or "child" in joint:
+            other_joints.append({
+                "parent": _canonical_endpoint(joint.get("parent") or {}),
+                "child": _canonical_endpoint(joint.get("child") or {}),
+            })
+        else:
+            other_joints.append({
+                "a": _canonical_endpoint(joint.get("a") or {}),
+                "b": _canonical_endpoint(joint.get("b") or {}),
+            })
     payload = {
         "parts": sorted(other_parts, key=lambda item: item.get("id", "")),
         "instances": sorted(other_instances, key=lambda item: item.get("id", "")),
