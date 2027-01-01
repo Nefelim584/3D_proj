@@ -1,4 +1,4 @@
-.PHONY: t3d t3d-traced a1 a1-traced a2 a2-traced a3 a3-traced a4 a4-traced a4-rebuild langfuse-up
+.PHONY: t3d t3d-traced a1 a1-traced a2 a2-traced a3 a3-traced a4 a4-traced a4-rebuild ui ui-traced langfuse-up
 
 BRIEF ?=
 QUALITY ?=
@@ -48,7 +48,7 @@ a3-traced:
 
 # Local loopback tracing targets record full redacted input/output by default.
 # Override with SHAPEFORGE_TRACE_CONTENT=0 for metadata-only traces.
-t3d-traced a1-traced a2-traced a3-traced a4-traced: export SHAPEFORGE_TRACE_CONTENT := $(or $(value SHAPEFORGE_TRACE_CONTENT),1)
+t3d-traced a1-traced a2-traced a3-traced a4-traced ui-traced: export SHAPEFORGE_TRACE_CONTENT := $(or $(value SHAPEFORGE_TRACE_CONTENT),1)
 
 # Literal values only: make never pastes these into a shell recipe, so quotes,
 # spaces and `$(...)` reach the launcher unchanged and cannot run a command.
@@ -99,6 +99,26 @@ a4-rebuild: export T3D_SET := $(value SET)
 a4-rebuild: export T3D_DRY_RUN := $(value DRY_RUN)
 a4-rebuild:
 	@exec uv run --locked --python 3.12 python -c 'import os, sys; from shapeforge.cli import main; argv=["assembly-rebuild"]; (argv.append(os.environ["T3D_SCENE"]) if os.environ.get("T3D_SCENE") else None); (argv.extend(["-o", os.environ["T3D_OUTPUT"]]) if os.environ.get("T3D_OUTPUT") else None); (argv.extend(["--mode", os.environ["T3D_MODE"]]) if os.environ.get("T3D_MODE") else None); (argv.extend(["--quality", os.environ["T3D_QUALITY"]]) if os.environ.get("T3D_QUALITY") else None); (argv.append("--verify-round-trip") if os.environ.get("T3D_VERIFY_ROUND_TRIP") in ("1","true","yes") else None); (argv.append("--dry-run") if os.environ.get("T3D_DRY_RUN") in ("1","true","yes") else None); [argv.extend(["--target", t.strip()]) for t in os.environ.get("T3D_TARGET","").split(",") if t.strip()]; (argv.extend(["--edit-scope", os.environ["T3D_EDIT_SCOPE"]]) if os.environ.get("T3D_EDIT_SCOPE") else None); [argv.extend(["--set", s.strip()]) for s in os.environ.get("T3D_SET","").split(";") if s.strip()]; raise SystemExit(main(argv))'
+
+UI_HOST ?= 127.0.0.1
+UI_PORT ?= 7860
+UI_OUTPUT ?= out/ui
+UI_OPEN ?=
+unexport UI_HOST UI_PORT UI_OUTPUT UI_OPEN
+
+ui: export SF_UI_HOST := $(value UI_HOST)
+ui: export SF_UI_PORT := $(value UI_PORT)
+ui: export SF_UI_OUTPUT := $(value UI_OUTPUT)
+ui: export SF_UI_OPEN := $(value UI_OPEN)
+ui:
+	@exec uv run --locked --python 3.12 --extra ui python -c 'import os, sys; from shapeforge.cli import main; argv=["ui", "--host", os.environ["SF_UI_HOST"], "--port", os.environ["SF_UI_PORT"], "--output-dir", os.environ["SF_UI_OUTPUT"]]; (argv.append("--open") if os.environ.get("SF_UI_OPEN", "").lower() in ("1","true","yes") else None); sys.exit(main(argv))'
+
+ui-traced: export SF_UI_HOST := $(value UI_HOST)
+ui-traced: export SF_UI_PORT := $(value UI_PORT)
+ui-traced: export SF_UI_OUTPUT := $(value UI_OUTPUT)
+ui-traced: export SF_UI_OPEN := $(value UI_OPEN)
+ui-traced:
+	@exec uv run --locked --python 3.12 --extra ui --extra tracing --env-file out/langfuse/client.env python -c 'import os, sys; from shapeforge.cli import main; argv=["ui", "--host", os.environ["SF_UI_HOST"], "--port", os.environ["SF_UI_PORT"], "--output-dir", os.environ["SF_UI_OUTPUT"]]; (argv.append("--open") if os.environ.get("SF_UI_OPEN", "").lower() in ("1","true","yes") else None); sys.exit(main(argv))'
 
 langfuse-up:
 	@sh scripts/langfuse.sh

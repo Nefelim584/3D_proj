@@ -57,6 +57,10 @@ editable in Blender and rebuildable offline without calling a model.
   optional OpenAI/Gemini providers), enforces resource budgets and quality
   profiles (`preview`, `standard`, `high`), verifies exported GLB dimensions
   post-write, and publishes autonomous local HTML reports.
+- **Optional local browser UI (`shapeforge ui`):** self-contained local web
+  interface over `assembly-compose` with live SSE progress, four verification
+  verdicts, an offline Three.js `.glb` 3D viewer, and on-demand local LLM
+  startup/shutdown per job.
 
 ## Architecture
 
@@ -134,7 +138,24 @@ uv run shapeforge assembly-rebuild \
   --mode snapshot --verify-round-trip -o out/desk-rebuilt
 ```
 
-### 3. Reconstruct from photos
+### 3. Optional local browser UI
+
+Install the optional `ui` extra (`fastapi` + `uvicorn`) and start the local
+loopback interface:
+
+```bash
+uv sync --locked --python 3.12 --extra ui
+make ui            # serves http://127.0.0.1:7860
+# or: uv run --extra ui shapeforge ui --open
+```
+
+The UI does not leave a local LLM running in the background: it starts `llm` /
+`llama-server` on demand for each generation and terminates both LLM and Blender
+subprocesses automatically on completion, error, or cancellation. See
+[Local Browser UI](docs/USER_GUIDE.md#local-browser-ui) for CLI options,
+external provider mode, and security details.
+
+### 4. Reconstruct from photos
 
 Check your environment first (note: `photo-to-3d build` also requires Blender's
 Python site-packages configured via `PHOTO3D_BLENDER_PYTHONPATH` — see the
@@ -155,6 +176,7 @@ All detailed user-facing technical documentation lives in
 | --- | --- |
 | Installation, Blender Python deps & environment variables | [Installation & Environment](docs/USER_GUIDE.md#installation-and-environment) |
 | Local `make` targets, Langfuse tracing & assembly stages A1–A4 | [Text-to-3D Assembly Pipeline](docs/USER_GUIDE.md#text-to-3d-assembly-pipeline) |
+| Optional browser UI (`shapeforge ui`, `make ui`, offline 3D viewer & on-demand LLM) | [Local Browser UI](docs/USER_GUIDE.md#local-browser-ui) |
 | `--stop-after`, `--dry-run`, targeted edits, rebuild modes & exit codes | [Pass Control, Edits & Rebuild](docs/USER_GUIDE.md#pass-control-targeted-edits-and-offline-rebuild) |
 | Recipe v2 geometry, curves, revolves, sweeps, lofts & booleans | [Geometry Authoring & Recipe v2](docs/USER_GUIDE.md#geometry-authoring-and-recipe-v2) |
 | `--brief`, `--requirements`, quality profiles & resource budgets | [Briefs, Requirements & Profiles](docs/USER_GUIDE.md#design-briefs-requirements-and-quality-profiles) |
@@ -183,3 +205,7 @@ Copyright (c) 2026 Nefelim584. Licensed under the [Apache License 2.0](LICENSE).
 Bundled 2K wood PBR maps (`oak_veneer_01`) are
 [Oak Veneer 01](https://polyhaven.com/a/oak_veneer_01) by Jenelle van Heerden /
 Poly Haven ([CC0](https://polyhaven.com/license)).
+
+Vendored offline 3D viewer modules (`src/shapeforge/ui/static/vendor/three/`)
+are unmodified ESM files from [Three.js](https://threejs.org/) `0.172.0`
+([MIT License](src/shapeforge/ui/static/vendor/three/LICENSE.txt)).

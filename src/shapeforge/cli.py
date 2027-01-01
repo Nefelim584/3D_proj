@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import time
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import MISSING
 from datetime import datetime
@@ -1058,6 +1059,91 @@ def _build_assembly_report(
     return report
 
 
+def _classify_progress_stage(message: str) -> str:
+    lower = message.lower()
+    if lower.startswith("[assembly round "):
+        return "Running"
+    if "a1 " in lower or "plan/" in lower or "planner" in lower or "planning" in lower:
+        return "A1 Plan"
+    if "a3 " in lower or "material" in lower or "surface/" in lower:
+        return "A3 Materials"
+    if (
+        "a2 " in lower
+        or "geometry" in lower
+        or "build_primary/" in lower
+        or "primary acceptance" in lower
+        or "placement check" in lower
+        or "detail/" in lower
+        or "soft simulation" in lower
+        or "part_" in lower
+    ):
+        return "A2 Geometry"
+    if "export" in lower or "blender" in lower:
+        return "A4 Export"
+    if "a4 " in lower or "compose" in lower:
+        return "A4 Compose"
+    return "Running"
+
+
+def _emit_progress_jsonl(
+    path: Path | None,
+    *,
+    stage: str,
+    message: str,
+    step: str | None = None,
+    secrets: tuple[str, ...] = (),
+) -> None:
+    if path is None:
+        return
+    clean_message = message
+    clean_step = step
+    for secret in secrets:
+        if secret:
+            clean_message = clean_message.replace(secret, "[REDACTED]")
+            if clean_step is not None:
+                clean_step = clean_step.replace(secret, "[REDACTED]")
+    payload: dict[str, Any] = {
+        "ts": round(time.time(), 3),
+        "stage": stage,
+        "message": clean_message[:500],
+    }
+    if clean_step:
+        payload["step"] = clean_step
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+class _ProgressJsonlHandler(logging.Handler):
+    """Forward orchestrator INFO logs into compact JSONL progress events."""
+
+    def __init__(self, path: Path, *, secrets: tuple[str, ...] = ()) -> None:
+        super().__init__(level=logging.INFO)
+        self._path = path
+        self._secrets = secrets
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = record.getMessage().strip()
+        except Exception:
+            return
+        if not message:
+            return
+        step: str | None = None
+        if message.startswith("Executing step: "):
+            step = message.removeprefix("Executing step: ").split(" (", 1)[0].strip()
+        _emit_progress_jsonl(
+            self._path,
+            stage=_classify_progress_stage(message),
+            step=step,
+            message=message,
+            secrets=self._secrets,
+        )
+
+
 async def _run_assembly(
     args: argparse.Namespace, output_dir: Path, orchestrator: Orchestrator, *, stage: _AssemblyStage,
     requirements: AssemblyRequirements | None, brief: DesignBrief | None,
@@ -1074,13 +1160,28 @@ async def _run_assembly(
     diag_path = output_dir / ASSEMBLY_DIAGNOSTICS_FILENAME if stage == "plan" else None
     orch_logger = logging.getLogger("shapeforge.orchestrator")
     progress_handler: logging.Handler | None = None
+    jsonl_handler: logging.Handler | None = None
     prev_level: int | None = None
+    progress_jsonl = getattr(args, "progress_jsonl", None)
     if stage == "plan" and not orch_logger.handlers:
         progress_handler = logging.StreamHandler(sys.stderr)
         progress_handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt="%H:%M:%S"))
         prev_level = orch_logger.level
         orch_logger.setLevel(logging.INFO)
         orch_logger.addHandler(progress_handler)
+    if progress_jsonl is not None:
+        jsonl_handler = _ProgressJsonlHandler(Path(progress_jsonl), secrets=tuple(secrets))
+        if prev_level is None:
+            prev_level = orch_logger.level
+        if orch_logger.level == logging.NOTSET or orch_logger.level > logging.INFO:
+            orch_logger.setLevel(logging.INFO)
+        orch_logger.addHandler(jsonl_handler)
+        _emit_progress_jsonl(
+            Path(progress_jsonl),
+            stage="A1 Plan",
+            message=f"Starting assembly-{stage}",
+            secrets=tuple(secrets),
+        )
     with trace_pipeline(prompt, secrets=secrets) as span:
         try:
             from .cli_control import (
@@ -1149,8 +1250,10 @@ async def _run_assembly(
         finally:
             if progress_handler is not None:
                 orch_logger.removeHandler(progress_handler)
-                if prev_level is not None:
-                    orch_logger.setLevel(prev_level)
+            if jsonl_handler is not None:
+                orch_logger.removeHandler(jsonl_handler)
+            if prev_level is not None:
+                orch_logger.setLevel(prev_level)
             try:
                 await orchestrator.aclose()
             except Exception as exc:
@@ -1210,6 +1313,12 @@ async def _run_assembly(
                     export_meter: AbstractContextManager[dict[str, Any]] = (
                         measured.measure_step("export") if isinstance(measured, MeasuredAssemblyClient)
                         else nullcontext({})
+                    )
+                    _emit_progress_jsonl(
+                        Path(progress_jsonl) if progress_jsonl is not None else None,
+                        stage="A4 Export",
+                        message="Exporting assembled scene via Blender",
+                        secrets=tuple(secrets),
                     )
                     try:
                         with export_meter as sample:
@@ -2572,6 +2681,77 @@ def cmd_install_addon(_args: argparse.Namespace) -> int:
     return code
 
 
+def cmd_ui(args: argparse.Namespace) -> int:
+    from .ui.models import validate_bind_host
+    from .ui.runner import RunnerConfig
+
+    try:
+        host = validate_bind_host(args.host, allow_remote=args.allow_remote)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    if not 1 <= args.port <= 65535:
+        print(f"Port must be between 1 and 65535, got {args.port}", file=sys.stderr)
+        return 2
+
+    use_external = any(
+        value is not None for value in (args.provider, args.base_url, args.model, args.api_key)
+    )
+    try:
+        if use_external:
+            runner_config = RunnerConfig(
+                output_root=Path(args.output_dir),
+                mode="external",
+                provider=args.provider or "llamacpp",
+                base_url=args.base_url,
+                model=args.model,
+                api_key=args.api_key,
+                visual_review=args.visual_review,
+                no_blender=args.no_blender,
+            )
+        else:
+            runner_config = RunnerConfig(
+                output_root=Path(args.output_dir),
+                mode="local_llm",
+                llm_executable=args.llm_executable,
+                think_budget=args.think_budget,
+                visual_review=args.visual_review,
+                no_blender=args.no_blender,
+            )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+    try:
+        import uvicorn
+
+        from .ui.app import create_app
+    except ImportError:
+        print(
+            "ShapeForge Web UI requires optional dependencies. Install them with:\n"
+            "  uv sync --extra ui",
+            file=sys.stderr,
+        )
+        return 1
+
+    app = create_app(config=runner_config)
+    display_host = "127.0.0.1" if host == "0.0.0.0" else host
+    url = f"http://{display_host}:{args.port}/"
+    print(f"ShapeForge Web UI listening on {url} (mode={runner_config.mode})", flush=True)
+
+    if args.open:
+        import threading
+        import webbrowser
+
+        timer = threading.Timer(0.6, webbrowser.open, args=(url,))
+        timer.daemon = True
+        timer.start()
+
+    uvicorn.run(app, host=host, port=args.port, log_level="info")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="shapeforge", description="Build Blender scenes from measurements.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2779,6 +2959,10 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--set", dest="set_values", action="append", metavar="KEY=VAL",
                            help="Parameter edit (e.g. width=0.8, size_m=0.8,0.4,0.05, base_color=#2b4c7e)")
             p.add_argument("--no-html-report", action="store_true", help="Skip generating user_report.html")
+            p.add_argument(
+                "--progress-jsonl", type=Path, default=None,
+                help="Append structured JSONL progress events for external UI/monitor consumers",
+            )
             p.add_argument("--json", action="store_true", help="Emit JSON for --dry-run or --list-revisions")
             p.add_argument(
                 "--visual-review", action="store_true",
@@ -2986,6 +3170,35 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser(
         "install-addon", help="Install the ShapeForge add-on into Blender"
     ).set_defaults(func=cmd_install_addon)
+
+    p = sub.add_parser(
+        "ui",
+        help="Start the optional local browser UI for Text -> 3D assembly",
+        description="Serve the local ShapeForge Web UI on loopback (127.0.0.1) and spawn the LLM on demand per job.",
+    )
+    p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; loopback only)")
+    p.add_argument("--port", type=int, default=7860, help="Bind port (default: 7860)")
+    p.add_argument(
+        "--allow-remote", action="store_true",
+        help="Explicitly allow binding to a non-loopback network interface",
+    )
+    p.add_argument("-o", "--output-dir", default="out/ui", help="Directory for UI job outputs (default: out/ui)")
+    p.add_argument("--open", action="store_true", help="Open the UI in your default web browser on start")
+    p.add_argument("--llm-executable", default="llm", help="Local on-demand LLM launcher executable (default: llm)")
+    p.add_argument(
+        "--think-budget", default=None,
+        help="Override LLAMA_ARG_THINK_BUDGET for on-demand local LLM runs",
+    )
+    p.add_argument("--visual-review", action="store_true", help="Enable visual layout review during assembly-compose")
+    p.add_argument("--no-blender", action="store_true", help="Run assembly-compose without Blender export")
+    p.add_argument(
+        "--provider", choices=["local", "ollama", "openai", "llamacpp", "gemini"], default=None,
+        help="Use an external LLM endpoint instead of the default on-demand local llm launcher",
+    )
+    p.add_argument("--base-url", default=None, help="External LLM API base URL (implies external mode)")
+    p.add_argument("--model", default=None, help="External LLM model identifier (implies external mode)")
+    p.add_argument("--api-key", default=None, help="API key for external LLM provider")
+    p.set_defaults(func=cmd_ui)
 
     args = parser.parse_args(argv)
     return args.func(args)
