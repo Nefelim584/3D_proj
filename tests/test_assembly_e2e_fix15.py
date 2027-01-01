@@ -673,6 +673,61 @@ def test_defect_envelope_overflow_detected_by_blockout_and_routed_to_envelope_di
     assert rounds[1]["route"]["verified_previous_source"] == "envelope"
 
 
+def test_defect_composed_envelope_overflow_after_possible_blockout_routes_to_envelope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An overflow deferred by blockout as roll-movable must still fail after A4 compose if rolls don't fix it."""
+    monkeypatch.chdir(tmp_path)
+    # Off-center side joint along +x: rolling about X can swing arm in Z, so blockout marks
+    # Z overflow (0.178m vs 0.14m) as possible, but even after roll the composed scene overflows Z.
+    overflow = {
+        "name": "bracket",
+        "size_m": [0.18, 0.10, 0.14],
+        "root": "body",
+        "parts": [
+            {"id": "body", "purpose": "main block", "size_m": [0.10, 0.10, 0.10], "up": "+z", "front": "-y"},
+            {"id": "arm", "purpose": "offset arm", "size_m": [0.08, 0.04, 0.16], "up": "+z", "front": "-y"},
+        ],
+        "instances": [{"id": "body", "part": "body"}, {"id": "arm", "part": "arm"}],
+        "joints": [
+            {"a": {"instance": "body", "normal": "+x", "uv": [0.5, 0.5]},
+             "b": {"instance": "arm", "normal": "-x", "uv": [0.5, 0.2]}},
+        ],
+    }
+    fixed = deepcopy(overflow)
+    fixed["size_m"] = [0.18, 0.10, 0.20]
+
+    class PostRollOverflowModel(ScenarioModel):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            if system.startswith("A1 envelope:") and "repair" in payload:
+                self.draft = fixed
+                return self._reply({"size_m": [0.18, 0.10, 0.20]})
+            if system.startswith("Place the already designed parts"):
+                return self._reply({"joints": [{"child": "arm", "roll_deg": 0}]})
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    model = PostRollOverflowModel(
+        overflow,
+        {"body": {"base_color": "#776655", "roughness": 0.6, "metallic": 0.0},
+         "arm": {"base_color": "#445566", "roughness": 0.5, "metallic": 0.0}},
+    )
+    result = asyncio.run(Orchestrator(
+        llm_client=model, session_store=SessionStore(tmp_path),
+    ).run("Bracket", branch=PipelineBranch.ASSEMBLY, context={"assembly_stage": "compose"}))
+    assert "error" not in result.metadata, result.metadata.get("error")
+    rounds = result.metadata["assembly_repair"]["rounds"]
+    assert rounds[0]["route"]["source"] == "envelope"
+    assert rounds[0]["route"]["target"] == "envelope/dimensions"
+    assert "composition exceeded the planned envelope" in rounds[0]["route"]["reason"] or (
+        "composed scene on z spans" in rounds[0]["route"]["reason"]
+    )
+    assert rounds[1]["route"]["verified_previous_source"] == "envelope"
+
+
 def test_defect_color_bleed_to_neighbour_is_rejected_and_blender_file_cannot_bypass_acceptance() -> None:
     """Transferring red duvet color onto a neighbour pillow fails surface conformance and cannot be accepted."""
     draft = {

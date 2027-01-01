@@ -342,7 +342,7 @@ def test_assembly_plan_persists_incremental_diagnostics_and_applies_plan_replan_
                 nbr = payload["neighbours"][0]["id"]
                 normal = "-z" if did == "head" else "+z"
                 return {"choices": [{"message": {"content": json.dumps({
-                    "interfaces": [{"node": nbr, "kind": "fastening", "normal": normal, "area_m2": 0.0002}],
+                    "interfaces": [{"node": nbr, "kind": "fastening", "normal": normal, "area_fraction": 0.5}],
                 })}}]}
             if system.startswith("A1 contact:"):
                 return {"choices": [{"message": {"content": json.dumps({
@@ -437,7 +437,7 @@ def test_assembly_plan_preserves_incremental_diagnostics_when_interrupted_mid_ro
                 nbr = payload["neighbours"][0]["id"]
                 normal = "-z" if did == "head" else "+z"
                 return {"choices": [{"message": {"content": json.dumps({
-                    "interfaces": [{"node": nbr, "kind": "fastening", "normal": normal, "area_m2": 0.0002}],
+                    "interfaces": [{"node": nbr, "kind": "fastening", "normal": normal, "area_fraction": 0.5}],
                 })}}]}
             if system.startswith("A1 contact:"):
                 return {"choices": [{"message": {"content": json.dumps({

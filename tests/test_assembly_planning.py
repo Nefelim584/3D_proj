@@ -62,17 +62,15 @@ class Decisions(LLMClient):
             return {"choices": [{"message": {"content": json.dumps(
                 {"method": "extrude", "reason": "a constant cross-section"})}}]}
         if messages[0]["content"].startswith("A1 interface:"):
-            # A free touch on the face that looks toward the other piece, sized to
-            # fit that face of this design.
+            # A free touch on the face that looks toward the other piece, sized as
+            # a dimensionless fraction of that face.
             request = json.loads(messages[1]["content"])
             # The root plate meets the uprights from below; every other design sits
             # on top, so its lower face is the one that touches.
             normal = "-z" if request["design"]["id"] == "plate" else "+z"
-            size = request["design"]["size_m"]
-            face = [size[index] for index in range(3) if "xyz"[index] != normal[1]]
             return {"choices": [{"message": {"content": json.dumps({"interfaces": [
                 {"node": other["id"], "kind": "free_contact", "normal": normal,
-                 "area_m2": min(0.01, round(face[0] * face[1], 6))}
+                 "area_fraction": 0.5}
                 for other in request["neighbours"]
             ]})}}]}
         if messages[0]["content"].startswith("A1 proportions:"):
@@ -501,11 +499,10 @@ def test_a_face_is_allowed_only_for_the_neighbour_it_was_decided_with(tmp_path):
                 request = json.loads(messages[1]["content"])
                 # Only the first neighbour gets a face: the second joint then has
                 # nothing lawful, and borrowing the first face must not pass.
-                size = request["design"]["size_m"]
                 first = request["neighbours"][0]["id"]
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": [
                     {"node": first, "kind": "free_contact", "normal": "+z",
-                     "area_m2": round(size[0] * size[1], 6)}
+                     "area_fraction": 1.0}
                 ]})}}]}
             return await super().chat_with_functions(
                 messages, functions, function_call, response_format=response_format)
@@ -774,7 +771,7 @@ def test_placeholder_retry_and_missing_housing_critic_recover_on_dresser_prompt(
             if system.startswith("A1 interface:"):
                 normal = "-z" if payload["design"]["id"] == "cabinet" else "+z"
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.01}
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_fraction": 0.5}
                     for other in payload["neighbours"]
                 ]})}}]}
             if system.startswith("A1 connections:"):
@@ -982,7 +979,7 @@ def test_intent_absent_fabric_and_counted_parts_skip_soft_and_details(tmp_path):
             if system.startswith("A1 interface:"):
                 normal = "-y" if payload["design"]["id"] == "cabinet" else "+y"
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.05}
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_fraction": 0.5}
                     for other in payload["neighbours"]
                 ]})}}]}
             if system.startswith("A1 connections:"):
@@ -1153,7 +1150,7 @@ def test_overdecomposed_children_routes_graph_limit_to_children_and_recovers(tmp
             if system.startswith("A1 interface:"):
                 normal = "-y" if payload["design"]["id"] == "cabinet" else "+y"
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.05}
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_fraction": 0.5}
                     for other in payload["neighbours"]
                 ]})}}]}
             if system.startswith("A1 details:"):
@@ -1276,7 +1273,7 @@ def test_empty_details_skips_detail_method_call_and_omits_empty_part_detail(tmp_
             if system.startswith("A1 interface:"):
                 normal = "-y" if payload["design"]["id"] == "wooden_frame" else "+y"
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.05}
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_fraction": 0.5}
                     for other in payload["neighbours"]
                 ]})}}]}
             if system.startswith("A1 details:"):
@@ -1417,7 +1414,7 @@ def test_check_intent_rejecting_counted_parts_in_relief_repairs_and_skips_detail
             if system.startswith("A1 interface:"):
                 normal = "-y" if payload["design"]["id"] == "wooden_frame" else "+y"
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": 0.05}
+                    {"node": other["id"], "kind": "free_contact", "normal": normal, "area_fraction": 0.5}
                     for other in payload["neighbours"]
                 ]})}}]}
             if system.startswith("A1 connections:"):
@@ -1536,37 +1533,37 @@ def test_contact_rejects_disallowed_normal_on_node_retry_without_replanning(tmp_
 
 
 def test_contact_missing_neighbour_interface_routes_to_interface_without_calling_contact(tmp_path):
-    """FIX-22: when A1 interface omitted a neighbour, A1 contact spends 0 LLM calls and routes to interface."""
-    contact_calls_before_fix = 0
+    """Omitting a linked neighbour in A1 interface retries in-node, and contact still guards pre-populated gaps."""
+    from shapeforge.assembly_planning import _id, decide, prepare_decision_input
+    from shapeforge.generative import GenerativeError
+    from shapeforge.types import ExecutionContext
+
     interface_repaired = False
+    plate_attempts = 0
 
     class MissingThenFixedInterface(Decisions):
         async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
-            nonlocal contact_calls_before_fix, interface_repaired
+            nonlocal interface_repaired, plate_attempts
             system = messages[0]["content"]
             payload = json.loads(messages[1]["content"])
             if system.startswith("A1 interface:") and payload["design"]["id"] == "plate":
-                size = payload["design"]["size_m"]
-                area = min(0.01, round(size[0] * size[1], 6))
+                plate_attempts += 1
                 if "repair" not in payload:
-                    # Omit one neighbour on round 0 (same shape as OneSided).
+                    # Omit right_post on attempt 0; _validate("interface") must catch it in-node.
                     return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                        {"node": "nonexistent_placeholder" if len(payload["neighbours"]) == 1
-                         else payload["neighbours"][0]["id"],
-                         "kind": "free_contact", "normal": "-z", "area_m2": area},
+                        {"node": payload["neighbours"][0]["id"],
+                         "kind": "free_contact", "normal": "-z", "area_fraction": 0.5},
                     ]})}}]}
                 interface_repaired = True
+                assert "right_post" in payload["repair"]["violation"]
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                    {"node": other["id"], "kind": "free_contact", "normal": "-z", "area_m2": area}
+                    {"node": other["id"], "kind": "free_contact", "normal": "-z", "area_fraction": 0.5}
                     for other in payload["neighbours"]
                 ]})}}]}
-            if system.startswith("A1 contact:") and not interface_repaired:
-                contact_calls_before_fix += 1
             return await super().chat_with_functions(
                 messages, functions, function_call, response_format=response_format,
             )
 
-    # Use a 3-design scene (plate + two distinct neighbours) so OneSided omits neighbour #2 cleanly.
     intent = {
         "object": "stand",
         "requirements": [{"id": "r1", "target": "stand", "source": "explicit", "material": "wood"}],
@@ -1593,11 +1590,43 @@ def test_contact_missing_neighbour_interface_routes_to_interface_without_calling
     )
     result = _run(tmp_path, provider)
     assert "error" not in result.metadata, result.metadata.get("error")
-    assert interface_repaired
-    # link_0 (plate <-> left_post) had an interface; link_1 (plate <-> right_post) did not and must not call LLM.
-    assert contact_calls_before_fix == 1
-    assert result.metadata["assembly_repair"]["rounds"][0]["route"]["source"] == "interface"
-    assert result.metadata["assembly_repair"]["rounds"][0]["route"]["target"] == "interface"
+    assert interface_repaired and plate_attempts == 2
+    assert result.metadata["assembly_repair"]["replans"] == 0
+
+    # Defense-in-depth FIX-22 guard: if a resumed/pre-populated interface artifact lacks a neighbour,
+    # decide("contact") still spends 0 LLM calls and routes source="interface".
+    session = "guard22"
+    ctx = ExecutionContext(session_id=session, user_prompt="stand", branch=PipelineBranch.ASSEMBLY)
+    ctx.artifacts[_id(session, "inventory")] = {
+        "designs": [
+            {"id": "plate", "role": "top plate", "count": 1, "group": ""},
+            {"id": "right_post", "role": "right post", "count": 1, "group": ""},
+        ],
+        "instances": [{"id": "plate", "part": "plate"}, {"id": "right_post", "part": "right_post"}],
+        "groups": [{"id": "", "role": "stand"}],
+    }
+    ctx.artifacts[_id(session, "connections")] = {
+        "root": "plate",
+        "links": [{"a": "plate", "b": "right_post"}],
+        "axis_relations": [],
+    }
+    ctx.artifacts[_id(session, "dimensions", "plate")] = {"size_m": [1.0, 0.2, 0.1]}
+    ctx.artifacts[_id(session, "dimensions", "right_post")] = {"size_m": [0.1, 0.2, 0.9]}
+    ctx.artifacts[_id(session, "interface", "plate")] = {
+        "interfaces": [{"node": "left_post", "kind": "free_contact", "normal": "-z", "area_fraction": 0.5}],
+    }
+    ctx.artifacts[_id(session, "interface", "right_post")] = {
+        "interfaces": [{"node": "plate", "kind": "free_contact", "normal": "+z", "area_fraction": 0.5}],
+    }
+    ctx.metadata["assembly_planning"] = {"attempts": 0, "retries": 0, "validation_errors": []}
+    ctx.metadata["decision_traces"] = {_id(session, "contact", "link_0"): {"attempts": 0, "validation_errors": []}}
+    contact_params = {"node": "contact", "scope_id": "link_0", "index": 0}
+    contact_req, _ = prepare_decision_input(contact_params, ctx)
+    meter = MeasuredAssemblyClient(Decisions())
+    with pytest.raises(GenerativeError, match="no interface with right_post was decided"):
+        asyncio.run(decide(meter, {**contact_params, "input": contact_req}, ctx))
+    assert meter.model_calls == 0
+    assert ctx.variables["_axis_failure"][1]["source"] == "interface"
 
 
 # ─── FIX-23: critic finding-first schema & finish-free check_construction ─────
@@ -1649,7 +1678,7 @@ def test_critic_schema_orders_finding_before_passed_narrows_ids_and_widens_limit
             if system.startswith("A1 interface:"):
                 normal = "+z" if payload["design"]["id"] == "handle" else "-z"
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                    {"node": other["id"], "kind": "fastening", "normal": normal, "area_m2": 0.0005}
+                    {"node": other["id"], "kind": "fastening", "normal": normal, "area_fraction": 0.5}
                     for other in payload["neighbours"]
                 ]})}}]}
             if system.startswith("A1 connections:"):
@@ -2232,8 +2261,6 @@ def test_chair_backrest_composite_role_and_incomplete_construction_repair_flow(t
                 return {"choices": [{"message": {"content": json.dumps({"detail": []})}}]}
             if system.startswith("A1 interface:"):
                 design = payload["design"]
-                size = design["size_m"]
-                area = min(0.01, round(size[0] * size[1], 6))
                 interfaces = []
                 for other in payload["neighbours"]:
                     if design["id"] == "seat":
@@ -2242,7 +2269,9 @@ def test_chair_backrest_composite_role_and_incomplete_construction_repair_flow(t
                         normal = "+z"
                     else:
                         normal = "-z"
-                    interfaces.append({"node": other["id"], "kind": "free_contact", "normal": normal, "area_m2": area})
+                    interfaces.append({
+                        "node": other["id"], "kind": "free_contact", "normal": normal, "area_fraction": 0.5,
+                    })
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": interfaces})}}]}
             if system.startswith("A1 contact:"):
                 if payload["b"]["design"] == "leg":
@@ -2294,73 +2323,139 @@ def test_chair_backrest_composite_role_and_incomplete_construction_repair_flow(t
     assert "functional completeness" in _DECISIONS["check_construction"].question
 
 
-def test_interface_input_precomputes_safe_face_areas_and_formats_tiny_faces_precisely():
-    """A1 interface receives face_areas_m2 rounded down so copying it verbatim always validates."""
-    from shapeforge.assembly_planning import _DECISIONS, _face_areas_m2, _id, _input, _validate
+def test_interface_uses_bounded_area_fraction_schema_and_derives_exact_tiny_area_m2():
+    """A1 interface collects area_fraction in (0, 1] and derives area_m2 without scientific notation."""
+    from pydantic import ValidationError
+
+    from shapeforge.assembly_measurements import MeasuredAssemblyClient
+    from shapeforge.assembly_planning import (
+        _DECISIONS,
+        _decision_schema,
+        _derive_interface_areas,
+        _id,
+        _input,
+        _Interface,
+        _repair,
+        _validate,
+        decide,
+    )
     from shapeforge.types import ExecutionContext
 
-    # Non-terminating product: reported face area must be <= exact product.
-    areas = _face_areas_m2([0.123456, 0.234567, 0.08])
-    assert areas["+z"] == areas["-z"] <= 0.123456 * 0.234567
-    assert areas["+y"] == areas["-y"] <= 0.123456 * 0.08
-    assert areas["+x"] == areas["-x"] <= 0.234567 * 0.08
-
-    context = ExecutionContext(session_id="facearea", user_prompt="chair", branch=PipelineBranch.ASSEMBLY)
-    context.artifacts[_id("facearea", "intent")] = {"object": "chair", "requirements": []}
-    context.artifacts[_id("facearea", "inventory")] = {
+    context = ExecutionContext(session_id="pencilcore", user_prompt="pencil", branch=PipelineBranch.ASSEMBLY)
+    context.artifacts[_id("pencilcore", "intent")] = {"object": "pencil", "requirements": []}
+    context.artifacts[_id("pencilcore", "inventory")] = {
         "designs": [
-            {"id": "seat", "role": "horizontal seat", "count": 1, "group": ""},
-            {"id": "backrest", "role": "upright backrest", "count": 1, "group": ""},
-            {"id": "leg", "role": "vertical leg", "count": 4, "group": ""},
+            {"id": "part_1", "role": "main vertical structure", "count": 1, "group": ""},
+            {"id": "part_2", "role": "single eraser attached to terminal edge", "count": 1, "group": ""},
+            {"id": "part_3", "role": "internal longitudinal writing core", "count": 1, "group": ""},
         ],
-        "instances": [],
+        "instances": [
+            {"id": "part_1", "part": "part_1"},
+            {"id": "part_2", "part": "part_2"},
+            {"id": "part_3", "part": "part_3"},
+        ],
         "groups": [{"id": "", "parent": "", "role": ""}],
     }
-    context.artifacts[_id("facearea", "dimensions", "seat")] = {"size_m": [0.45, 0.312, 0.08]}
+    context.artifacts[_id("pencilcore", "dimensions", "part_3")] = {"size_m": [0.007, 0.001, 0.18]}
+    context.metadata["assembly_planning"] = {"attempts": 0, "retries": 0, "validation_errors": []}
+    step_id = _id("pencilcore", "interface", "part_3")
+    context.metadata["decision_traces"] = {step_id: {"attempts": 0, "retries": 0, "validation_errors": []}}
 
-    request = _input({"node": "interface", "scope_id": "seat"}, context)
-    assert request["face_areas_m2"] == {
-        "+x": 0.02496,
-        "-x": 0.02496,
-        "+y": 0.036,
-        "-y": 0.036,
-        "+z": 0.1404,
-        "-z": 0.1404,
+    request = _input({"node": "interface", "scope_id": "part_3"}, context)
+    assert "face_areas_m2" not in request
+    assert "area_fraction" in _DECISIONS["interface"].question
+    assert "face_areas_m2" not in _DECISIONS["interface"].question
+
+    # Narrowed JSON schema bounds node to known neighbours and area_fraction to (0, 1].
+    schema = _decision_schema("interface", request)
+    iface_branch = schema["anyOf"][0]
+    ifaces_prop = iface_branch["properties"]["interfaces"]
+    assert ifaces_prop["maxItems"] == 2
+    item_props = ifaces_prop["items"]["properties"]
+    assert item_props["node"] == {"type": "string", "enum": ["part_1", "part_2"]}
+    assert item_props["area_fraction"] == {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0}
+    assert "area_m2" not in item_props
+
+    # Empty-neighbour schema clamps maxItems to 0.
+    empty_schema = _decision_schema(
+        "interface", {"design": {"id": "solo", "size_m": [0.1, 0.1, 0.1]}, "neighbours": []},
+    )
+    assert empty_schema["anyOf"][0]["properties"]["interfaces"]["maxItems"] == 0
+
+    # Strict Pydantic validation accepts integer 1 and plain decimals, rejects <= 0, > 1, bool, and old area_m2.
+    assert _Interface.model_validate(
+        {"node": "part_1", "kind": "fastening", "normal": "+z", "area_fraction": 1}
+    ).area_fraction == 1.0
+    for bad in (
+        {"node": "part_1", "kind": "fastening", "normal": "+z", "area_fraction": 0},
+        {"node": "part_1", "kind": "fastening", "normal": "+z", "area_fraction": -0.2},
+        {"node": "part_1", "kind": "fastening", "normal": "+z", "area_fraction": 1.05},
+        {"node": "part_1", "kind": "fastening", "normal": "+z", "area_fraction": True},
+        {"node": "part_1", "kind": "fastening", "normal": "+z", "area_m2": 0.0001},
+    ):
+        with pytest.raises(ValidationError):
+            _Interface.model_validate(bad)
+
+    # Full decide() on tiny pencil-core faces (7e-06 m² and 0.00018 m²) derives bounded area_m2 deterministically.
+    class TinyCoreModel(LLMClient):
+        supports_json_schema = True
+
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            assert response_format is not None
+            assert response_format["json_schema"]["schema"] == schema
+            return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                {"node": "part_1", "kind": "fastening", "normal": "+z", "freedom": [], "area_fraction": 0.5},
+                {"node": "part_2", "kind": "bearing", "normal": "-x", "freedom": [], "area_fraction": 0.5},
+            ]})}}]}
+
+    result = asyncio.run(decide(
+        MeasuredAssemblyClient(TinyCoreModel()),
+        {"node": "interface", "scope_id": "part_3", "input": request},
+        context,
+    ))
+    by_node = {item["node"]: item for item in result["interfaces"]}
+    assert by_node["part_1"]["area_fraction"] == 0.5
+    assert by_node["part_1"]["area_m2"] == pytest.approx(3.5e-06)
+    assert 0.0 < by_node["part_1"]["area_m2"] <= 0.007 * 0.001
+    assert by_node["part_2"]["area_fraction"] == 0.5
+    assert by_node["part_2"]["area_m2"] == pytest.approx(9e-05)
+    assert 0.0 < by_node["part_2"]["area_m2"] <= 0.001 * 0.18
+
+    # Full-face fraction 1.0 never exceeds exact IEEE 754 face product even when product has float noise (0.001 * 0.18).
+    full_face = _derive_interface_areas(
+        {"interfaces": [{"node": "part_2", "kind": "bearing", "normal": "-x", "area_fraction": 1.0}]},
+        [0.007, 0.001, 0.18],
+    )
+    assert 0.0 < full_face["interfaces"][0]["area_m2"] <= 0.001 * 0.18
+
+    # Derived area_m2 is stripped when projecting back into shape_class or interface repair packets.
+    context.artifacts[step_id] = result
+    shape_req = _input({"node": "shape_class", "scope_id": "part_3"}, context)
+    assert all("area_m2" not in item and "area_fraction" in item for item in shape_req["contacts"])
+
+    context.variables["_assembly_cache"] = {
+        "round": 1,
+        "decisions": {step_id: result},
+        "conflict": {
+            "source": "interface",
+            "scope_id": "part_3",
+            "instances": ["part_3", "part_1"],
+            "diagnostic": "part_3: no interface with part_1 was decided",
+            "expected": {"neighbour": "part_1"},
+        },
     }
-    # Copying face_areas_m2[normal] verbatim passes _validate without float overflow.
-    _validate("interface", {
-        "interfaces": [
-            {
-                "node": "leg", "kind": "fastening", "normal": "-z", "freedom": [],
-                "area_m2": request["face_areas_m2"]["-z"],
-            },
-            {
-                "node": "backrest", "kind": "fastening", "normal": "+y", "freedom": [],
-                "area_m2": request["face_areas_m2"]["+y"],
-            },
-        ],
-    }, request)
+    repair_pkt = _repair({"node": "interface", "scope_id": "part_3"}, request, context)
+    assert repair_pkt is not None
+    assert all("area_m2" not in item and "area_fraction" in item for item in repair_pkt["previous"]["interfaces"])
 
-    # Tiny face (2.88e-6 m²) reports non-zero limit rather than rounding to 0.0000 m².
-    tiny_request = {
-        "design": {"id": "pin", "size_m": [0.0024, 0.0012, 0.063]},
-        "neighbours": [{"id": "body", "role": "body"}],
-    }
-    with pytest.raises(ValueError, match=r"2\.88e-06 m² face"):
-        _validate("interface", {
-            "interfaces": [{"node": "body", "kind": "fastening", "normal": "+z", "freedom": [], "area_m2": 0.001}],
-        }, tiny_request)
-
-    # Interface repair for a missing neighbour enforces that neighbour locally before replanning.
-    repair_req = {**request, "repair": {"expected": {"neighbour": "backrest"}}}
-    with pytest.raises(ValueError, match="backrest"):
+    # Interface repair for a missing neighbour still enforces that neighbour locally before replanning.
+    repair_req = {**request, "repair": {"expected": {"neighbour": "part_2"}}}
+    with pytest.raises(ValueError, match="part_2"):
         _validate("interface", {
             "interfaces": [
-                {"node": "leg", "kind": "fastening", "normal": "-z", "freedom": [], "area_m2": 0.05},
+                {"node": "part_1", "kind": "fastening", "normal": "+z", "freedom": [], "area_fraction": 0.5},
             ],
         }, repair_req)
-
-    assert "face_areas_m2[normal]" in _DECISIONS["interface"].question
 
 
 def test_validation_retry_shifts_seed_and_avoids_full_rejected_parroting(tmp_path):
@@ -2389,15 +2484,14 @@ def test_validation_retry_shifts_seed_and_avoids_full_rejected_parroting(tmp_pat
                 ]})}}]}
             if system.startswith("A1 interface:") and payload["design"]["id"] == "plate":
                 interface_attempts.append((seed_offset, payload))
-                assert "face_areas_m2" in payload
+                assert "face_areas_m2" not in payload
                 if len(interface_attempts) == 1:
-                    # Exceed the -z face area to trigger custom _validate retry.
+                    # Name a non-neighbour design to trigger custom _validate retry.
                     return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                        {"node": "frame_post", "kind": "free_contact", "normal": "-z", "area_m2": 9.9},
+                        {"node": "ghost_part", "kind": "free_contact", "normal": "-z", "area_fraction": 0.5},
                     ]})}}]}
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": [
-                    {"node": "frame_post", "kind": "free_contact", "normal": "-z",
-                     "area_m2": payload["face_areas_m2"]["-z"]},
+                    {"node": "frame_post", "kind": "free_contact", "normal": "-z", "area_fraction": 0.5},
                 ]})}}]}
             return await super().chat_with_functions(
                 messages, functions, function_call, response_format=response_format,
@@ -2418,7 +2512,7 @@ def test_validation_retry_shifts_seed_and_avoids_full_rejected_parroting(tmp_pat
     # Interface custom _validate retry shifted seed (0 -> 1) and omitted the full verbatim rejected payload.
     assert [offset for offset, _ in interface_attempts] == [0, 1]
     iface_repair = interface_attempts[1][1]["repair"]
-    assert "9.9 m²" in iface_repair["violation"]
+    assert "ghost_part" in iface_repair["violation"]
     assert "rejected" not in iface_repair
 
 
@@ -2529,9 +2623,9 @@ def test_per_node_thinking_disables_on_fast_nodes_and_escalates_on_retry(tmp_pat
         first_by_node.setdefault(node, flag)
 
     for slow_node in ("intent", "check_intent", "construction", "check_construction",
-                      "children", "check_children", "connections", "proportions", "interface"):
+                      "children", "check_children", "connections", "envelope"):
         assert first_by_node[slow_node] is True, f"{slow_node} should keep thinking=True"
-    for fast_node in ("envelope", "shape_class", "shape_method", "contact", "relations"):
+    for fast_node in ("proportions", "interface", "shape_class", "shape_method", "contact", "relations"):
         assert first_by_node[fast_node] is False, f"{fast_node} should start with thinking=False"
 
     contact_flags = [flag for node, flag in observed if node == "contact"]
@@ -2629,7 +2723,7 @@ def test_grouped_copy_links_reduce_calls_distribute_uvs_and_preserve_named_copie
                         normal = "-y" if nid == "seat" else "+y"
                     else:
                         normal = "-y"
-                    interfaces.append({"node": nid, "kind": "fastening", "normal": normal, "area_m2": 0.001})
+                    interfaces.append({"node": nid, "kind": "fastening", "normal": normal, "area_fraction": 0.5})
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": interfaces})}}]}
             if system.startswith("A1 contact:"):
                 contact_calls.append((payload, response_format))
@@ -2725,8 +2819,8 @@ def test_lateral_supported_by_rejected_narrow_relations_repair_and_no_mechanical
     with pytest.raises(ValueError, match="keep unaffected neighbour 'leg' on normal\\(s\\) -z unchanged"):
         _validate("interface", {
             "interfaces": [
-                {"node": "leg", "kind": "fastening", "normal": "+z", "area_m2": 0.01},
-                {"node": "backrest", "kind": "fastening", "normal": "+z", "area_m2": 0.01},
+                {"node": "leg", "kind": "fastening", "normal": "+z", "area_fraction": 0.5},
+                {"node": "backrest", "kind": "fastening", "normal": "+z", "area_fraction": 0.5},
             ],
         }, iface_req)
 
@@ -2786,7 +2880,7 @@ def test_lateral_supported_by_rejected_narrow_relations_repair_and_no_mechanical
                         normal = "+z"
                     else:
                         normal = "-z" if in_repair else "+z"
-                    interfaces.append({"node": nid, "kind": "fastening", "normal": normal, "area_m2": 0.001})
+                    interfaces.append({"node": nid, "kind": "fastening", "normal": normal, "area_fraction": 0.5})
                 return {"choices": [{"message": {"content": json.dumps({"interfaces": interfaces})}}]}
             if system.startswith("A1 contact:"):
                 contact_targets.append((payload["b"]["design"], "repair" in payload))
@@ -2876,7 +2970,7 @@ def test_fast_nodes_stay_non_thinking_on_repair_round_first_attempt_and_escalate
                 else:
                     normal = "+z" if in_repair else "-z"
                 return {"choices": [{"message": {"content": json.dumps({
-                    "interfaces": [{"node": nbr, "kind": "fastening", "normal": normal, "area_m2": 0.0004}],
+                    "interfaces": [{"node": nbr, "kind": "fastening", "normal": normal, "area_fraction": 0.5}],
                 })}}]}
             if node == "contact":
                 if in_repair and not failed_r2_contact:
@@ -3064,3 +3158,892 @@ def test_fix32_compile_plan_reconciles_unstated_envelope_and_preserves_explicit_
     compiled_rot = compile_plan(rotated)["assembly_plan"]
     # At ±90° roll, handle's 0.20m X axis turns onto Y -> assembled bounds [0.24, 0.20, 0.16], not [0.24, 0.06, 0.16].
     assert compiled_rot["size_m"] == pytest.approx([0.24, 0.20, 0.16])
+
+
+def test_replan_cache_preserves_accepted_repair_across_later_downstream_replan(tmp_path):
+    """Repaired upstream decision stays cached when a later round replans a downstream node.
+
+    Reproduces the round-3 cycle where round 1 failed check_construction, round 2
+    repaired construction and passed check_construction before failing check_children,
+    and round 3 must preserve round 2's repaired construction instead of missing cache
+    and reverting to round 1's broken output.
+    """
+    intent = {
+        "object": "yellow pencil with pink eraser",
+        "requirements": [
+            {"id": "r1", "target": "pencil", "source": "explicit", "color": "yellow"},
+            {"id": "r2", "target": "eraser", "source": "explicit", "color": "pink"},
+        ],
+    }
+    bad_construction = {"construction": "Yellow wooden shaft with a pink eraser on the back end."}
+    good_construction = {
+        "construction": (
+            "Yellow wooden shaft with an internal graphite lead core protruding at the tip "
+            "and a pink eraser attached at the back end."
+        ),
+    }
+    bad_children = {
+        "children": [
+            {"name": "shaft", "role": "yellow hexagonal wooden shaft with graphite core", "kind": "part", "count": 1},
+            {"name": "ferrule", "role": "metal attachment collar at back end", "kind": "part", "count": 1},
+        ],
+    }
+    good_children = {
+        "children": [
+            {"name": "shaft", "role": "yellow hexagonal wooden shaft with graphite core", "kind": "part", "count": 1},
+            {"name": "eraser", "role": "pink rubber eraser mounted at back end of shaft", "kind": "part", "count": 1},
+        ],
+    }
+
+    call_counts: dict[str, int] = {}
+
+    class PencilProvider(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            system = messages[0]["content"]
+            payload = json.loads(messages[1]["content"])
+            node = system.split(":", 1)[0].removeprefix("A1 ").strip()
+            call_counts[node] = call_counts.get(node, 0) + 1
+
+            if node == "construction":
+                # Without repair feedback, deterministically return the flawed round-1 construction.
+                reply = good_construction if "repair" in payload else bad_construction
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            if node == "check_construction":
+                has_core = "graphite" in payload.get("construction", "").lower()
+                verdict = (
+                    {"finding": "Includes shaft, graphite core, and eraser.", "passed": True, "violated": []}
+                    if has_core
+                    else {
+                        "finding": "Graphite core missing from construction.",
+                        "passed": False,
+                        "violated": ["construction", "r1"],
+                        "discrepancy": "Missing graphite lead core required for pencil function.",
+                    }
+                )
+                return {"choices": [{"message": {"content": json.dumps(verdict)}}]}
+            if node == "children":
+                reply = good_children if "repair" in payload else bad_children
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            if node == "check_children":
+                names = {item["name"] for item in payload.get("children", ())}
+                verdict = (
+                    {"finding": "Shaft and eraser are both modeled.", "passed": True, "violated": []}
+                    if "eraser" in names
+                    else {
+                        "finding": "Eraser part is missing from children.",
+                        "passed": False,
+                        "violated": ["construction", "r2"],
+                        "discrepancy": "Children omit the pink eraser part.",
+                    }
+                )
+                return {"choices": [{"message": {"content": json.dumps(verdict)}}]}
+            if node == "check_intent":
+                return {"choices": [{"message": {"content": json.dumps({
+                    "finding": "Intent matches prompt.", "passed": True, "violated": [],
+                })}}]}
+            if node == "binding":
+                target = payload["requirement"]["target"]
+                designs = ["eraser"] if target == "eraser" else ["shaft"]
+                return {"choices": [{"message": {"content": json.dumps({"designs": designs})}}]}
+            if node == "envelope":
+                return {"choices": [{"message": {"content": json.dumps({"size_m": [0.01, 0.01, 0.19]})}}]}
+            if node == "proportions":
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "shaft", "share": [1.0, 1.0, 0.88]},
+                    {"name": "eraser", "share": [1.0, 1.0, 0.12]},
+                ]})}}]}
+            if node == "interface":
+                normal = "+z" if payload["design"]["id"] == "shaft" else "-z"
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                    {"node": other["id"], "kind": "fastening", "normal": normal, "area_fraction": 0.5}
+                    for other in payload["neighbours"]
+                ]})}}]}
+            if node == "connections":
+                return {"choices": [{"message": {"content": json.dumps({
+                    "root": "shaft",
+                    "links": [{"a": "shaft", "b": "eraser"}],
+                    "axis_relations": [],
+                })}}]}
+            if node == "contact":
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": "+z", "uv": [0.5, 0.5]},
+                    "b": {"normal": "-z", "uv": [0.5, 0.5]},
+                })}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    provider = PencilProvider(intent, bad_construction, bad_children)
+    orch = Orchestrator(llm_client=provider, session_store=SessionStore(tmp_path / "sessions"))
+    result = asyncio.run(orch.run(
+        "A yellow pencil with a pink eraser.",
+        branch=PipelineBranch.ASSEMBLY,
+        context={"assembly_stage": "compose", "stop_after": "plan"},
+    ))
+
+    assert "error" not in result.metadata, result.metadata.get("error")
+    repair = result.metadata["assembly_repair"]
+    assert repair["stop_reason"] == "fixed"
+    assert len(repair["rounds"]) == 3
+    # Round 1 (bad) + Round 2 (repaired) = 2 calls; Round 3 MUST reuse Round 2's repaired construction.
+    assert call_counts["construction"] == 2
+    assert call_counts["check_construction"] == 2
+    assert call_counts["children"] == 2
+    assert call_counts["check_children"] == 2
+
+    round3_nodes = {entry["key"]: entry for entry in repair["rounds"][2]["nodes"]}
+    assert round3_nodes["plan/root/construction"]["cached"] is True
+    assert round3_nodes["plan/root/construction"]["cache_source"] == 2
+    assert round3_nodes["plan/root/check_construction"]["cached"] is True
+    assert round3_nodes["plan/root/check_construction"]["cache_source"] == 2
+    assert round3_nodes["plan/root/children"]["cached"] is False
+    plan_data = result.artifacts[f"{result.session_id}_planner"]["assembly_plan"]
+    part_ids = {part["id"] for part in plan_data["parts"]}
+    assert part_ids == {"shaft", "eraser"}
+
+
+def test_replan_cache_invalidates_repaired_decision_when_upstream_changes(tmp_path):
+    """If an upstream artifact changes, a previously repaired downstream decision must re-run."""
+    from shapeforge.assembly_passes import digest_inputs
+    from shapeforge.assembly_planning import _id, decide, prepare_decision_input
+    from shapeforge.orchestrator import ExecutionContext
+
+    session = "upchg"
+    ctx_r2 = ExecutionContext(session_id=session, user_prompt="wooden stool", branch=PipelineBranch.ASSEMBLY)
+    intent_v1 = {"object": "wooden stool", "requirements": [{"id": "r1", "target": "stool", "source": "explicit"}]}
+    ctx_r2.artifacts[_id(session, "intent")] = intent_v1
+    ctx_r2.variables["_assembly_cache"] = {
+        "round": 1,
+        "conflict": {"source": "check_construction", "diagnostic": "missing legs"},
+        "decisions": {_id(session, "construction"): {"construction": "flat top"}},
+        "traces": {"decision_traces": {}},
+    }
+    req_r2, base_r2 = prepare_decision_input({"node": "construction", "scope_id": "root"}, ctx_r2)
+    assert "repair" in req_r2
+    assert "repair" not in base_r2
+
+    # Round 3: intent changed to intent_v2, construction is NOT directly targeted.
+    ctx_r3 = ExecutionContext(session_id=session, user_prompt="wooden stool", branch=PipelineBranch.ASSEMBLY)
+    intent_v2 = {
+        "object": "wooden stool with footrest",
+        "requirements": [{"id": "r1", "target": "stool", "source": "explicit", "shape": "round"}],
+    }
+    ctx_r3.artifacts[_id(session, "intent")] = intent_v2
+    ctx_r3.variables["_assembly_cache"] = {
+        "round": 2,
+        "conflict": {"source": "check_children", "diagnostic": "missing footrest"},
+        "decisions": {_id(session, "construction"): {"construction": "top with four legs"}},
+        "traces": {
+            "decision_traces": {
+                _id(session, "construction"): {
+                    "input_digest": digest_inputs(req_r2),
+                    "base_input_digest": digest_inputs(base_r2),
+                },
+            },
+        },
+    }
+    req_r3, base_r3 = prepare_decision_input({"node": "construction", "scope_id": "root"}, ctx_r3)
+    assert req_r3 is base_r3
+    ctx_r3.metadata["assembly_planning"] = {"attempts": 0, "retries": 0, "validation_errors": []}
+    ctx_r3.metadata["decision_traces"] = {
+        _id(session, "construction"): {
+            "attempts": 0,
+            "validation_errors": [],
+            "input_digest": digest_inputs(req_r3),
+            "base_input_digest": digest_inputs(base_r3),
+        },
+    }
+    recomputed = {"construction": "Round wooden seat supported by four legs and a ring footrest."}
+
+    class FakeClient:
+        model_calls = 0
+
+        async def chat_with_functions(self, *_args, **_kwargs):
+            self.model_calls += 1
+            return {"choices": [{"message": {"content": json.dumps(recomputed)}}]}
+
+    client = FakeClient()
+    out = asyncio.run(decide(client, {"node": "construction", "scope_id": "root", "input": req_r3}, ctx_r3))
+    assert out == recomputed
+    assert client.model_calls == 1
+    assert "reused_from_round" not in ctx_r3.metadata["decision_traces"][_id(session, "construction")]
+
+
+def test_prepare_decision_input_excludes_repair_overlays_from_base_request():
+    """Repair-only envelope overlays (design_extents_m, repair) must not alter base_request."""
+    from shapeforge.assembly_passes import digest_inputs
+    from shapeforge.assembly_planning import _id, prepare_decision_input
+    from shapeforge.orchestrator import ExecutionContext
+
+    session = "envov"
+    ctx = ExecutionContext(session_id=session, user_prompt="table", branch=PipelineBranch.ASSEMBLY)
+    ctx.artifacts[_id(session, "intent")] = {"object": "table", "requirements": []}
+    ctx.artifacts[_id(session, "construction")] = {"construction": "Rectangular tabletop on four legs."}
+    ctx.artifacts[_id(session, "inventory")] = {
+        "designs": [{"id": "top", "role": "tabletop", "count": 1, "group": ""}],
+        "instances": [{"id": "top", "part": "top"}],
+        "groups": [{"id": "", "parent": "", "role": ""}],
+    }
+    ctx.artifacts[_id(session, "dimensions", "top")] = {"size_m": [1.2, 0.7, 0.04]}
+    ctx.variables["_assembly_cache"] = {
+        "round": 1,
+        "conflict": {"source": "envelope", "diagnostic": "envelope too small for top"},
+        "decisions": {_id(session, "envelope"): {"size_m": [1.0, 0.6, 0.75]}},
+        "traces": {"decision_traces": {}},
+    }
+
+    req_repaired, base_repaired = prepare_decision_input({"node": "envelope", "scope_id": "root"}, ctx)
+    assert "repair" in req_repaired
+    assert req_repaired["design_extents_m"] == {"top": [1.2, 0.7, 0.04]}
+    assert "repair" not in base_repaired
+    assert "design_extents_m" not in base_repaired
+
+    # On a later round targeting another node, base_request digest stays identical.
+    ctx.variables["_assembly_cache"]["conflict"] = {"source": "relations", "diagnostic": "gap mismatch"}
+    req_later, base_later = prepare_decision_input({"node": "envelope", "scope_id": "root"}, ctx)
+    assert req_later is base_later
+    assert digest_inputs(base_later) == digest_inputs(base_repaired)
+
+
+def test_harmonize_revolved_size_runs_with_derived_dimensions_and_respects_end_cap_axis():
+    """Revolved parts derived from proportions must still circularize around their true axis."""
+    from shapeforge.assembly_planning import _harmonize_revolved_size, _id
+    from shapeforge.types import ExecutionContext
+
+    ctx = ExecutionContext(session_id="pencil", user_prompt="yellow pencil", branch=PipelineBranch.ASSEMBLY)
+    ctx.artifacts[_id("pencil", "intent")] = {"object": "pencil", "requirements": []}
+    ctx.artifacts[_id("pencil", "inventory")] = {
+        "designs": [
+            {"id": "shaft", "role": "cylindrical body", "count": 1, "group": ""},
+            {"id": "tip", "role": "conical tip", "count": 1, "group": ""},
+            {"id": "mug", "role": "round mug", "count": 1, "group": ""},
+        ],
+        "instances": [
+            {"id": "shaft", "part": "shaft"},
+            {"id": "tip", "part": "tip"},
+            {"id": "mug", "part": "mug"},
+        ],
+        "groups": [{"id": "", "parent": "", "role": ""}],
+    }
+    ctx.artifacts[_id("pencil", "envelope")] = {"size_m": [0.07, 0.01, 0.18]}
+    # Simulate real compile_plan state: dimensions artifact is already populated from proportions.
+    ctx.artifacts[_id("pencil", "dimensions", "shaft")] = {"size_m": [0.042, 0.006, 0.18]}
+    ctx.artifacts[_id("pencil", "interface", "shaft")] = {
+        "interfaces": [
+            {"node": "eraser", "kind": "fastening", "normal": "-z", "area_fraction": 0.5, "area_m2": 0.000126},
+            {"node": "tip", "kind": "bearing", "normal": "+z", "area_fraction": 1.0, "area_m2": 0.000252},
+        ],
+    }
+    # 7:1 flat shaft with +-z end contacts circularizes X/Y (clamped to min envelope 0.01m), keeping Z=0.18m.
+    assert _harmonize_revolved_size(ctx, "shaft", [0.042, 0.006, 0.18]) == [0.01, 0.01, 0.18]
+
+    # Narrow core within envelope cap takes exact geometric mean sqrt(0.007 * 0.001).
+    ctx.artifacts[_id("pencil", "dimensions", "tip")] = {"size_m": [0.007, 0.001, 0.18]}
+    ctx.artifacts[_id("pencil", "interface", "tip")] = {
+        "interfaces": [{"node": "shaft", "kind": "fastening", "normal": "-z", "area_fraction": 0.5, "area_m2": 3.5e-6}],
+    }
+    assert _harmonize_revolved_size(ctx, "tip", [0.007, 0.001, 0.18]) == [0.002646, 0.002646, 0.18]
+
+    # Near-circular mug with a side handle on +x keeps Z as revolution axis rather than collapsing onto X.
+    ctx.artifacts[_id("pencil", "envelope")] = {"size_m": [0.15, 0.12, 0.12]}
+    ctx.artifacts[_id("pencil", "dimensions", "mug")] = {"size_m": [0.08, 0.09, 0.11]}
+    ctx.artifacts[_id("pencil", "interface", "mug")] = {
+        "interfaces": [{"node": "handle", "kind": "fastening", "normal": "+x", "area_fraction": 0.2, "area_m2": 0.002}],
+    }
+    assert _harmonize_revolved_size(ctx, "mug", [0.08, 0.09, 0.11]) == [0.084853, 0.084853, 0.11]
+
+    # Horizontal elongated shaft with +-z contacts must NOT collapse into a flat 2.7mm disc.
+    ctx.artifacts[_id("pencil", "envelope")] = {"size_m": [0.018, 0.75, 0.006]}
+    ctx.artifacts[_id("pencil", "dimensions", "shaft")] = {"size_m": [0.0171, 0.45, 0.0027]}
+    ctx.artifacts[_id("pencil", "interface", "shaft")] = {
+        "interfaces": [
+            {"node": "tip", "kind": "free_contact", "normal": "+z", "area_fraction": 0.1, "area_m2": 0.0007},
+            {"node": "eraser", "kind": "bearing", "normal": "-z", "area_fraction": 0.5, "area_m2": 0.0038},
+        ],
+    }
+    assert _harmonize_revolved_size(ctx, "shaft", [0.0171, 0.45, 0.0027]) == [0.006, 0.45, 0.006]
+
+    # Ultra-thin rod where mid/max > min/mid must still keep its dominant long axis (Y=0.15m).
+    ctx.artifacts[_id("pencil", "dimensions", "tip")] = {"size_m": [0.00018, 0.15, 0.006]}
+    ctx.artifacts[_id("pencil", "interface", "tip")] = {
+        "interfaces": [{"node": "shaft", "kind": "fastening", "normal": "-z", "area_fraction": 0.5, "area_m2": 1e-6}],
+    }
+    assert _harmonize_revolved_size(ctx, "tip", [0.00018, 0.15, 0.006]) == [0.001039, 0.15, 0.001039]
+
+    # Genuine oval disc (mid/max >= 0.5) with +-z end contacts keeps Z as the revolution axis.
+    ctx.artifacts[_id("pencil", "envelope")] = {"size_m": [0.40, 0.40, 0.06]}
+    ctx.artifacts[_id("pencil", "dimensions", "mug")] = {"size_m": [0.40, 0.25, 0.04]}
+    ctx.artifacts[_id("pencil", "interface", "mug")] = {
+        "interfaces": [{"node": "leg", "kind": "bearing", "normal": "-z", "area_fraction": 0.2, "area_m2": 0.02}],
+    }
+    assert _harmonize_revolved_size(ctx, "mug", [0.40, 0.25, 0.04]) == [0.316228, 0.316228, 0.04]
+
+    # Explicit user-stated 3D dimensions on the part must NOT be altered.
+    ctx.artifacts[_id("pencil", "intent")] = {
+        "object": "pencil",
+        "requirements": [{"id": "r1", "target": "shaft", "dimensions": [0.042, 0.006, 0.18]}],
+    }
+    assert _harmonize_revolved_size(ctx, "shaft", [0.042, 0.006, 0.18]) == [0.042, 0.006, 0.18]
+
+
+def test_children_schema_requires_name_and_rejects_omitted_name():
+    """A1 children must require descriptive snake_case names rather than falling back to anonymous part_1."""
+    from pydantic import ValidationError
+
+    from shapeforge.assembly_planning import _Children, _decision_schema
+
+    schema = _decision_schema("children", {"construction": "A yellow wooden pencil with a pink eraser."})
+    child_def = schema["$defs"]["_Child"]
+    assert "name" in child_def["required"]
+
+    with pytest.raises(ValidationError):
+        _Children.model_validate({
+            "children": [{"role": "main vertical structure", "kind": "part", "count": 1, "copies": []}],
+        })
+
+
+def test_interface_receives_only_connected_neighbours_from_connections(tmp_path):
+    """A1 interface depends on connections and sees only physically linked designs, never distant parts."""
+    seen_neighbours: dict[str, list[str]] = {}
+
+    class ChainModel(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 interface:"):
+                req = json.loads(messages[1]["content"])
+                design_id = req["design"]["id"]
+                seen_neighbours[design_id] = [item["id"] for item in req["neighbours"]]
+                interfaces = []
+                for nbr in req["neighbours"]:
+                    normal = "+z" if (design_id == "body" and nbr["id"] == "tip") or design_id == "eraser" else "-z"
+                    interfaces.append({
+                        "node": nbr["id"], "kind": "fastening", "normal": normal, "area_fraction": 1.0,
+                    })
+                return {"choices": [{"message": {"content": json.dumps({"interfaces": interfaces})}}]}
+            if messages[0]["content"].startswith("A1 contact:"):
+                req = json.loads(messages[1]["content"])
+                a_norm = req["a"]["allowed_normals"][0]
+                b_norm = req["b"]["allowed_normals"][0]
+                return {"choices": [{"message": {"content": json.dumps({
+                    "a": {"normal": a_norm, "uv": [0.5, 0.5]},
+                    "b": {"normal": b_norm, "uv": [0.5, 0.5]},
+                })}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    intent = {"object": "pencil", "requirements": []}
+    construction = {"construction": "Vertical cylindrical body with tip on top and eraser at bottom."}
+    children = {
+        "children": [
+            {"name": "body", "role": "cylindrical body", "kind": "part", "count": 1},
+            {"name": "tip", "role": "writing tip", "kind": "part", "count": 1},
+            {"name": "eraser", "role": "end eraser", "kind": "part", "count": 1},
+        ],
+    }
+    size = {"size_m": [0.01, 0.01, 0.18]}
+    links = {
+        "root": "body",
+        "links": [{"a": "body", "b": "tip"}, {"a": "body", "b": "eraser"}],
+        "axis_relations": [],
+    }
+    result = _run(tmp_path, ChainModel(intent, construction, children, size, links))
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert seen_neighbours == {
+        "body": ["eraser", "tip"],
+        "tip": ["body"],
+        "eraser": ["body"],
+    }
+    steps = {step["id"]: step for step in result.metadata["steps"]}
+    conn_step = f"{result.session_id}_a1_connections_root"
+    for part in ("body", "tip", "eraser"):
+        assert conn_step in steps[f"{result.session_id}_a1_interface_{part}"]["depends_on"]
+
+
+def test_envelope_repair_keeps_derived_dimensions_and_drops_stale_proportions_overlay():
+    """On envelope repair, changed envelope runs proportions cleanly and dimensions keeps derived shares."""
+    from shapeforge.assembly_planning import _id, prepare_decision_input
+    from shapeforge.types import ExecutionContext
+
+    session = "envrep"
+    ctx = ExecutionContext(session_id=session, user_prompt="pencil", branch=PipelineBranch.ASSEMBLY)
+    ctx.artifacts[_id(session, "intent")] = {"object": "pencil", "requirements": []}
+    ctx.artifacts[_id(session, "construction")] = {"construction": "Body with tip on top."}
+    ctx.artifacts[_id(session, "children")] = {
+        "children": [
+            {"name": "body", "role": "main shaft", "kind": "part", "count": 1},
+            {"name": "tip", "role": "conical tip", "kind": "part", "count": 1},
+        ],
+    }
+    ctx.artifacts[_id(session, "inventory")] = {
+        "designs": [
+            {"id": "body", "role": "main shaft", "count": 1, "group": ""},
+            {"id": "tip", "role": "conical tip", "count": 1, "group": ""},
+        ],
+        "instances": [{"id": "body", "part": "body"}, {"id": "tip", "part": "tip"}],
+        "groups": [{"id": "", "parent": "", "role": ""}],
+    }
+    ctx.variables["_assembly_cache"] = {
+        "round": 1,
+        "plan": {
+            "instances": [{"id": "body", "part": "body"}, {"id": "tip", "part": "tip"}],
+        },
+        "conflict": {
+            "source": "envelope",
+            "instances": ["body"],
+            "diagnostic": "draft layout on z spans 0.12 m, beyond the planned 0.06 m",
+            "expected": {"size_m": [0.01, 0.01, 0.06]},
+            "measured": {"size_m": [0.01, 0.01, 0.12]},
+        },
+        "decisions": {
+            _id(session, "envelope"): {"size_m": [0.01, 0.01, 0.06]},
+            _id(session, "proportions"): {"proportions": [
+                {"name": "body", "share": [1.0, 1.0, 0.9]},
+                {"name": "tip", "share": [1.0, 1.0, 0.8]},
+            ]},
+            _id(session, "dimensions", "body"): {"size_m": [0.01, 0.01, 0.054]},
+        },
+        "traces": {"decision_traces": {}},
+    }
+
+    # Case 1: envelope grew -> proportions must NOT get stale expected=0.06 overlay.
+    ctx.artifacts[_id(session, "envelope")] = {"size_m": [0.01, 0.01, 0.18]}
+    prop_req, _ = prepare_decision_input({"node": "proportions", "scope_id": "root"}, ctx)
+    assert "repair" not in prop_req
+
+    # Once proportions writes shares, dimensions:body must NOT get repair (would overwrite derived size).
+    ctx.artifacts[_id(session, "proportions")] = {"proportions": [
+        {"name": "body", "share": [1.0, 1.0, 0.85]},
+        {"name": "tip", "share": [0.5, 0.5, 0.15]},
+    ]}
+    dim_req, _ = prepare_decision_input({"node": "dimensions", "scope_id": "body"}, ctx)
+    assert "repair" not in dim_req
+
+    # Case 2: envelope stayed unchanged -> proportions MUST get repair so it shrinks shares.
+    ctx.artifacts[_id(session, "envelope")] = {"size_m": [0.01, 0.01, 0.06]}
+    prop_same_req, _ = prepare_decision_input({"node": "proportions", "scope_id": "root"}, ctx)
+    assert "repair" in prop_same_req
+
+
+def test_proportions_escalates_thinking_on_retry_after_invalid_share(tmp_path):
+    """A1 proportions runs fast (thinking=False) on attempt 0 and escalates to thinking=True on retry."""
+    from shapeforge.llm_clients import _THINKING
+
+    prop_thinking: list[bool | None] = []
+
+    class BadFirstShare(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 proportions:"):
+                req = json.loads(messages[1]["content"])
+                if req["group"]["id"] == "root":
+                    prop_thinking.append(_THINKING.get())
+                    if len(prop_thinking) == 1:
+                        return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                            {"name": child["name"], "share": [0.5, 0.5, -0.2]} for child in req["children"]
+                        ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    result = _run(
+        tmp_path,
+        BadFirstShare(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS),
+    )
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert prop_thinking == [False, True]
+
+
+def test_relations_rejects_inside_on_outer_face_contact_joint():
+    """Outer-face contact joints place pieces flush outside each other, so inside(a, b) is immediately rejected."""
+    from shapeforge.assembly_planning import _validate
+
+    contact_req = {
+        "construction": "Barrel with lead core attached.",
+        "joint": [
+            {"instance": "main_barrel", "role": "barrel", "side": "parent", "size_m": [0.008, 0.008, 0.15]},
+            {"instance": "lead_core", "role": "core", "side": "child", "size_m": [0.002, 0.002, 0.15]},
+        ],
+        "contact": {
+            "a": {"instance": "main_barrel", "normal": "+y", "uv": [0.5, 0.5]},
+            "b": {"instance": "lead_core", "normal": "-z", "uv": [0.5, 0.5]},
+        },
+    }
+    with pytest.raises(ValueError, match="outer-face contact joint"):
+        _validate("relations", {"relations": [{"kind": "inside", "a": "lead_core", "b": "main_barrel"}]}, contact_req)
+    # Without a face-contact dict (isolated/unit usage), schema validation still permits inside.
+    no_contact_req = {k: v for k, v in contact_req.items() if k != "contact"}
+    _validate("relations", {"relations": [{"kind": "inside", "a": "lead_core", "b": "main_barrel"}]}, no_contact_req)
+
+
+def test_interface_schema_locks_preserve_normals_per_neighbour():
+    """When repair carries preserve_normals, _interface_schema locks those neighbours' normals via anyOf."""
+    from shapeforge.assembly_planning import _interface_schema
+
+    req = {
+        "design": {"id": "main_barrel", "size_m": [0.008, 0.008, 0.15]},
+        "neighbours": [
+            {"id": "conical_tip", "role": "tip"},
+            {"id": "lead_core", "role": "core"},
+            {"id": "rear_end_cap", "role": "cap"},
+        ],
+        "repair": {"preserve_normals": {"conical_tip": ["-z"], "lead_core": ["+y"]}},
+    }
+    schema = _interface_schema(req)
+    items = schema["properties"]["interfaces"]["items"]
+    assert "anyOf" in items
+    branches = items["anyOf"]
+    assert len(branches) == 3
+    by_node = {
+        (b["properties"]["node"].get("const") or tuple(b["properties"]["node"].get("enum", ()))):
+            b["properties"]["normal"]
+        for b in branches
+    }
+    assert by_node["conical_tip"] == {"const": "-z"}
+    assert by_node["lead_core"] == {"const": "+y"}
+    assert by_node[("rear_end_cap",)] == {"type": "string", "enum": ["+x", "-x", "+y", "-y", "+z", "-z"]}
+
+    # All-preserved case emits no empty mutable enum.
+    all_preserved = _interface_schema({
+        **req,
+        "neighbours": [{"id": "conical_tip", "role": "tip"}],
+        "repair": {"preserve_normals": {"conical_tip": ["-z"]}},
+    })
+    single = all_preserved["properties"]["interfaces"]["items"]
+    assert single["properties"]["node"] == {"const": "conical_tip"}
+    assert single["properties"]["normal"] == {"const": "-z"}
+
+
+def test_composition_same_face_collision_reopens_shared_parent_interface_and_keeps_coanchored_dims():
+    """Co-anchored children on one parent face reopen parent+child interfaces without scrambling derived dims."""
+    from shapeforge.assembly_planning import _id, prepare_decision_input
+    from shapeforge.types import ExecutionContext, PipelineBranch
+
+    session = "compface"
+    ctx = ExecutionContext(session_id=session, user_prompt="pencil", branch=PipelineBranch.ASSEMBLY)
+    ctx.artifacts[_id(session, "intent")] = {"object": "pencil", "requirements": []}
+    ctx.artifacts[_id(session, "children")] = {"children": [
+        {"name": "barrel", "role": "barrel", "kind": "part", "count": 1, "copies": []},
+        {"name": "tip", "role": "tip", "kind": "part", "count": 1, "copies": []},
+        {"name": "cap", "role": "cap", "kind": "part", "count": 1, "copies": []},
+        {"name": "clip", "role": "clip", "kind": "part", "count": 1, "copies": []},
+    ]}
+    ctx.artifacts[_id(session, "inventory")] = {
+        "designs": [
+            {"id": "barrel", "role": "barrel", "count": 1, "group": ""},
+            {"id": "tip", "role": "tip", "count": 1, "group": ""},
+            {"id": "cap", "role": "cap", "count": 1, "group": ""},
+            {"id": "clip", "role": "clip", "count": 1, "group": ""},
+        ],
+        "instances": [
+            {"id": "barrel", "part": "barrel"},
+            {"id": "tip", "part": "tip"},
+            {"id": "cap", "part": "cap"},
+            {"id": "clip", "part": "clip"},
+        ],
+        "groups": [{"id": "", "role": "pencil"}],
+    }
+    ctx.artifacts[_id(session, "connections")] = {
+        "root": "barrel",
+        "links": [
+            {"a": "barrel", "b": "tip"},
+            {"a": "barrel", "b": "cap"},
+            {"a": "barrel", "b": "clip"},
+        ],
+        "axis_relations": [],
+    }
+    ctx.artifacts[_id(session, "envelope")] = {"size_m": [0.008, 0.008, 0.19]}
+    ctx.artifacts[_id(session, "proportions")] = {"proportions": [
+        {"name": "barrel", "share": [1.0, 1.0, 0.72]},
+        {"name": "tip", "share": [1.0, 1.0, 0.14]},
+        {"name": "cap", "share": [1.0, 1.0, 0.14]},
+        {"name": "clip", "share": [0.25, 0.25, 0.25]},
+    ]}
+    for part, size in (
+        ("barrel", [0.008, 0.008, 0.1368]),
+        ("tip", [0.008, 0.008, 0.0266]),
+        ("cap", [0.008, 0.008, 0.0266]),
+        ("clip", [0.002, 0.002, 0.0475]),
+    ):
+        ctx.artifacts[_id(session, "dimensions", part)] = {"size_m": size}
+
+    ctx.variables["_assembly_cache"] = {
+        "conflict": {
+            "source": "composition",
+            "instances": ["tip", "cap"],
+            "diagnostic": "instances 'tip' and 'cap' interpenetrate",
+        },
+        "plan": {
+            "instances": ctx.artifacts[_id(session, "inventory")]["instances"],
+            "joints": [
+                {"parent": {"instance": "barrel", "anchor": "a0"}, "child": {"instance": "tip", "anchor": "a0"}},
+                {"parent": {"instance": "barrel", "anchor": "a0"}, "child": {"instance": "cap", "anchor": "a0"}},
+                {"parent": {"instance": "barrel", "anchor": "a1"}, "child": {"instance": "clip", "anchor": "a0"}},
+            ],
+        },
+        "decisions": {
+            _id(session, "interface", "barrel"): {"interfaces": [
+                {"node": "tip", "kind": "fastening", "normal": "-z", "area_fraction": 0.9},
+                {"node": "cap", "kind": "fastening", "normal": "-z", "area_fraction": 0.9},
+                {"node": "clip", "kind": "fastening", "normal": "+y", "area_fraction": 0.5},
+            ]},
+            _id(session, "interface", "tip"): {"interfaces": [
+                {"node": "barrel", "kind": "fastening", "normal": "-z", "area_fraction": 0.9},
+            ]},
+            _id(session, "interface", "cap"): {"interfaces": [
+                {"node": "barrel", "kind": "fastening", "normal": "-z", "area_fraction": 0.9},
+            ]},
+            _id(session, "dimensions", "tip"): {"size_m": [0.008, 0.008, 0.0266]},
+            _id(session, "dimensions", "cap"): {"size_m": [0.008, 0.008, 0.0266]},
+        },
+    }
+
+    barrel_req, _ = prepare_decision_input({"node": "interface", "scope_id": "barrel"}, ctx)
+    assert "repair" in barrel_req
+    assert barrel_req["repair"]["preserve_normals"] == {"clip": ["+y"]}
+    assert "different outward faces" in barrel_req["repair"]["expected"]
+
+    tip_iface_req, _ = prepare_decision_input({"node": "interface", "scope_id": "tip"}, ctx)
+    cap_iface_req, _ = prepare_decision_input({"node": "interface", "scope_id": "cap"}, ctx)
+    assert "repair" in tip_iface_req and "repair" in cap_iface_req
+
+    # Co-anchored derived children keep their proportional dimensions intact instead of scrambling via dimensions LLM.
+    tip_dim_req, _ = prepare_decision_input({"node": "dimensions", "scope_id": "tip"}, ctx)
+    cap_dim_req, _ = prepare_decision_input({"node": "dimensions", "scope_id": "cap"}, ctx)
+    assert "repair" not in tip_dim_req and "repair" not in cap_dim_req
+
+
+def test_interface_escalates_thinking_on_retry_after_invalid_neighbour(tmp_path):
+    """A1 interface starts fast (thinking=False) on attempt 0 and escalates to thinking=True on validation retry."""
+    from shapeforge.llm_clients import _THINKING
+
+    iface_thinking: list[bool | None] = []
+
+    class BadFirstInterface(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            if messages[0]["content"].startswith("A1 interface:"):
+                req = json.loads(messages[1]["content"])
+                if req["design"]["id"] == "plate":
+                    iface_thinking.append(_THINKING.get())
+                    if len(iface_thinking) == 1:
+                        return {"choices": [{"message": {"content": json.dumps({"interfaces": [
+                            {"node": "ghost_part", "kind": "fastening", "normal": "-z", "area_fraction": 0.5},
+                        ]})}}]}
+            return await super().chat_with_functions(
+                messages, functions, function_call, response_format=response_format,
+            )
+
+    result = _run(
+        tmp_path,
+        BadFirstInterface(_REPLY_INTENT, _DESCRIPTION, _ROOT, _GROUP, _SIZE, _LINKS),
+    )
+    assert "error" not in result.metadata, result.metadata.get("error")
+    assert iface_thinking == [False, True]
+
+
+def test_interface_schema_and_validate_require_every_linked_neighbour():
+    """_interface_schema sets minItems=len(neighbours) and _validate rejects omitted linked neighbours."""
+    from shapeforge.assembly_planning import _interface_schema, _validate
+
+    req = {
+        "design": {"id": "rear_end_cap", "count": 1, "size_m": [0.035, 0.025, 0.018]},
+        "neighbours": [
+            {"id": "eraser", "role": "eraser"},
+            {"id": "main_barrel", "role": "barrel"},
+        ],
+    }
+    schema = _interface_schema(req)
+    iface_prop = schema["properties"]["interfaces"]
+    assert iface_prop["minItems"] == 2
+    assert iface_prop["maxItems"] == 2
+
+    with pytest.raises(ValueError, match="no interface with main_barrel was decided"):
+        _validate("interface", {
+            "interfaces": [
+                {"node": "eraser", "kind": "fastening", "normal": "-z", "area_fraction": 1.0},
+            ],
+        }, req)
+
+    # >8 linked neighbours still keep minItems == len(neighbours) <= maxItems.
+    many_req = {
+        "design": {"id": "hub", "count": 1, "size_m": [0.2, 0.2, 0.2]},
+        "neighbours": [{"id": f"spoke_{i}", "role": "spoke"} for i in range(10)],
+    }
+    many_prop = _interface_schema(many_req)["properties"]["interfaces"]
+    assert many_prop["minItems"] == 10
+    assert many_prop["maxItems"] >= 10
+
+
+def test_harmonize_revolved_size_respects_opposing_end_caps_and_contacted_long_axis():
+    """Moderately anisotropic cylinders with +-z caps or contacted Z must not collapse into sideways discs."""
+    from shapeforge.assembly_planning import _harmonize_revolved_size, _id
+    from shapeforge.types import ExecutionContext
+
+    ctx = ExecutionContext(session_id="revfix", user_prompt="pencil", branch=PipelineBranch.ASSEMBLY)
+    ctx.artifacts[_id("revfix", "intent")] = {"object": "pencil", "requirements": []}
+    ctx.artifacts[_id("revfix", "inventory")] = {
+        "designs": [
+            {"id": "main_barrel", "role": "cylindrical barrel", "count": 1, "group": ""},
+            {"id": "mallet_head", "role": "round mallet head", "count": 1, "group": ""},
+        ],
+        "instances": [
+            {"id": "main_barrel", "part": "main_barrel"},
+            {"id": "mallet_head", "part": "mallet_head"},
+        ],
+        "groups": [{"id": "", "parent": "", "role": ""}],
+    }
+    ctx.artifacts[_id("revfix", "envelope")] = {"size_m": [0.07, 0.025, 0.18]}
+    ctx.artifacts[_id("revfix", "dimensions", "main_barrel")] = {"size_m": [0.0686, 0.025, 0.1296]}
+    # Opposing +-z end caps plus a -x side contact: must revolve around Z, not thin uncontacted Y.
+    ctx.artifacts[_id("revfix", "interface", "main_barrel")] = {
+        "interfaces": [
+            {"node": "conical_tip", "kind": "free_contact", "normal": "-z", "area_fraction": 0.5},
+            {"node": "lead_core", "kind": "bearing", "normal": "+z", "area_fraction": 1.0},
+            {"node": "rear_end_cap", "kind": "fastening", "normal": "-x", "area_fraction": 1.0},
+        ],
+    }
+    assert _harmonize_revolved_size(ctx, "main_barrel", [0.0686, 0.025, 0.1296]) == [0.025, 0.025, 0.1296]
+
+    # Single -z end contact plus -x side contact (no opposing pair, Y uncontacted): still keeps Z.
+    ctx.artifacts[_id("revfix", "interface", "main_barrel")] = {
+        "interfaces": [
+            {"node": "conical_tip", "kind": "free_contact", "normal": "-z", "area_fraction": 0.5},
+            {"node": "rear_end_cap", "kind": "fastening", "normal": "-x", "area_fraction": 1.0},
+        ],
+    }
+    assert _harmonize_revolved_size(ctx, "main_barrel", [0.0686, 0.025, 0.1296]) == [0.025, 0.025, 0.1296]
+
+    # Horizontal round mallet head [0.15, 0.05, 0.05] with -z handle contact stays horizontal along X.
+    ctx.artifacts[_id("revfix", "envelope")] = {"size_m": [0.15, 0.05, 0.35]}
+    ctx.artifacts[_id("revfix", "dimensions", "mallet_head")] = {"size_m": [0.15, 0.05, 0.05]}
+    ctx.artifacts[_id("revfix", "interface", "mallet_head")] = {
+        "interfaces": [{"node": "handle", "kind": "fastening", "normal": "-z", "area_fraction": 0.2}],
+    }
+    assert _harmonize_revolved_size(ctx, "mallet_head", [0.15, 0.05, 0.05]) == [0.15, 0.05, 0.05]
+
+
+def test_envelope_proportions_repair_propagates_and_validates_axis_share_limits():
+    """Envelope-repair proportions receives stacked axis_share_limits and rejects shares still summing > 1.0."""
+    from shapeforge.assembly_planning import _id, decide, prepare_decision_input
+    from shapeforge.llm_clients import _THINKING
+    from shapeforge.types import ExecutionContext
+
+    session = "envprop"
+    ctx = ExecutionContext(session_id=session, user_prompt="pencil", branch=PipelineBranch.ASSEMBLY)
+    ctx.artifacts[_id(session, "intent")] = {"object": "pencil", "requirements": []}
+    ctx.artifacts[_id(session, "children")] = {"children": [
+        {"name": "main_barrel", "role": "barrel", "kind": "part", "count": 1, "copies": []},
+        {"name": "conical_tip", "role": "tip", "kind": "part", "count": 1, "copies": []},
+        {"name": "lead_core", "role": "core", "kind": "part", "count": 1, "copies": []},
+        {"name": "rear_end_cap", "role": "cap", "kind": "part", "count": 1, "copies": []},
+    ]}
+    ctx.artifacts[_id(session, "inventory")] = {
+        "designs": [
+            {"id": "main_barrel", "role": "barrel", "count": 1, "group": ""},
+            {"id": "conical_tip", "role": "tip", "count": 1, "group": ""},
+            {"id": "lead_core", "role": "core", "count": 1, "group": ""},
+            {"id": "rear_end_cap", "role": "cap", "count": 1, "group": ""},
+        ],
+        "instances": [
+            {"id": "main_barrel", "part": "main_barrel"},
+            {"id": "conical_tip", "part": "conical_tip"},
+            {"id": "lead_core", "part": "lead_core"},
+            {"id": "rear_end_cap", "part": "rear_end_cap"},
+        ],
+        "groups": [{"id": "", "role": "pencil"}],
+    }
+    ctx.artifacts[_id(session, "envelope")] = {"size_m": [0.07, 0.025, 0.18]}
+    prev_plan = {
+        "name": "pencil",
+        "size_m": [0.07, 0.025, 0.18],
+        "root": "main_barrel",
+        "parts": [
+            {"id": "main_barrel", "purpose": "barrel", "size_m": [0.07, 0.025, 0.07], "up": "+z", "front": "-y",
+             "anchors": [
+                 {"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"},
+                 {"id": "a1", "position": [0.0, 0.5, 0.5], "normal": "-x"},
+                 {"id": "a2", "position": [0.5, 0.5, 1.0], "normal": "+z"},
+             ]},
+            {"id": "conical_tip", "purpose": "tip", "size_m": [0.025, 0.025, 0.0236], "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 1.0], "normal": "+z"}]},
+            {"id": "lead_core", "purpose": "core", "size_m": [0.025, 0.025, 0.18], "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [0.5, 0.5, 0.0], "normal": "-z"}]},
+            {"id": "rear_end_cap", "purpose": "cap", "size_m": [0.035, 0.025, 0.0126], "up": "+z", "front": "-y",
+             "anchors": [{"id": "a0", "position": [1.0, 0.5, 0.5], "normal": "+x"}]},
+        ],
+        "instances": [
+            {"id": "main_barrel", "part": "main_barrel"},
+            {"id": "conical_tip", "part": "conical_tip"},
+            {"id": "lead_core", "part": "lead_core"},
+            {"id": "rear_end_cap", "part": "rear_end_cap"},
+        ],
+        "joints": [
+            {
+                "parent": {"instance": "main_barrel", "anchor": "a0"},
+                "child": {"instance": "conical_tip", "anchor": "a0"},
+            },
+            {
+                "parent": {"instance": "main_barrel", "anchor": "a1"},
+                "child": {"instance": "rear_end_cap", "anchor": "a0"},
+            },
+            {"parent": {"instance": "main_barrel", "anchor": "a2"}, "child": {"instance": "lead_core", "anchor": "a0"}},
+        ],
+    }
+    ctx.variables["_assembly_cache"] = {
+        "round": 3,
+        "plan": prev_plan,
+        "conflict": {
+            "source": "envelope",
+            "instances": ["main_barrel"],
+            "diagnostic": "draft layout on x spans 0.1050 m; draft layout on z spans 0.2736 m",
+            "expected": {"size_m": [0.07, 0.025, 0.18]},
+            "measured": {"size_m": [0.105, 0.025, 0.2736]},
+            "tolerance": 0.001,
+        },
+        "decisions": {
+            _id(session, "envelope"): {"size_m": [0.07, 0.025, 0.18]},
+            _id(session, "proportions"): {"proportions": [
+                {"name": "main_barrel", "share": [0.98, 1.0, 0.72]},
+                {"name": "conical_tip", "share": [0.98, 0.95, 0.13]},
+                {"name": "lead_core", "share": [0.6, 1.0, 1.0]},
+                {"name": "rear_end_cap", "share": [0.5, 1.0, 0.07]},
+            ]},
+        },
+        "traces": {"decision_traces": {}},
+    }
+    ctx.metadata["assembly_planning"] = {"attempts": 0, "retries": 0, "validation_errors": []}
+    ctx.metadata["decision_traces"] = {_id(session, "proportions"): {"attempts": 0, "validation_errors": []}}
+
+    prop_params = {"node": "proportions", "scope_id": "root"}
+    prop_req, _ = prepare_decision_input(prop_params, ctx)
+    limits = prop_req["repair"]["axis_share_limits"]
+    assert set(limits) == {"x", "z"}
+    assert set(limits["x"]) == {"rear_end_cap", "main_barrel"}
+    assert set(limits["z"]) == {"conical_tip", "main_barrel", "lead_core"}
+
+    seen_thinking: list[bool | None] = []
+
+    class OverflowThenFitProportions(Decisions):
+        async def chat_with_functions(self, messages, functions, function_call="auto", *, response_format=None):
+            seen_thinking.append(_THINKING.get())
+            if len(seen_thinking) == 1:
+                # Z chain still sums to 0.72 + 0.20 + 0.15 = 1.07 > 1.0 -> must be rejected in-node.
+                return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                    {"name": "main_barrel", "share": [0.5, 1.0, 0.72]},
+                    {"name": "conical_tip", "share": [0.5, 0.9, 0.20]},
+                    {"name": "lead_core", "share": [0.3, 1.0, 0.15]},
+                    {"name": "rear_end_cap", "share": [0.45, 1.0, 0.10]},
+                ]})}}]}
+            req = json.loads(messages[1]["content"])
+            assert "1.07" in req["repair"]["violation"]
+            return {"choices": [{"message": {"content": json.dumps({"proportions": [
+                {"name": "main_barrel", "share": [0.5, 1.0, 0.70]},
+                {"name": "conical_tip", "share": [0.5, 0.9, 0.15]},
+                {"name": "lead_core", "share": [0.3, 1.0, 0.15]},
+                {"name": "rear_end_cap", "share": [0.45, 1.0, 0.10]},
+            ]})}}]}
+
+    meter = MeasuredAssemblyClient(OverflowThenFitProportions())
+    res = asyncio.run(decide(meter, {**prop_params, "input": prop_req}, ctx))
+    assert seen_thinking == [False, True]
+    by_name = {item["name"]: item["share"] for item in res["proportions"]}
+    assert by_name["conical_tip"][2] + by_name["main_barrel"][2] + by_name["lead_core"][2] <= 1.0 + 1e-9
+    assert by_name["main_barrel"][0] + by_name["rear_end_cap"][0] <= 1.0 + 1e-9
