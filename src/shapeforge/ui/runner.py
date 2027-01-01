@@ -581,7 +581,7 @@ class UIJobManager:
                 job.stage = str(progress["current_pass"])
             self._emit(job, "progress", dict(job.progress))
             return
-        if job.stage not in {"cancelling", "stopping_llm"}:
+        if job.stage not in {"cancelling", "stopping_llm"} and not line.lower().startswith("[assembly round "):
             for pattern, label in _STAGE_HINTS:
                 if pattern.search(line):
                     if job.stage != label:

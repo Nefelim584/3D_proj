@@ -277,6 +277,8 @@ def test_classify_progress_stage_handles_materials_primary_and_export() -> None:
     from shapeforge.cli import _classify_progress_stage
 
     assert _classify_progress_stage("Executing step: A1 intent: root") == "A1 Plan"
+    assert _classify_progress_stage("[assembly r4] plan/part_1/dimensions status=completed") == "A1 Plan"
+    assert _classify_progress_stage("[assembly r4] plan/part_3/interface status=failed") == "A1 Plan"
     assert (
         _classify_progress_stage(
             "Executing step: Part Material: flat_wooden_block (generative.assembly_part_material)"
@@ -299,6 +301,14 @@ def test_classify_progress_stage_handles_materials_primary_and_export() -> None:
     assert (
         _classify_progress_stage("Executing step: Assembly Composition (generative.assembly_compose)")
         == "A4 Compose"
+    )
+    assert (
+        _classify_progress_stage("[assembly round 1/6] start stage=compose remaining_replans=5")
+        == "Running"
+    )
+    assert (
+        _classify_progress_stage("[assembly round 4/6] action=replan source=composition target=dimensions/contact")
+        == "Running"
     )
 
 

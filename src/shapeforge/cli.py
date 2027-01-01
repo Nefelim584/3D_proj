@@ -1061,7 +1061,9 @@ def _build_assembly_report(
 
 def _classify_progress_stage(message: str) -> str:
     lower = message.lower()
-    if "a1 " in lower or "planner" in lower or "planning" in lower:
+    if lower.startswith("[assembly round "):
+        return "Running"
+    if "a1 " in lower or "plan/" in lower or "planner" in lower or "planning" in lower:
         return "A1 Plan"
     if "a3 " in lower or "material" in lower or "surface/" in lower:
         return "A3 Materials"
